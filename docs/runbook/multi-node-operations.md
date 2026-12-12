@@ -431,6 +431,36 @@ Alert timing overstates the event: `HeartbeatTimeoutSpike` sums the last 15
 minutes, so it stays firing about 15 minutes after the kills stop. Read the
 per-minute distribution below, not the alert duration.
 
+On each room node with WebSocket heartbeats enabled, compare these two
+15-minute gauges directly. If one member times out five times and another
+times out once, they read 2 and 4 respectively.
+
+```promql
+bili_syncplay_ws_heartbeat_timeout_members_15m
+bili_syncplay_ws_heartbeat_timeout_repeats_15m
+```
+
+Each node deduplicates by member ID in memory. A restart clears the window,
+and a member who reconnects to another node can count on both. The node
+retains the newest 16,384 identified timeouts. While
+`bili_syncplay_ws_heartbeat_timeout_window_truncated` is 1, both gauges are
+lower bounds. Use the journal for a complete breakdown.
+
+The following queries also include sockets without a member ID. Both count
+successful terminations once, even if a failed attempt logged the timeout
+event before retrying.
+
+```promql
+sum by (instance, origin) (increase(bili_syncplay_ws_heartbeat_timeouts_total[15m]))
+sum by (instance, le) (increase(bili_syncplay_ws_heartbeat_timeout_connection_age_seconds_bucket[15m]))
+```
+
+`chrome` and `edge` identify the two store extension IDs. `firefox` groups
+valid Firefox extension origins. Everything else, including a missing origin,
+is `other`. Origin alone cannot identify a browser version. The cumulative
+histogram measures socket lifetime in seconds from acceptance to termination.
+Use the logs below to measure the interval between successive disconnects.
+
 1. **Rule out the entrypoint first.** Compare the online count with
    `worker_processes × worker_connections / 2` and grep nginx's log; if it says
    `worker_connections are not enough`, stop here and follow

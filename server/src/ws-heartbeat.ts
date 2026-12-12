@@ -3,6 +3,10 @@ import type { LogEvent, Session } from "./types.js";
 
 const MISSED_PONG_THRESHOLD = 2;
 
+export type WsHeartbeatTimeout = Pick<Session, "memberId" | "origin"> & {
+  ageMs: number;
+};
+
 export type HeartbeatSocket = {
   readyState?: number;
   OPEN?: number;
@@ -22,10 +26,13 @@ export function createWsHeartbeat(options: {
   enabled: boolean;
   intervalMs: number;
   logEvent: LogEvent;
+  onTimeout?: (timeout: WsHeartbeatTimeout) => void;
+  monotonicNow?: () => number;
 }): WsHeartbeat {
+  const monotonicNow = options.monotonicNow ?? (() => performance.now());
   const tracked = new Map<
     HeartbeatSocket,
-    { session: Session; missedPongs: number }
+    { session: Session; missedPongs: number; trackedAt: number }
   >();
   let timer: NodeJS.Timeout | null = null;
 
@@ -33,7 +40,7 @@ export function createWsHeartbeat(options: {
     if (!options.enabled) {
       return;
     }
-    tracked.set(socket, { session, missedPongs: 0 });
+    tracked.set(socket, { session, missedPongs: 0, trackedAt: monotonicNow() });
     socket.on("pong", () => {
       const entry = tracked.get(socket);
       if (entry) {
@@ -66,18 +73,23 @@ export function createWsHeartbeat(options: {
           // Untrack only after terminate() succeeds: if it throws, the entry
           // stays tracked and the next sweep retries, so the ghost is never
           // silently abandoned.
+          // Close handlers can clear membership synchronously. Take the
+          // identity now, but count only once terminate() has succeeded.
+          const { memberId, origin } = entry.session;
+          const ageMs = monotonicNow() - entry.trackedAt;
           options.logEvent("ws_heartbeat_timeout_terminated", {
             sessionId: entry.session.id,
             roomCode: entry.session.roomCode,
-            memberId: entry.session.memberId,
+            memberId,
             remoteAddress: entry.session.remoteAddress,
-            origin: entry.session.origin,
+            origin,
             missedPongs: entry.missedPongs,
             result: "terminated",
           });
           socket.terminate();
           tracked.delete(socket);
           terminatedCount += 1;
+          options.onTimeout?.({ memberId, origin, ageMs });
           continue;
         }
 

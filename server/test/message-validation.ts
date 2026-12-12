@@ -472,6 +472,59 @@ test("rate limits repeated missing origin handshakes by default", async () => {
   }
 });
 
+test("a silent room member's heartbeat timeout reaches /metrics", async () => {
+  const server = await startTestServer({
+    security: { wsHeartbeatIntervalMs: 100 },
+    dependencies: { logEvent: () => {} },
+  });
+  const socket = new WebSocket(server.url, {
+    origin: ALLOWED_ORIGIN,
+    autoPong: false,
+  });
+  try {
+    await once(socket, "open");
+    const created = _waitForMessageType(socket, "room:created", 10_000);
+    socket.send(
+      JSON.stringify({
+        type: "room:create",
+        payload: { displayName: "Alice" },
+      }),
+    );
+    await created;
+    await once(socket, "close", { signal: AbortSignal.timeout(10_000) });
+
+    const response = await fetch(
+      server.url.replace("ws:", "http:") + "/metrics",
+    );
+    assert.equal(response.status, 200);
+    const body = await response.text();
+    assert.ok(
+      body.includes(
+        'bili_syncplay_events_total{event="ws_heartbeat_timeout_terminated"} 1',
+      ),
+    );
+    assert.ok(
+      body.includes("bili_syncplay_ws_heartbeat_timeout_members_15m 1"),
+    );
+    assert.ok(
+      body.includes("bili_syncplay_ws_heartbeat_timeout_repeats_15m 0"),
+    );
+    assert.ok(
+      body.includes(
+        'bili_syncplay_ws_heartbeat_timeouts_total{origin="other"} 1',
+      ),
+    );
+    assert.ok(
+      body.includes(
+        "bili_syncplay_ws_heartbeat_timeout_connection_age_seconds_count 1",
+      ),
+    );
+  } finally {
+    await closeClient(socket);
+    await server.close();
+  }
+});
+
 test("creates a room with joinToken and memberToken", async () => {
   const server = await startTestServer();
   try {

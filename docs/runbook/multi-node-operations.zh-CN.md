@@ -419,6 +419,31 @@ ping，连续两轮没有 pong 就断开它（`ws-heartbeat.ts`）。所以一�
 告警时长会夸大事件：`HeartbeatTimeoutSpike` 统计的是最近 15 分钟的总和，踢线停止后
 它还会再响约 15 分钟。看下面的每分钟分布，不要看告警持续了多久。
 
+在启用了 WebSocket 心跳的每个 Room Node 上，直接比较以下两个最近 15 分钟的
+gauge。假设一名成员超时 5 次，另一名超时 1 次，独立成员数就是 2，重复超时次数是 4。
+
+```promql
+bili_syncplay_ws_heartbeat_timeout_members_15m
+bili_syncplay_ws_heartbeat_timeout_repeats_15m
+```
+
+各节点在内存里按成员 ID 去重。重启会清空窗口，跨节点重连的成员可能在两边都被计入。
+每个节点最多保留最近 16,384 条有成员 ID 的超时记录。
+`bili_syncplay_ws_heartbeat_timeout_window_truncated` 为 1 时，这两个数字都是下限，
+需要结合 journal 还原完整分布。
+
+以下查询也包含没有成员 ID 的连接。即使终止连接失败后重试产生了多条超时日志，
+这两项也只在成功终止时统计一次。
+
+```promql
+sum by (instance, origin) (increase(bili_syncplay_ws_heartbeat_timeouts_total[15m]))
+sum by (instance, le) (increase(bili_syncplay_ws_heartbeat_timeout_connection_age_seconds_bucket[15m]))
+```
+
+`chrome` 和 `edge` 对应两个商店的扩展 ID，`firefox` 汇总格式合法的 Firefox 扩展源，
+其他来源和缺失的来源归入 `other`。单凭来源无法确定浏览器版本。直方图各桶累计统计
+从连接建立到心跳超时断开的存活秒数。要判断两次断线的时间间隔，需对照下方日志。
+
 1. **先排除入口层。** 拿在线数对比 `worker_processes × worker_connections / 2`，
    再 grep nginx 日志；如果出现 `worker_connections are not enough`，到此为止，
    按[连接容量](../operations/deployment.zh-CN.md#连接容量)处理。
