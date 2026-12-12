@@ -354,6 +354,9 @@ export async function createSyncServer(
   const wsHeartbeat = createWsHeartbeat({
     enabled: securityConfig.wsHeartbeatEnabled,
     intervalMs: securityConfig.wsHeartbeatIntervalMs,
+    onTimeout: securityConfig.wsHeartbeatEnabled
+      ? metricsCollector.declareWsHeartbeat()
+      : undefined,
     logEvent,
   });
   wsHeartbeat.start();

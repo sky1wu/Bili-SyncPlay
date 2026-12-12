@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   createWsHeartbeat,
   type HeartbeatSocket,
+  type WsHeartbeatTimeout,
 } from "../src/ws-heartbeat.js";
 import type { AttachedSession, LogEvent, Session } from "../src/types.js";
 
@@ -75,8 +76,12 @@ function createSession(id: string, roomCode: string | null = null): Session {
   };
 }
 
-function createHeartbeatHarness(options?: { enabled?: boolean }) {
+function createHeartbeatHarness(options?: {
+  enabled?: boolean;
+  monotonicNow?: () => number;
+}) {
   const events: Array<{ event: string; data: Record<string, unknown> }> = [];
+  const timeouts: WsHeartbeatTimeout[] = [];
   const logEvent: LogEvent = (event, data) => {
     events.push({ event, data });
   };
@@ -84,8 +89,10 @@ function createHeartbeatHarness(options?: { enabled?: boolean }) {
     enabled: options?.enabled ?? true,
     intervalMs: 30_000,
     logEvent,
+    monotonicNow: options?.monotonicNow,
+    onTimeout: (timeout) => timeouts.push(timeout),
   });
-  return { heartbeat, events };
+  return { heartbeat, events, timeouts };
 }
 
 test("ws heartbeat pings tracked sockets and keeps responsive ones alive", () => {
@@ -105,15 +112,27 @@ test("ws heartbeat pings tracked sockets and keeps responsive ones alive", () =>
 });
 
 test("ws heartbeat terminates a socket after two consecutive missed pongs", () => {
-  const { heartbeat, events } = createHeartbeatHarness();
+  let now = 1_000;
+  const { heartbeat, events, timeouts } = createHeartbeatHarness({
+    monotonicNow: () => now,
+  });
   const socket = createFakeSocket();
-  heartbeat.track(socket, createSession("session-1", "ROOM01"));
+  const session = createSession("session-1", "ROOM01");
+  heartbeat.track(socket, session);
+  session.memberId = "member-1";
+  socket.on("close", () => {
+    session.memberId = null;
+  });
 
   assert.equal(heartbeat.sweepNow(), 0);
   assert.equal(heartbeat.sweepNow(), 0);
   assert.equal(socket.terminated, false);
 
+  now += 72_500;
   assert.equal(heartbeat.sweepNow(), 1);
+  assert.deepEqual(timeouts, [
+    { memberId: "member-1", origin: null, ageMs: 72_500 },
+  ]);
   assert.equal(socket.terminated, true);
   assert.equal(events.length, 1);
   assert.equal(events[0]?.event, "ws_heartbeat_timeout_terminated");
@@ -161,7 +180,7 @@ test("ws heartbeat does not ping sockets that are no longer open", () => {
 });
 
 test("ws heartbeat sweep survives a terminate() throw, keeps the socket tracked, and retries", () => {
-  const { heartbeat, events } = createHeartbeatHarness();
+  const { heartbeat, events, timeouts } = createHeartbeatHarness();
   let failTerminate = true;
   const throwingSocket = createFakeSocket();
   throwingSocket.terminate = () => {
@@ -190,6 +209,7 @@ test("ws heartbeat sweep survives a terminate() throw, keeps the socket tracked,
   assert.equal(failure.data.sessionId, "session-throwing");
   assert.equal(failure.data.error, "stream already destroyed");
   assert.equal(throwingSocket.terminated, false);
+  assert.equal(timeouts.length, 0);
   assert.equal(healthySocket.pingCount, 3);
   assert.equal(healthySocket.terminated, false);
 
@@ -197,6 +217,7 @@ test("ws heartbeat sweep survives a terminate() throw, keeps the socket tracked,
   failTerminate = false;
   assert.equal(heartbeat.sweepNow(), 1);
   assert.equal(throwingSocket.terminated, true);
+  assert.equal(timeouts.length, 1);
 });
 
 test("ws heartbeat tracks nothing when disabled", () => {

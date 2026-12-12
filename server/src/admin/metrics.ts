@@ -12,6 +12,12 @@ import {
 import type { RuntimeStore } from "../runtime-store.js";
 import type { RoomStore } from "../room-store.js";
 import { ROOM_EVENT_TYPES, type RoomEventType } from "../room-event-bus.js";
+import type { WsHeartbeatTimeout } from "../ws-heartbeat.js";
+import {
+  createHeartbeatTimeoutWindow,
+  HEARTBEAT_ORIGINS,
+  heartbeatOrigin,
+} from "./heartbeat-timeouts.js";
 
 const DEFAULT_HISTOGRAM_BUCKETS_SECONDS = [
   0.001, 0.005, 0.01, 0.015, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5,
@@ -118,6 +124,8 @@ export type MetricsCollector = {
   recordEvent: (event: string) => void;
   recordRateLimited: (messageType: string) => void;
   recordSessionProtocolVersion: (protocolVersion: string) => void;
+  /** Only a room node running socket heartbeats exports these series. */
+  declareWsHeartbeat: () => (timeout: WsHeartbeatTimeout) => void;
   observeMessageHandlerDuration: (
     messageType: MonitoredMessageType,
     durationMs: number,
@@ -299,6 +307,19 @@ export function createMetricsCollector(options: {
     help: "Total accepted sessions grouped by first negotiated protocol version",
     samples: new Map(),
   };
+  let heartbeatWindow:
+    ReturnType<typeof createHeartbeatTimeoutWindow> | undefined;
+  const heartbeatTimeouts: CounterMetric = {
+    help: "WebSocket heartbeat terminations by extension origin, including sockets without a member",
+    samples: new Map(),
+  };
+  const heartbeatConnectionAge: HistogramMetric = {
+    help: "Seconds from WebSocket tracking to heartbeat termination",
+    buckets: [
+      30, 60, 90, 120, 180, 240, 300, 330, 360, 600, 900, 1800, 3600, 7200,
+    ],
+    samples: new Map(),
+  };
   const redisFailureCounter: CounterMetric = {
     help: "Total Redis metric-instrumented operation failures",
     samples: new Map(),
@@ -456,7 +477,16 @@ export function createMetricsCollector(options: {
         b.labels.protocol_version ?? "",
       ),
     );
+    const heartbeat = heartbeatWindow?.snapshot();
     const histogramMetrics = [
+      ...(heartbeat
+        ? [
+            {
+              name: "bili_syncplay_ws_heartbeat_timeout_connection_age_seconds",
+              metric: heartbeatConnectionAge,
+            },
+          ]
+        : []),
       {
         name: "bili_syncplay_message_handler_duration_seconds",
         metric: messageDurationHistogram,
@@ -635,6 +665,37 @@ export function createMetricsCollector(options: {
             ),
           ]
         : []),
+      ...(heartbeat
+        ? [
+            "# HELP bili_syncplay_ws_heartbeat_timeout_members_15m Distinct member IDs with heartbeat terminations on this node in the last 15 minutes",
+            "# TYPE bili_syncplay_ws_heartbeat_timeout_members_15m gauge",
+            formatMetricLine(
+              "bili_syncplay_ws_heartbeat_timeout_members_15m",
+              heartbeat.members,
+            ),
+            "# HELP bili_syncplay_ws_heartbeat_timeout_repeats_15m Heartbeat terminations after the first per member on this node in the last 15 minutes",
+            "# TYPE bili_syncplay_ws_heartbeat_timeout_repeats_15m gauge",
+            formatMetricLine(
+              "bili_syncplay_ws_heartbeat_timeout_repeats_15m",
+              heartbeat.repeats,
+            ),
+            "# HELP bili_syncplay_ws_heartbeat_timeout_window_truncated 1 if the 15-minute member and repeat counts are lower bounds due to capacity",
+            "# TYPE bili_syncplay_ws_heartbeat_timeout_window_truncated gauge",
+            formatMetricLine(
+              "bili_syncplay_ws_heartbeat_timeout_window_truncated",
+              Number(heartbeat.truncated),
+            ),
+            `# HELP bili_syncplay_ws_heartbeat_timeouts_total ${heartbeatTimeouts.help}`,
+            "# TYPE bili_syncplay_ws_heartbeat_timeouts_total counter",
+            ...Array.from(heartbeatTimeouts.samples.values(), (sample) =>
+              formatMetricLine(
+                "bili_syncplay_ws_heartbeat_timeouts_total",
+                sample.value,
+                sample.labels,
+              ),
+            ),
+          ]
+        : []),
       "# HELP bili_syncplay_ws_connection_rejected_total Total rejected websocket upgrades",
       "# TYPE bili_syncplay_ws_connection_rejected_total counter",
       formatMetricLine(
@@ -743,6 +804,20 @@ export function createMetricsCollector(options: {
       incrementCounter(sessionProtocolVersionCounter, {
         protocol_version: protocolVersion,
       });
+    },
+    declareWsHeartbeat() {
+      const window = (heartbeatWindow ??= createHeartbeatTimeoutWindow());
+      for (const origin of HEARTBEAT_ORIGINS) {
+        ensureCounterSample(heartbeatTimeouts, { origin });
+      }
+      ensureHistogramSample(heartbeatConnectionAge, {});
+      return ({ memberId, origin, ageMs }) => {
+        if (memberId !== null) window.record(memberId);
+        incrementCounter(heartbeatTimeouts, {
+          origin: heartbeatOrigin(origin),
+        });
+        observeHistogram(heartbeatConnectionAge, {}, ageMs);
+      };
     },
     observeMessageHandlerDuration(messageType, durationMs) {
       observeHistogram(
