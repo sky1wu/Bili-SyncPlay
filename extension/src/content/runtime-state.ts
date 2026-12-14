@@ -1,4 +1,5 @@
 import type { PlaybackState, RoomState } from "@bili-syncplay/protocol";
+import type { PendingPlaybackDrift } from "./playback-drift-filter";
 
 /**
  * "This never happened" for a gesture timestamp measured on the content
@@ -200,6 +201,7 @@ export interface ContentRuntimeState {
   lastForcedPauseAt: number;
   pauseHoldUntil: number;
   pendingPlaybackApplication: PlaybackState | null;
+  pendingPlaybackDrift: PendingPlaybackDrift | null;
   programmaticApplyUntil: number;
   /**
    * When the current programmatic-apply window opened. Applying a remote state
@@ -377,6 +379,7 @@ export function resetUserGestureState(state: ContentRuntimeState): void {
 
 export function invalidatePlaybackContext(state: ContentRuntimeState): void {
   state.playbackContextGeneration += 1;
+  state.pendingPlaybackDrift = null;
 }
 
 /**
@@ -409,6 +412,9 @@ export function setRoomMembership(
   memberId: string | null,
 ): void {
   const roomChanged = state.activeRoomCode !== roomCode;
+  if (roomChanged || state.localMemberId !== memberId) {
+    state.pendingPlaybackDrift = null;
+  }
   state.activeRoomCode = roomCode;
   state.localMemberId = memberId;
   if (roomChanged) {
@@ -447,6 +453,7 @@ export function createContentRuntimeState(): ContentRuntimeState {
     lastForcedPauseAt: 0,
     pauseHoldUntil: 0,
     pendingPlaybackApplication: null,
+    pendingPlaybackDrift: null,
     programmaticApplyUntil: 0,
     programmaticApplyAt: 0,
     programmaticApplyScope: "all",

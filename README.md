@@ -103,6 +103,8 @@ If a member later browses to a different non-shared video while still in the roo
 - Playback sync
   - share the current page video from the popup
   - sync play, pause, seek, and playback rate
+  - check a brief lead against a later update before slowing down or rewinding during steady playback
+  - compensate for increases in delivery time when playback and server updates keep a steady pace
   - automatically open the currently shared video for room members
 - In-page feedback
   - member join and leave toasts

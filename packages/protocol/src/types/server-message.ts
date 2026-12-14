@@ -45,6 +45,9 @@ export interface RoomJoinedMessage {
  */
 export interface RoomStatePayload extends RoomState {
   playbackAgeMs?: number;
+  /** v6: monotonic milliseconds since the first playback snapshot sent
+   * on this socket. Only differences on the same connection are meaningful. */
+  relayElapsedMs?: number;
 }
 
 export interface RoomStateMessage {

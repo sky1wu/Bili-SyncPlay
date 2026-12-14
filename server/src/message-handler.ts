@@ -386,7 +386,7 @@ export function createMessageHandler(options: {
       // store, and the room kept playing through it.
       send(session.socket, {
         type: "room:state",
-        payload: withPlaybackAge(state, now()),
+        payload: withPlaybackAge(state, now(), session),
       });
       return {
         known: true,
@@ -1284,7 +1284,7 @@ export function createMessageHandler(options: {
             );
             send(socket, {
               type: "room:state",
-              payload: withPlaybackAge(state, now()),
+              payload: withPlaybackAge(state, now(), session),
             });
           });
           return;

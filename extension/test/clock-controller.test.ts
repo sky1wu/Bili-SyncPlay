@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { RoomState } from "@bili-syncplay/protocol";
 import { createClockController } from "../src/background/clock-controller";
+import { resolvePlaybackAnchorAtMs } from "../src/background/clock-sync";
+import { createBackgroundRuntimeState } from "../src/background/runtime-state";
 import type {
   ClockState,
   ConnectionState,
@@ -10,6 +12,7 @@ import type {
 function createHarness(): {
   controller: ReturnType<typeof createClockController>;
   clockState: ClockState;
+  connectionState: ConnectionState;
   setMonotonicNow: (value: number) => void;
 } {
   let monotonicNow = 1_000;
@@ -19,8 +22,10 @@ function createHarness(): {
     clockSamples: [],
     clockSyncTimer: null,
   };
+  const connectionState = createBackgroundRuntimeState().connection;
+  connectionState.connected = true;
   const controller = createClockController({
-    connectionState: { connected: true } as unknown as ConnectionState,
+    connectionState,
     clockState,
     sendToServer: () => {},
     log: () => {},
@@ -29,6 +34,7 @@ function createHarness(): {
 
   return {
     controller,
+    connectionState,
     clockState,
     setMonotonicNow: (value) => {
       monotonicNow = value;
@@ -59,6 +65,255 @@ function roomState(args: {
     },
   };
 }
+
+test("reconnect preserves the cached position without inheriting the old connection's delay", () => {
+  const { controller, connectionState, setMonotonicNow } = createHarness();
+  const cached = roomState({ seq: 1, currentTime: 42, serverTime: 10000 });
+  controller.markPlaybackArrival(cached.playback, 1000, cached.roomCode);
+  connectionState.socketGeneration++;
+  setMonotonicNow(4000);
+  assert.equal(
+    controller.compensateRoomState(cached).playback!.currentTime,
+    45,
+  );
+  // A bootstrap replay of the same frame must not make the old connection
+  // the baseline for the next observation.
+  controller.markPlaybackArrival(cached.playback, 4100, cached.roomCode);
+  setMonotonicNow(4500);
+  const next = roomState({ seq: 2, currentTime: 44, serverTime: 12000 });
+  controller.markPlaybackArrival(next.playback, 4500, next.roomCode);
+  assert.equal(controller.compensateRoomState(next).playback!.currentTime, 44);
+});
+
+test("sustained downlink delay preserves continuous playback through recovery", () => {
+  const { controller, setMonotonicNow } = createHarness();
+  // An arbitrary server epoch. The second and third updates spend an extra
+  // 1.48s in transit. The final one gets through normally again.
+  const serverStart = 1_750_000_000_000;
+  for (const [seq, lag] of [
+    [1, 0],
+    [2, 1480],
+    [3, 1480],
+    [4, 0],
+  ]) {
+    const elapsed = (seq - 1) * 2125;
+    const state = roomState({
+      seq,
+      currentTime: 42 + elapsed / 1000,
+      serverTime: serverStart + elapsed,
+    });
+    const arrived = 1000 + elapsed + lag;
+    controller.markPlaybackArrival(state.playback, arrived, state.roomCode);
+    setMonotonicNow(arrived + 15);
+    const expected = 42 + (elapsed + lag + 15) / 1000;
+    // Hydration reads first, then normal delivery with the original stamp.
+    for (const stamp of [undefined, arrived]) {
+      const result = controller.compensateRoomState(state, stamp);
+      assert.ok(
+        Math.abs(result.playback!.currentTime - expected) < 0.001,
+        `seq=${seq} expected ${expected}, got ${result.playback!.currentTime}`,
+      );
+    }
+    assert.equal(state.playback!.currentTime, 42 + elapsed / 1000);
+  }
+});
+
+test("downlink delay follows the receiving socket across senders and scales with base rate", () => {
+  const { controller, setMonotonicNow } = createHarness();
+  const start = roomState({
+    seq: 9,
+    currentTime: 42,
+    serverTime: 10000,
+    playbackRate: 1.5,
+  });
+  controller.markPlaybackArrival(start.playback, 1000, start.roomCode);
+  const next = roomState({
+    seq: 2,
+    currentTime: 45,
+    serverTime: 12000,
+    playbackRate: 1.5,
+  });
+  next.playback!.actorId = "other";
+  controller.markPlaybackArrival(next.playback, 4500, next.roomCode);
+  // A repeated broadcast cannot add another 1.5 seconds.
+  controller.markPlaybackArrival(next.playback, 4800, next.roomCode);
+  setMonotonicNow(5000);
+  assert.equal(controller.compensateRoomState(next).playback!.currentTime, 48);
+});
+
+test("the server's snapshot age is credited once alongside added downlink delay", () => {
+  const { controller, setMonotonicNow } = createHarness();
+  const first = roomState({ seq: 1, currentTime: 42, serverTime: 10000 });
+  controller.markPlaybackArrival(
+    first.playback,
+    resolvePlaybackAnchorAtMs(1400, 400),
+    first.roomCode,
+  );
+  const next = roomState({ seq: 2, currentTime: 44, serverTime: 12000 });
+  const anchor = resolvePlaybackAnchorAtMs(5200, 700);
+  controller.markPlaybackArrival(next.playback, anchor, next.roomCode);
+  setMonotonicNow(5200);
+  // The additional 1.5s in flight and 700ms of server age are independent.
+  assert.equal(
+    controller.compensateRoomState(next, anchor).playback!.currentTime,
+    46.2,
+  );
+  // A deliberate seek supersedes that estimate even if its target happens
+  // to coincide with natural progression.
+  const seek = roomState({ seq: 3, currentTime: 46, serverTime: 14000 });
+  seek.playback!.syncIntent = "explicit-seek";
+  controller.markPlaybackArrival(seek.playback, 6500, seek.roomCode);
+  setMonotonicNow(6500);
+  assert.equal(controller.compensateRoomState(seek).playback!.currentTime, 46);
+});
+
+test("a server clock step alone neither invents nor erases downlink delay", () => {
+  for (const lag of [0, 1480]) {
+    const { controller, setMonotonicNow } = createHarness();
+    const intervals = [0, 2125, 3374, 876, 2125];
+    let serverTime = 10000;
+    for (const [seq, interval] of intervals.entries()) {
+      serverTime += interval;
+      const state = roomState({
+        seq,
+        serverTime,
+        currentTime: 42 + seq * 2.125,
+      });
+      const delay = seq > 0 && seq < 4 ? lag : 0;
+      const arrival = 1000 + seq * 2125 + delay;
+      setMonotonicNow(arrival);
+      controller.markPlaybackArrival(state.playback, arrival, state.roomCode);
+      assert.equal(
+        controller.compensateRoomState(state).playback!.currentTime,
+        state.playback!.currentTime + delay / 1000,
+        `lag=${lag}, seq=${seq}`,
+      );
+    }
+  }
+});
+
+test("downlink estimates reject discontinuities and never learn from a stored snapshot", () => {
+  for (const reason of [
+    "cold read",
+    "new socket",
+    "new room",
+    "new URL",
+    "pause",
+    "buffer",
+    "seek",
+    "rate change",
+    "page reload",
+    "real stall",
+    "long silence",
+    "excessive gap",
+  ]) {
+    const { controller, connectionState, setMonotonicNow } = createHarness();
+    const first = roomState({ seq: 1, serverTime: 10000, currentTime: 42 });
+    if (reason === "cold read") controller.compensateRoomState(first);
+    else controller.markPlaybackArrival(first.playback, 1000, first.roomCode);
+    const interval = reason === "long silence" ? 8000 : 2000;
+    const next = roomState({
+      seq: 2,
+      serverTime: 10000 + interval,
+      currentTime: 42 + interval / 1000,
+    });
+    const playback = next.playback!;
+    switch (reason) {
+      case "new socket":
+        connectionState.socketGeneration++;
+        break;
+      case "new room":
+        next.roomCode = "SECOND";
+        break;
+      case "new URL":
+        playback.url += "?p=2";
+        break;
+      case "page reload":
+        playback.seq = 1;
+        break;
+      case "seek":
+        playback.syncIntent = "explicit-seek";
+        break;
+      case "rate change":
+        playback.playbackRate = 2;
+        playback.currentTime = 46;
+        break;
+      case "real stall":
+        playback.currentTime -= 1;
+        break;
+      case "pause":
+      case "buffer":
+        controller.markPlaybackArrival(
+          {
+            ...first.playback!,
+            playState: reason === "pause" ? "paused" : "buffering",
+          },
+          1200,
+          first.roomCode,
+        );
+        break;
+    }
+    const arrival =
+      1000 + interval + (reason === "excessive gap" ? 5000 : 1480);
+    setMonotonicNow(arrival);
+    controller.markPlaybackArrival(playback, arrival, next.roomCode);
+    assert.equal(
+      controller.compensateRoomState(next).playback!.currentTime,
+      playback.currentTime,
+      reason,
+    );
+  }
+});
+
+test("small repeated server clock adjustments do not accumulate as downlink delay", () => {
+  const { controller, setMonotonicNow } = createHarness();
+  for (let i = 0; i < 8; i++) {
+    const state = roomState({
+      seq: i + 1,
+      serverTime: 10000 + i * 1900,
+      currentTime: 42 + i * 2,
+    });
+    const arrival = 1000 + i * 2000;
+    setMonotonicNow(arrival);
+    controller.markPlaybackArrival(state.playback, arrival, state.roomCode);
+    assert.equal(
+      controller.compensateRoomState(state).playback!.currentTime,
+      state.playback!.currentTime,
+    );
+  }
+});
+
+test("downlink delay starting in the same interval as a server clock step uses relay duration", () => {
+  for (const step of [-1250, 1250]) {
+    const { controller, setMonotonicNow } = createHarness();
+    for (const [seq, lag] of [
+      [1, 0],
+      [2, 1480],
+      [3, 1480],
+      [4, 0],
+    ]) {
+      const elapsed = (seq - 1) * 2125;
+      const state = roomState({
+        seq,
+        currentTime: 42 + elapsed / 1000,
+        serverTime: 10000 + elapsed + (seq === 1 ? 0 : step),
+      });
+      const at = 1000 + elapsed + lag;
+      setMonotonicNow(at);
+      controller.markPlaybackArrival(
+        state.playback,
+        at,
+        state.roomCode,
+        elapsed,
+      );
+      assert.equal(
+        controller.compensateRoomState(state).playback!.currentTime,
+        state.playback!.currentTime + lag / 1000,
+        `seq=${seq}, step=${step}`,
+      );
+    }
+  }
+});
 
 test("a freshly arrived snapshot is passed through as reported", () => {
   const { controller } = createHarness();
@@ -285,7 +540,7 @@ test("an arrival marked at ingress survives a reader compensating first", () => 
   const { controller, setMonotonicNow } = createHarness();
   const state = roomState({ seq: 1, currentTime: 42, serverTime: 1_000 });
 
-  controller.markPlaybackArrival(state.playback, 1_000);
+  controller.markPlaybackArrival(state.playback, 1_000, state.roomCode);
   setMonotonicNow(3_000);
 
   assert.ok(
@@ -297,7 +552,7 @@ test("an arrival marked at ingress survives a reader compensating first", () => 
 test("marking a non-playing arrival drops the anchor", () => {
   const { controller, setMonotonicNow } = createHarness();
   const playing = roomState({ seq: 1, currentTime: 42, serverTime: 1_000 });
-  controller.markPlaybackArrival(playing.playback, 1_000);
+  controller.markPlaybackArrival(playing.playback, 1_000, playing.roomCode);
 
   controller.markPlaybackArrival(
     roomState({
@@ -307,6 +562,7 @@ test("marking a non-playing arrival drops the anchor", () => {
       playState: "paused",
     }).playback,
     2_000,
+    playing.roomCode,
   );
   setMonotonicNow(120_000);
 
@@ -320,8 +576,8 @@ test("a repeated arrival of one snapshot keeps the earliest", () => {
   const { controller, setMonotonicNow } = createHarness();
   const state = roomState({ seq: 1, currentTime: 42, serverTime: 1_000 });
 
-  controller.markPlaybackArrival(state.playback, 1_000);
-  controller.markPlaybackArrival(state.playback, 2_500);
+  controller.markPlaybackArrival(state.playback, 1_000, state.roomCode);
+  controller.markPlaybackArrival(state.playback, 2_500, state.roomCode);
   setMonotonicNow(3_000);
 
   assert.ok(

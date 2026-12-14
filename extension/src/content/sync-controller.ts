@@ -1760,6 +1760,7 @@ export function createSyncController(args: {
       pendingLocalOverride.getPendingLocalPlaybackOverrideDecision,
     shouldCancelActiveSoftApplyForPlayback:
       softApply.shouldCancelActiveSoftApplyForPlayback,
+    getActiveCorrectionBaseRate: softApply.getActiveCorrectionBaseRate,
     shouldApplySelfPlayback,
     shouldIgnoreRemotePlaybackApply,
     shouldSuppressRemotePlaybackByCooldown: softApply.shouldSuppressByCooldown,

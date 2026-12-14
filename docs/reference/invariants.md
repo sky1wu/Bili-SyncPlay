@@ -42,6 +42,13 @@ background path touches room state or playback timing.
   and lose everything the room played before that. `markPlaybackArrival` must run
   before the write and before any `await`. Serializing socket messages would not
   cover this: those readers arrive on the `chrome.runtime` channel, not the socket.
+- **Infer changes in downlink delay only from live playback.** On the same
+  socket, room, video and base rate, compare the interval between age-adjusted
+  local arrivals with two durations — the server interval and the media advance
+  divided by the base rate. Only the change supported by both can move the
+  estimate, bounded to 2.5s. A server clock step alone must neither add nor
+  discard delay when local cadence agrees with playback. A replay cannot seed
+  the estimate. The first snapshot has no baseline for measuring transit time.
 - **After any `await`, confirm the room state you hold is still the current one
   before compensating or delivering it.** Handlers are started per socket message
   with `void handleServerMessage(...)` and do not serialize, so a newer state can

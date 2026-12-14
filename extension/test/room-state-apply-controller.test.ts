@@ -104,6 +104,7 @@ function createController(overrides: {
     logIgnoredRemotePlayback: () => {},
     getPendingLocalPlaybackOverrideDecision: () => ({ shouldIgnore: false }),
     shouldCancelActiveSoftApplyForPlayback: () => null,
+    getActiveCorrectionBaseRate: () => null,
     shouldApplySelfPlayback: () => false,
     shouldIgnoreRemotePlaybackApply: () => false,
     shouldSuppressRemotePlaybackByCooldown: () => false,

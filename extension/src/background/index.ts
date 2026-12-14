@@ -135,8 +135,7 @@ const roomSessionController = createRoomSessionController({
   notifyContentScripts,
   compensateRoomState: (state, anchorAtMs) =>
     clockController.compensateRoomState(state, anchorAtMs),
-  markPlaybackArrival: (playback, atMs) =>
-    clockController.markPlaybackArrival(playback, atMs),
+  markPlaybackArrival: clockController.markPlaybackArrival,
   clearPendingLocalShare: (reason) =>
     shareController.clearPendingLocalShare(reason),
   expirePendingLocalShareIfNeeded: () =>

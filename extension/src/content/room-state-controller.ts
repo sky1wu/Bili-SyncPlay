@@ -116,6 +116,7 @@ export function createRoomStateController(args: {
     rttMs: number | null;
   }): void {
     const previousRoomCode = args.runtimeState.activeRoomCode;
+    if (!payload.connected) args.runtimeState.pendingPlaybackDrift = null;
     setRoomMembership(args.runtimeState, payload.roomCode, payload.memberId);
     args.runtimeState.rttMs = payload.rttMs;
     const roomChanged = Boolean(

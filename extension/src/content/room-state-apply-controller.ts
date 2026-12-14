@@ -8,6 +8,7 @@ import type {
   SharedVideoToastPayload,
 } from "../shared/messages";
 import { decidePlaybackApplication } from "./playback-apply";
+import { pendingDriftAfterSample } from "./playback-drift-filter";
 import {
   canApplyPlaybackImmediately,
   createProgrammaticPlaybackSignature,
@@ -119,6 +120,7 @@ export function createRoomStateApplyController(args: {
   shouldCancelActiveSoftApplyForPlayback: (
     playback: PlaybackState | null,
   ) => string | null;
+  getActiveCorrectionBaseRate: (normalizedUrl: string | null) => number | null;
   shouldApplySelfPlayback: (
     video: HTMLVideoElement,
     playback: PlaybackState,
@@ -462,6 +464,18 @@ export function createRoomStateApplyController(args: {
       localMemberId: args.runtimeState.localMemberId,
     });
 
+    // Even a debounced pause breaks a run of continuous playback. Replayed
+    // versions, however, cannot clear or confirm a newer candidate.
+    if (
+      decision.kind !== "ignore-stale-playback" &&
+      (decision.kind !== "apply" ||
+        decision.isSelfPlayback ||
+        state.playback?.playState !== "playing" ||
+        state.playback.syncIntent)
+    ) {
+      args.runtimeState.pendingPlaybackDrift = null;
+    }
+
     // Before any other handling, decide whether an existing deferred paused
     // should be dropped because a newer room state has just arrived. We must
     // do this BEFORE deferring a new paused so that paused→paused chains
@@ -740,6 +754,7 @@ export function createRoomStateApplyController(args: {
 
     const video = args.getVideoElement();
     if (!video) {
+      args.runtimeState.pendingPlaybackDrift = null;
       args.debugLog(
         `Deferred room state because video element is not ready for ${state.sharedVideo.url}`,
       );
@@ -807,17 +822,41 @@ export function createRoomStateApplyController(args: {
       return;
     }
 
-    const softApplyCancelReason = args.shouldCancelActiveSoftApplyForPlayback(
-      state.playback,
-    );
-    if (softApplyCancelReason) {
-      args.cancelActiveSoftApply(video, softApplyCancelReason);
-    }
-
+    // Consume the version even when the position is suspect. Hydration or a
+    // membership update can redeliver the same snapshot with a new target time.
     args.lastAppliedVersionByActor.set(state.playback.actorId, {
       serverTime: state.playback.serverTime,
       seq: state.playback.seq,
     });
+
+    const softApplyCancelReason = args.shouldCancelActiveSoftApplyForPlayback(
+      state.playback,
+    );
+    if (!decision.isSelfPlayback) {
+      args.runtimeState.pendingPlaybackDrift = pendingDriftAfterSample({
+        state: args.runtimeState,
+        video,
+        playback: state.playback,
+        now: monotonicNow(),
+        correctionBaseRate: args.getActiveCorrectionBaseRate(
+          normalizedPlaybackUrl,
+        ),
+        targetShifted: softApplyCancelReason === "target-shifted",
+      });
+      if (args.runtimeState.pendingPlaybackDrift) {
+        args.rememberRemoteFollowPlayingWindow(state.playback);
+        args.logIgnoredRemotePlayback({
+          playback: state.playback,
+          video,
+          result: "awaiting-drift-confirmation",
+          extra: `seq=${state.playback.seq}`,
+        });
+        return;
+      }
+    }
+    if (softApplyCancelReason) {
+      args.cancelActiveSoftApply(video, softApplyCancelReason);
+    }
 
     if (
       decision.isSelfPlayback &&

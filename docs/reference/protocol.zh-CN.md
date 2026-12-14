@@ -8,8 +8,8 @@
 
 | 常量                       | 位置                                    | 当前值 | 含义                                              |
 | -------------------------- | --------------------------------------- | ------ | ------------------------------------------------- |
-| `PROTOCOL_VERSION`         | `packages/protocol/src/types/common.ts` | `5`    | 扩展在 `room:create` / `room:join` 中携带的版本号 |
-| `CURRENT_PROTOCOL_VERSION` | `server/src/messages.ts`                | `5`    | 服务端当前使用的版本                              |
+| `PROTOCOL_VERSION`         | `packages/protocol/src/types/common.ts` | `6`    | 扩展在 `room:create` / `room:join` 中携带的版本号 |
+| `CURRENT_PROTOCOL_VERSION` | `server/src/messages.ts`                | `6`    | 服务端当前使用的版本                              |
 | `MIN_PROTOCOL_VERSION`     | `server/src/messages.ts`                | `1`    | 服务端仍接受的最老客户端版本                      |
 
 客户端在 `room:create` / `room:join` 的 payload 中携带 `protocolVersion`；低于 `MIN_PROTOCOL_VERSION` 的客户端会被以 `unsupported_protocol_version` 错误码拒绝。未携带 `protocolVersion` 的旧客户端按 `server/src/messages.ts` 中的兼容策略处理。
@@ -75,7 +75,7 @@
 | --------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------- |
 | `room:created`        | `{ roomCode, memberId, joinToken, memberToken, serverProtocolVersion? }` | 房间已创建，携带邀请与会话 token                                                      |
 | `room:joined`         | `{ roomCode, memberId, memberToken, serverProtocolVersion? }`            | 加入成功，返回本次会话的 `memberToken`（重连携带仍有效的旧 token 时复用，否则新签发） |
-| `room:state`          | `RoomState & { playbackAgeMs? }`                                         | 房间完整快照（加入后、按请求、共享视频/播放状态变化时）                               |
+| `room:state`          | `RoomState & { playbackAgeMs?, relayElapsedMs? }`                        | 房间完整快照（加入后、按请求、共享视频/播放状态变化时）                               |
 | `room:member-joined`  | `{ roomCode, member: RoomMember }`                                       | 成员加入（增量消息，发给 `protocolVersion >= 2` 客户端）                              |
 | `room:member-left`    | `{ roomCode, member: RoomMember }`                                       | 成员离开（增量消息，发给 `protocolVersion >= 2` 客户端）                              |
 | `error`               | `{ code: ErrorCode, message }`                                           | 请求失败                                                                              |
@@ -96,6 +96,12 @@
 - **只传时长，不传时刻。** 时长跨两个不一致的钟是安全的：接收端只是把它加到自己的锚上。时刻则不然，接收端必须拿服务端时刻减本地时刻，量到的是钟差而非流逝时间（见[运行时不变量](./invariants.zh-CN.md)的「播放计时不变量」一节）。
 
 接收端把它从该消息的本地到达时刻里减去，得到位置外推所用的锚（`extension/src/background/clock-sync.ts`）；缺失（旧服务端）、为负或大得不合理的值一律忽略。缺失即"视为最新"，也就是 #212 之前的行为。
+
+### 连接内的发送间隔（v6）
+
+服务端仅向声明 `protocolVersion >= 6` 的连接发送 `relayElapsedMs`。这是自本连接首次发送含播放快照的 `room:state` 以来经过的单调毫秒数，首条为 0。接收端在同一连接和房间内比较两次读数，扣除各自的快照年龄，再与视频推进时长及本地到达间隔核对。服务端校时不会改变单调间隔。两个下发字段都在进入房间存储之前剥离。
+
+这是兼容性新增字段，最低版本仍为 1。建议先升级服务端。新版扩展连接旧服务端时会使用相邻 `serverTime` 的差值，若校时与延迟同时发生，估计可能失效。旧版扩展继续收到原格式。
 
 ### 公告
 
@@ -119,7 +125,7 @@ type Announcement = {
 
 ### 时钟同步
 
-`sync:ping` / `sync:pong` 实现 NTP 式往返：客户端比较 `clientSendTime`、`serverReceiveTime`、`serverSendTime` 与自身接收时间估算时钟偏移，扩展端由 `clock-controller.ts` 维护该偏移。自 #210 起该偏移只是弹窗里展示的诊断值，不再参与播放：位置改由本地单调锚点外推，`PlaybackState.serverTime` 仅作为快照的服务端版本标签使用。
+`sync:ping` / `sync:pong` 实现 NTP 式往返：客户端比较 `clientSendTime`、`serverReceiveTime`、`serverSendTime` 与自身接收时间估算时钟偏移，扩展端由 `clock-controller.ts` 维护该偏移。自 #210 起该偏移只是弹窗里展示的诊断值，不再参与播放：位置改由本地单调锚点外推。`PlaybackState.serverTime` 仍标识快照版本，缺少连接内单调计时时也用于计算服务端更新间隔。
 
 ## 错误码（`ErrorCode`）
 

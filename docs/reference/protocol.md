@@ -8,8 +8,8 @@
 
 | Constant                   | Location                                | Value | Meaning                                                      |
 | -------------------------- | --------------------------------------- | ----- | ------------------------------------------------------------ |
-| `PROTOCOL_VERSION`         | `packages/protocol/src/types/common.ts` | `5`   | Version sent by the extension in `room:create` / `room:join` |
-| `CURRENT_PROTOCOL_VERSION` | `server/src/messages.ts`                | `5`   | Version the server currently speaks                          |
+| `PROTOCOL_VERSION`         | `packages/protocol/src/types/common.ts` | `6`   | Version sent by the extension in `room:create` / `room:join` |
+| `CURRENT_PROTOCOL_VERSION` | `server/src/messages.ts`                | `6`   | Version the server currently speaks                          |
 | `MIN_PROTOCOL_VERSION`     | `server/src/messages.ts`                | `1`   | Oldest client version the server still accepts               |
 
 Clients send `protocolVersion` inside the `room:create` / `room:join` payload; the server rejects clients below `MIN_PROTOCOL_VERSION` with the `unsupported_protocol_version` error code. Legacy clients that omit `protocolVersion` are treated according to the server's compatibility policy in `server/src/messages.ts`.
@@ -78,7 +78,7 @@ and leave its cached `sharedVideo` untouched.
 | --------------------- | ------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
 | `room:created`        | `{ roomCode, memberId, joinToken, memberToken, serverProtocolVersion? }` | Room created; carries the invite and session tokens                                                                                     |
 | `room:joined`         | `{ roomCode, memberId, memberToken, serverProtocolVersion? }`            | Join succeeded; returns the session `memberToken` (a rejoin with a still-valid previous token reuses it, otherwise a new one is issued) |
-| `room:state`          | `RoomState & { playbackAgeMs? }`                                         | Full room snapshot (after join, on request, on shared-video / playback changes)                                                         |
+| `room:state`          | `RoomState & { playbackAgeMs?, relayElapsedMs? }`                        | Full room snapshot (after join, on request, on shared-video / playback changes)                                                         |
 | `room:member-joined`  | `{ roomCode, member: RoomMember }`                                       | Member joined (delta, sent to `protocolVersion >= 2` clients)                                                                           |
 | `room:member-left`    | `{ roomCode, member: RoomMember }`                                       | Member left (delta, sent to `protocolVersion >= 2` clients)                                                                             |
 | `error`               | `{ code: ErrorCode, message }`                                           | Request failed                                                                                                                          |
@@ -99,6 +99,12 @@ Two rules keep it sound, neither of which the type system enforces:
 - **A duration, never a timestamp.** A duration is safe across two disagreeing clocks — the receiver only adds it to an anchor of its own. A timestamp would force the receiver to subtract a server time from a local one, which measures the clock disagreement rather than elapsed time (see the [playback timing invariants](./invariants.md#playback-timing-invariants)).
 
 Receivers subtract it from the message's local arrival time to get the anchor the position is extrapolated from (`extension/src/background/clock-sync.ts`), ignoring values that are absent (legacy server), negative, or implausibly large. Absent means "assume current", the pre-#212 behaviour.
+
+### Relay timing (v6)
+
+Only connections advertising `protocolVersion >= 6` receive `relayElapsedMs`. It counts monotonic milliseconds since the first `room:state` with playback sent on this socket, starting at zero. Within one socket and room the receiver subtracts each snapshot’s age before differencing the readings. It compares that interval with media progression and local arrival spacing. Server wall-clock adjustments leave the monotonic interval intact. Both delivery fields are stripped before storage.
+
+This additive change keeps the minimum version at 1. Deploy the server first when possible. New extensions on older servers fall back to differences between consecutive `serverTime` values, which can be unreliable when the wall clock steps as network delay changes. Older extensions still receive the previous format.
 
 ### Announcements
 
@@ -122,7 +128,7 @@ type Announcement = {
 
 ### Clock synchronization
 
-`sync:ping` / `sync:pong` implement an NTP-style exchange: the client compares `clientSendTime`, `serverReceiveTime`, `serverSendTime`, and its own receive time to estimate the clock offset, which the extension's `clock-controller.ts` maintains. As of #210 that offset is a diagnostic shown in the popup, not an input to playback: positions are extrapolated from a local monotonic anchor instead, and `PlaybackState.serverTime` is used only as the server's version tag for a snapshot.
+`sync:ping` / `sync:pong` implement an NTP-style exchange: the client compares `clientSendTime`, `serverReceiveTime`, `serverSendTime`, and its own receive time to estimate the clock offset, which the extension's `clock-controller.ts` maintains. As of #210 that offset is a diagnostic shown in the popup, not an input to playback: positions are extrapolated from a local monotonic anchor instead, and `PlaybackState.serverTime` provides a version tag and a fallback interval when relay timing is unavailable.
 
 ## Error Codes (`ErrorCode`)
 

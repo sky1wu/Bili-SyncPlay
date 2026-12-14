@@ -5,6 +5,7 @@ import type {
 } from "@bili-syncplay/protocol";
 import {
   extrapolatePlayingRoomState,
+  resolveContinuousPlaybackAnchorAtMs,
   CLOCK_SYNC_INTERVAL_MS,
   updateClockSample,
 } from "./clock-sync";
@@ -34,6 +35,8 @@ export interface ClockController {
   markPlaybackArrival(
     playback: PlaybackState | null | undefined,
     atMs: number,
+    roomCode: string,
+    relayAnchorMs?: number,
   ): void;
 }
 
@@ -75,8 +78,17 @@ export function createClockController(args: {
   getMonotonicNow?: () => number;
 }): ClockController {
   const monotonicNow = () => args.getMonotonicNow?.() ?? performance.now();
-  // When the snapshot we are currently extrapolating from first reached us.
-  let playbackAnchor: { key: string; atMs: number } | null = null;
+  let playbackAnchor: {
+    key: string;
+    atMs: number;
+    roomCode: string;
+    socketGeneration: number;
+    source: {
+      playback: PlaybackState;
+      observedMs: number;
+      relayAnchorMs?: number;
+    } | null;
+  } | null = null;
   function syncClock(): void {
     if (!args.connectionState.connected) {
       return;
@@ -131,33 +143,12 @@ export function createClockController(args: {
     );
   }
 
-  /**
-   * Advance a room state's playback position to now.
-   *
-   * The elapsed time is measured from when this snapshot first arrived, on a
-   * monotonic local clock — never by comparing `serverTime` against a local
-   * timestamp, which spans two clocks (see `extrapolatePlayingRoomState`). A
-   * freshly arrived snapshot is therefore passed through as the sender reported
-   * it, and a replay (a tab binding late, a popup asking for current state) is
-   * advanced by the time that genuinely passed since it arrived.
-   *
-   * `anchorAtMs` (monotonic, same source as this controller's) is when the
-   * snapshot's position was true on this machine's clock, and callers handling a
-   * fresh `room:state` must pass it: work between arrival and here — persisting
-   * state, opening the shared video's tab — is not instant, and anchoring at this
-   * call instead would credit that time to nobody. The room kept playing through
-   * it, so the receiver would apply a position already that stale as though it
-   * were current and then have to seek. Omit it only when replaying a snapshot
-   * that was already anchored.
-   *
-   * It is arrival time minus the snapshot's age at arrival — see
-   * `resolvePlaybackAnchorAtMs`, which is what recovers the staleness a snapshot
-   * already had when it reached us (up to one broadcast interval, when joining a
-   * room mid-playback).
-   */
-  function markPlaybackArrival(
+  function rememberAnchor(
     playback: PlaybackState | null | undefined,
     atMs: number,
+    roomCode: string,
+    ingress: boolean,
+    relayAnchorMs?: number,
   ): void {
     if (!playback || playback.playState !== "playing") {
       // An anchor only ever describes the snapshot the room is currently playing
@@ -168,19 +159,42 @@ export function createClockController(args: {
     }
 
     const key = playbackSnapshotKey(playback);
-    if (!playbackAnchor || playbackAnchor.key !== key) {
-      playbackAnchor = { key, atMs };
+    const { socketGeneration } = args.connectionState;
+    const previous =
+      playbackAnchor?.roomCode === roomCode ? playbackAnchor : null;
+    // Cached snapshots still age during a reconnect. Only the evidence used
+    // to compare two deliveries is scoped to a socket.
+    const sameSocket = previous?.socketGeneration === socketGeneration;
+    if (previous?.key === key) {
+      // Replays and member deltas can only improve an anchor with earlier evidence.
+      previous.atMs = Math.min(previous.atMs, atMs);
+      if (
+        ingress &&
+        sameSocket &&
+        atMs <= (previous.source?.observedMs ?? previous.atMs)
+      ) {
+        previous.source = { playback, observedMs: atMs, relayAnchorMs };
+      }
       return;
     }
-    // Only ever earlier. The same snapshot can be presented more than once (a
-    // re-broadcast, a replay), and the room has been at that position since the
-    // first time it reached us, so the earliest evidence is the best evidence.
-    // With `playbackAgeMs` accounted for, two arrivals of one snapshot resolve to
-    // the same anchor no matter how far apart they land, so this only ever has to
-    // discard a reader's late, unaged guess.
-    if (atMs < playbackAnchor.atMs) {
-      playbackAnchor = { key, atMs };
-    }
+    // Only socket arrivals are evidence of downlink delay. A hydration read
+    // after a worker restart has no arrival stamp, even if it has serverTime.
+    const resolved =
+      ingress && sameSocket && previous?.source
+        ? resolveContinuousPlaybackAnchorAtMs(
+            { ...previous.source, anchorMs: previous.atMs },
+            playback,
+            atMs,
+            relayAnchorMs,
+          )
+        : atMs;
+    playbackAnchor = {
+      key,
+      atMs: resolved,
+      roomCode,
+      socketGeneration,
+      source: ingress ? { playback, observedMs: atMs, relayAnchorMs } : null,
+    };
   }
 
   function compensateRoomState(
@@ -196,12 +210,13 @@ export function createClockController(args: {
     // Anchors the snapshot if ingress did not already (a replay of a snapshot from
     // a previous service-worker session has no anchor), and corrects one that a
     // reader established late.
-    markPlaybackArrival(state.playback, anchorAtMs ?? now);
+    rememberAnchor(state.playback, anchorAtMs ?? now, state.roomCode, false);
     return extrapolatePlayingRoomState(state, now - playbackAnchor!.atMs);
   }
 
   return {
-    markPlaybackArrival,
+    markPlaybackArrival: (playback, atMs, roomCode, relayAnchorMs) =>
+      rememberAnchor(playback, atMs, roomCode, true, relayAnchorMs),
     syncClock,
     startClockSyncTimer,
     stopClockSyncTimer,

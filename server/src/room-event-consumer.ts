@@ -119,7 +119,7 @@ export async function createRoomEventConsumer(options: {
           // before this join/leave — exactly the case the age exists for.
           options.send(session.socket, {
             type: "room:state",
-            payload: withPlaybackAge(roomState, now()),
+            payload: withPlaybackAge(roomState, now(), session),
           });
         }
 
@@ -166,7 +166,7 @@ export async function createRoomEventConsumer(options: {
           }
           options.send(session.socket, {
             type: "room:state",
-            payload: withPlaybackAge(state, now()),
+            payload: withPlaybackAge(state, now(), session),
           });
         }
       }

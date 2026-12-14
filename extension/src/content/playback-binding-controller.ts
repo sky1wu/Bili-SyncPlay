@@ -1403,6 +1403,7 @@ export function createPlaybackBindingController(args: {
         scheduleBroadcast(video, "play", 180);
       },
       onPause: () => {
+        args.runtimeState.pendingPlaybackDrift = null;
         const currentVideo = args.getSharedVideo();
         const continueOrdinaryPause = () => {
           if (hasRecentUserGesture()) {
@@ -1507,14 +1508,17 @@ export function createPlaybackBindingController(args: {
         });
       },
       onWaiting: () => {
+        args.runtimeState.pendingPlaybackDrift = null;
         args.runtimeState.lastBufferSignalAt = monotonicNow();
         scheduleBroadcast(video, "waiting");
       },
       onStalled: () => {
+        args.runtimeState.pendingPlaybackDrift = null;
         args.runtimeState.lastBufferSignalAt = monotonicNow();
         scheduleBroadcast(video, "stalled");
       },
       onLoadedMetadata: () => {
+        args.runtimeState.pendingPlaybackDrift = null;
         if (!forcePauseWhileWaitingForInitialRoomState(video)) {
           args.applyPendingPlaybackApplication(video);
         }
@@ -1538,6 +1542,7 @@ export function createPlaybackBindingController(args: {
         scheduleBroadcast(video, "playing", 180);
       },
       onSeeking: () => {
+        args.runtimeState.pendingPlaybackDrift = null;
         if (hasRecentUserGesture()) {
           args.cancelActiveSoftApply(video, "seek");
         }
@@ -1563,6 +1568,7 @@ export function createPlaybackBindingController(args: {
       },
       onRateChange: () => {
         if (!shouldTreatRateChangeAsProgrammatic(video)) {
+          args.runtimeState.pendingPlaybackDrift = null;
           rememberExplicitUserAction("ratechange");
           // Drop the rate-catch-up session (without restoring its stale snapshot
           // rate) only on a genuine IN-PLAYER gesture. shouldTreatRateChange...
@@ -1597,6 +1603,7 @@ export function createPlaybackBindingController(args: {
         scheduleBroadcast(video, "ratechange", 120);
       },
       onEnded: () => {
+        args.runtimeState.pendingPlaybackDrift = null;
         // DIAGNOSTIC: confirm the natural-end event actually fires. A seek to
         // the very end can make Bilibili's multipart player advance to the next
         // part without an `ended`, so the end-suppression marker is never armed.
@@ -1626,6 +1633,7 @@ export function createPlaybackBindingController(args: {
     });
 
     if (boundNewElement) {
+      args.runtimeState.pendingPlaybackDrift = null;
       if (
         !video.paused ||
         (args.runtimeState.pauseStartedAt > 0 &&
