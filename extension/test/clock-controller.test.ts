@@ -283,6 +283,38 @@ test("small repeated server clock adjustments do not accumulate as downlink dela
   }
 });
 
+test("downlink delay starting in the same interval as a server clock step uses relay duration", () => {
+  for (const step of [-1250, 1250]) {
+    const { controller, setMonotonicNow } = createHarness();
+    for (const [seq, lag] of [
+      [1, 0],
+      [2, 1480],
+      [3, 1480],
+      [4, 0],
+    ]) {
+      const elapsed = (seq - 1) * 2125;
+      const state = roomState({
+        seq,
+        currentTime: 42 + elapsed / 1000,
+        serverTime: 10000 + elapsed + (seq === 1 ? 0 : step),
+      });
+      const at = 1000 + elapsed + lag;
+      setMonotonicNow(at);
+      controller.markPlaybackArrival(
+        state.playback,
+        at,
+        state.roomCode,
+        elapsed,
+      );
+      assert.equal(
+        controller.compensateRoomState(state).playback!.currentTime,
+        state.playback!.currentTime + lag / 1000,
+        `seq=${seq}, step=${step}`,
+      );
+    }
+  }
+});
+
 test("a freshly arrived snapshot is passed through as reported", () => {
   const { controller } = createHarness();
 

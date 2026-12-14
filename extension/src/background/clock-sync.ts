@@ -254,9 +254,15 @@ const MAX_ADDED_DOWNLINK_MS = 2_500;
  * carries the same extra delay through steady ticks without adding it twice.
  */
 export function resolveContinuousPlaybackAnchorAtMs(
-  previous: { playback: PlaybackState; observedMs: number; anchorMs: number },
+  previous: {
+    playback: PlaybackState;
+    observedMs: number;
+    anchorMs: number;
+    relayAnchorMs?: number;
+  },
   next: PlaybackState,
   anchorMs: number,
+  relayAnchorMs?: number,
 ): number {
   const last = previous.playback;
   if (
@@ -268,7 +274,12 @@ export function resolveContinuousPlaybackAnchorAtMs(
   ) {
     return anchorMs;
   }
-  const serverInterval = next.serverTime - last.serverTime;
+  // Use two readings from the same relay clock. Older servers only supply
+  // wall timestamps, which can jump at the exact moment the link slows down.
+  const serverInterval =
+    relayAnchorMs !== undefined && previous.relayAnchorMs !== undefined
+      ? relayAnchorMs - previous.relayAnchorMs
+      : next.serverTime - last.serverTime;
   const mediaInterval =
     ((next.currentTime - last.currentTime) * 1000) / next.playbackRate;
   if (mediaInterval <= 0 || mediaInterval > MAX_CONTINUOUS_INTERVAL_MS) {

@@ -36,6 +36,7 @@ export interface ClockController {
     playback: PlaybackState | null | undefined,
     atMs: number,
     roomCode: string,
+    relayAnchorMs?: number,
   ): void;
 }
 
@@ -82,7 +83,11 @@ export function createClockController(args: {
     atMs: number;
     roomCode: string;
     socketGeneration: number;
-    source: { playback: PlaybackState; observedMs: number } | null;
+    source: {
+      playback: PlaybackState;
+      observedMs: number;
+      relayAnchorMs?: number;
+    } | null;
   } | null = null;
   function syncClock(): void {
     if (!args.connectionState.connected) {
@@ -143,6 +148,7 @@ export function createClockController(args: {
     atMs: number,
     roomCode: string,
     ingress: boolean,
+    relayAnchorMs?: number,
   ): void {
     if (!playback || playback.playState !== "playing") {
       // An anchor only ever describes the snapshot the room is currently playing
@@ -167,7 +173,7 @@ export function createClockController(args: {
         sameSocket &&
         atMs <= (previous.source?.observedMs ?? previous.atMs)
       ) {
-        previous.source = { playback, observedMs: atMs };
+        previous.source = { playback, observedMs: atMs, relayAnchorMs };
       }
       return;
     }
@@ -179,6 +185,7 @@ export function createClockController(args: {
             { ...previous.source, anchorMs: previous.atMs },
             playback,
             atMs,
+            relayAnchorMs,
           )
         : atMs;
     playbackAnchor = {
@@ -186,7 +193,7 @@ export function createClockController(args: {
       atMs: resolved,
       roomCode,
       socketGeneration,
-      source: ingress ? { playback, observedMs: atMs } : null,
+      source: ingress ? { playback, observedMs: atMs, relayAnchorMs } : null,
     };
   }
 
@@ -208,8 +215,8 @@ export function createClockController(args: {
   }
 
   return {
-    markPlaybackArrival: (playback, atMs, roomCode) =>
-      rememberAnchor(playback, atMs, roomCode, true),
+    markPlaybackArrival: (playback, atMs, roomCode, relayAnchorMs) =>
+      rememberAnchor(playback, atMs, roomCode, true, relayAnchorMs),
     syncClock,
     startClockSyncTimer,
     stopClockSyncTimer,

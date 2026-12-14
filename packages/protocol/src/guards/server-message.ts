@@ -126,12 +126,14 @@ export function isRoomStatePayload(value: unknown): value is RoomStatePayload {
   if (!isRecord(value) || !isRoomState(value)) {
     return false;
   }
-  const { playbackAgeMs } = value;
+  const { playbackAgeMs, relayElapsedMs } = value;
   // A negative age is not a duration; rejecting it here keeps receivers from
   // having to decide what "the snapshot is from the future" means.
   return (
-    playbackAgeMs === undefined ||
-    (isFiniteNumber(playbackAgeMs) && playbackAgeMs >= 0)
+    (playbackAgeMs === undefined ||
+      (isFiniteNumber(playbackAgeMs) && playbackAgeMs >= 0)) &&
+    (relayElapsedMs === undefined ||
+      (isFiniteNumber(relayElapsedMs) && relayElapsedMs >= 0))
   );
 }
 

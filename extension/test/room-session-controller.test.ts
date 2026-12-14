@@ -30,6 +30,7 @@ function createControllerHarness(options?: {
   }> = [];
   const arrivalMarks: Array<{
     roomCode: string;
+    relayAnchorMs?: number;
     currentTime: number | undefined;
     atMs: number;
     persistCallsSoFar: number;
@@ -84,9 +85,10 @@ function createControllerHarness(options?: {
       compensateCalls.push({ state, anchorAtMs });
       return state;
     },
-    markPlaybackArrival: (playback, atMs, roomCode) => {
+    markPlaybackArrival: (playback, atMs, roomCode, relayAnchorMs) => {
       arrivalMarks.push({
         roomCode,
+        relayAnchorMs,
         currentTime: playback?.currentTime,
         atMs,
         persistCallsSoFar: persistReasons.length,
@@ -845,11 +847,15 @@ test("a snapshot the server reported as stale anchors before it arrived", async 
       },
       members: [{ id: "member-1", name: "Alice" }],
       playbackAgeMs: 2_100,
+      relayElapsedMs: 0,
     },
   } satisfies ServerMessage);
 
   assert.equal(harness.arrivalMarks[0]?.atMs, 7_900);
   assert.equal(harness.arrivalMarks[0]?.roomCode, "ROOM12");
+  assert.equal(harness.arrivalMarks[0]?.relayAnchorMs, -2100);
+  assert.ok(!("relayElapsedMs" in (harness.runtimeState.room.roomState ?? {})));
+  assert.ok(!("relayElapsedMs" in (harness.compensateCalls[0]?.state ?? {})));
   assert.equal(harness.compensateCalls[0]?.anchorAtMs, 7_900);
   // Never stored or forwarded: the age is only true at the instant it was sent,
   // and this state goes on to storage and to member-delta rewraps.

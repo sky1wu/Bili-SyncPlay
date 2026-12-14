@@ -1,5 +1,9 @@
 import type { RoomState, RoomStatePayload } from "@bili-syncplay/protocol";
 
+const RELAY_ELAPSED_PROTOCOL_VERSION = 6;
+// Per recipient, never room data. A replacement socket starts a new timeline.
+const firstPlaybackSend = new WeakMap<object, number>();
+
 /**
  * Stamp a `room:state` payload with how stale its playback snapshot is.
  *
@@ -31,12 +35,24 @@ import type { RoomState, RoomStatePayload } from "@bili-syncplay/protocol";
 export function withPlaybackAge(
   state: RoomState,
   sentAtMs: number,
+  recipient: { socket: object | null; protocolVersion?: number },
+  monotonicMs = performance.now(),
 ): RoomStatePayload {
   if (!state.playback) {
     return state;
   }
-  return {
+  const payload: RoomStatePayload = {
     ...state,
     playbackAgeMs: Math.max(0, sentAtMs - state.playback.serverTime),
   };
+  if (
+    recipient.socket &&
+    (recipient.protocolVersion ?? 1) >= RELAY_ELAPSED_PROTOCOL_VERSION
+  ) {
+    const first = firstPlaybackSend.get(recipient.socket);
+    if (first === undefined)
+      firstPlaybackSend.set(recipient.socket, monotonicMs);
+    payload.relayElapsedMs = Math.floor(monotonicMs - (first ?? monotonicMs));
+  }
+  return payload;
 }

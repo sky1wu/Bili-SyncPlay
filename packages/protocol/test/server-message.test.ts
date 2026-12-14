@@ -564,6 +564,30 @@ function roomStatePayload(
   };
 }
 
+test("room:state accepts optional non-negative finite relay elapsed time", () => {
+  for (const relayElapsedMs of [
+    undefined,
+    0,
+    1234.5,
+    -1,
+    Infinity,
+    NaN,
+    null,
+    "40",
+  ]) {
+    assert.equal(
+      isServerMessage({
+        type: "room:state",
+        payload: roomStatePayload({ relayElapsedMs }),
+      }),
+      relayElapsedMs === undefined ||
+        (typeof relayElapsedMs === "number" &&
+          Number.isFinite(relayElapsedMs) &&
+          relayElapsedMs >= 0),
+    );
+  }
+});
+
 test("accepts room:state carrying a playback age", () => {
   assert.equal(
     isServerMessage({
