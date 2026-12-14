@@ -64,6 +64,33 @@ When a high-severity audit finding appears:
 3. Keep the expiry date short. Expired, malformed, or missing-expiry entries fail the gate automatically.
 4. Remove the allowlist entry in the same change that fixes or removes the vulnerable dependency.
 
+## Two-browser playback under network delay
+
+On Linux or WSL, install the project dependencies, then run `npm run bench:weak-network:setup` once from the repository root. This installs Playwright Core in `bench/node_modules` and prepares Chromium and FFmpeg. Set `FFMPEG_PATH` to use a system FFmpeg.
+
+```bash
+npm run bench:weak-network -- --scenario spike
+npm run bench:weak-network -- --scenario spike --duration-seconds 70 --baseline 1fb366a
+npm run bench:weak-network -- --scenario sustained --clock-step-ms 1250 --clock-step-at start
+npm run bench:weak-network -- --baseline 1fb366a --output .tmp/weak-network/comparison.json
+```
+
+Each run starts two isolated Chromium profiles with the full extension, an in-memory sync server and a loopback WebSocket relay. A creates the room and shares a video with B. Requests for the video page are fulfilled locally with a generated WebM. No login or Bilibili connection is needed. Use a trusted, compatible local Git revision for the baseline. Only `extension/src` comes from that revision. Both builds use the current build scripts, protocol and server. Builds and profiles live in temporary directories, leaving `extension/dist` untouched.
+
+All scenarios run sequentially by default with 15 seconds of injection and 8 seconds of recovery. Adjust with `--duration-seconds` and `--recovery-seconds`. The default `--link b` affects both directions on B. Other options are `a`, `a-up`, `a-down`, `b-up` and `b-down`. The relay preserves order per direction and delays application messages. A delay scenario fails if no playback traffic experiences the delay on the selected link.
+
+| Scenario            | Behavior                                                                                                               |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `normal`            | 20ms per direction, about 40ms round trip per client                                                                   |
+| `spike` / `backlog` | Delay the first playing update each minute per affected direction by 1.4s or 5s, then release queued messages in order |
+| `sustained`         | Add a steady 1.5s delay per affected direction                                                                         |
+| `jitter`            | Cycle through delays of 20–1500ms per message                                                                          |
+| `controls`          | On a normal link, click pause, resume, seek forward 5s and switch to 1.5× on A, then verify B responds                 |
+
+The default report is `.tmp/weak-network/results.json`. Samples taken roughly every 200ms record signed A minus B position in `driftMs`. Summaries use absolute drift. Per-client counts and rates per minute include recovery and user actions. One action can trigger multiple `seeking` events. Rate changes count actual changes in playback speed. `recoveryMs` measures time after injection until the first two-second stretch of simultaneous playback within 450ms of each other, or `null` if none occurred. Control latencies are approximate differences between observed browser events. The fixture does not reproduce CDN buffering, decoder stalls or packet loss.
+
+Set `--clock-step-ms` to give the test server an isolated clock. Positive values step forward, negative values step back, and zero gives a stable control. Use `--clock-step-at start`, `middle` or `recovery` to select the boundary. The host clock is untouched. Downlink traces report the wall-clock interval (`serverMs`), rate-adjusted media interval (`mediaMs`) and monotonic send interval (`relayMs`) between successive playback snapshots.
+
 ## Benchmark Baselines
 
 Reproducible benchmark entry points live under `bench/`, covering the main high-load scenarios.

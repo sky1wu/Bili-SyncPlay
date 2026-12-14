@@ -250,13 +250,15 @@ export function createBenchMessageCollector(
   };
 }
 
-async function listenSingleNode(
+export async function listenSingleNode(
   securityConfig: SecurityConfig,
+  now?: () => number,
 ): Promise<BenchmarkServer> {
   const server = await createSyncServer(
     securityConfig,
     getDefaultPersistenceConfig(),
     {
+      now,
       logEvent: () => {},
       serviceVersion: "0.0.0-bench-single-node",
       adminUiConfig: { enabled: false },
