@@ -4877,6 +4877,40 @@ function createEchoHarness(
   });
 }
 
+test("local playback interruptions invalidate unconfirmed drift", (t) => {
+  const dom = installDomStub();
+  t.after(dom.restore);
+  dom.video.currentTime = 18.7;
+  const state = createContentRuntimeState();
+  const controller = createEchoHarness(state, () => 5_100);
+  controller.attachPlaybackListeners();
+  const sample = {
+    actorId: "peer",
+    receivedAt: 5000,
+    targetTime: 18,
+    playbackRate: 1,
+    lead: 0.7,
+    repeated: false,
+  };
+  for (const event of [
+    "seeking",
+    "pause",
+    "waiting",
+    "stalled",
+    "ratechange",
+    "loadedmetadata",
+    "ended",
+  ]) {
+    state.pendingPlaybackDrift = sample;
+    dom.listeners.get(event)?.(new Event(event));
+    assert.equal(state.pendingPlaybackDrift, null, event);
+  }
+  state.pendingPlaybackDrift = sample;
+  dom.replaceVideo(false);
+  controller.attachPlaybackListeners();
+  assert.equal(state.pendingPlaybackDrift, null);
+});
+
 test("playback binding controller does not record its own programmatic apply as a user action", () => {
   const dom = installDomStub();
   const runtimeState = createContentRuntimeState();

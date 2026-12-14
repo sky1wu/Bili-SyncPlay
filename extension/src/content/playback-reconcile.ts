@@ -43,7 +43,7 @@ function getPlaybackRateMultiplier(playbackRate: number | undefined): number {
   return Math.max(1, playbackRate ?? 1);
 }
 
-function getAdaptivePlayingThresholds(
+export function getAdaptivePlayingThresholds(
   playbackRate: number | undefined,
   hasActiveCatchUp: boolean,
 ): {

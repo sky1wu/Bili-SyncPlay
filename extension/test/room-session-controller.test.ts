@@ -29,6 +29,7 @@ function createControllerHarness(options?: {
     anchorAtMs: number | undefined;
   }> = [];
   const arrivalMarks: Array<{
+    roomCode: string;
     currentTime: number | undefined;
     atMs: number;
     persistCallsSoFar: number;
@@ -83,8 +84,9 @@ function createControllerHarness(options?: {
       compensateCalls.push({ state, anchorAtMs });
       return state;
     },
-    markPlaybackArrival: (playback, atMs) => {
+    markPlaybackArrival: (playback, atMs, roomCode) => {
       arrivalMarks.push({
+        roomCode,
         currentTime: playback?.currentTime,
         atMs,
         persistCallsSoFar: persistReasons.length,
@@ -847,6 +849,7 @@ test("a snapshot the server reported as stale anchors before it arrived", async 
   } satisfies ServerMessage);
 
   assert.equal(harness.arrivalMarks[0]?.atMs, 7_900);
+  assert.equal(harness.arrivalMarks[0]?.roomCode, "ROOM12");
   assert.equal(harness.compensateCalls[0]?.anchorAtMs, 7_900);
   // Never stored or forwarded: the age is only true at the instant it was sent,
   // and this state goes on to storage and to member-delta rewraps.

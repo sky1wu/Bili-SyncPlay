@@ -67,7 +67,11 @@ export function createRoomSessionController(args: {
   ensureSharedVideoOpen: (state: RoomState) => Promise<void>;
   notifyContentScripts: (message: BackgroundToContentMessage) => Promise<void>;
   compensateRoomState: (state: RoomState, anchorAtMs?: number) => RoomState;
-  markPlaybackArrival: (playback: RoomState["playback"], atMs: number) => void;
+  markPlaybackArrival: (
+    playback: RoomState["playback"],
+    atMs: number,
+    roomCode: string,
+  ) => void;
   clearPendingLocalShare: (reason: string) => void;
   expirePendingLocalShareIfNeeded: () => void;
   /**
@@ -578,7 +582,11 @@ export function createRoomSessionController(args: {
     // from here a rehydrating content script can read it and a member delta can
     // rewrap it, and whichever of those compensates first must find the arrival
     // already recorded rather than anchoring the snapshot at its own moment.
-    args.markPlaybackArrival(resolvedState.playback, playbackAnchorAtMs);
+    args.markPlaybackArrival(
+      resolvedState.playback,
+      playbackAnchorAtMs,
+      resolvedState.roomCode,
+    );
     args.roomSessionState.roomState = resolvedState;
     args.roomSessionState.roomCode = resolvedState.roomCode;
     args.connectionState.lastError = null;
