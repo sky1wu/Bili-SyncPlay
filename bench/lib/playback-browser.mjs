@@ -15,7 +15,7 @@ const fixture = `<!doctype html><title>Local Sync Test</title>
 
 // Build in a disposable directory beneath the workspace so module resolution
 // uses the installed dependencies. Never replace a developer's unpacked build.
-export async function buildExtension(dir, ref, url) {
+export async function buildIsolatedExtension(dir, url, ref) {
   await mkdir(path.join(dir, "scripts"), { recursive: true });
   for (const file of [
     "scripts/target-browser.mjs",
@@ -42,12 +42,16 @@ export async function buildExtension(dir, ref, url) {
       cwd: dir,
       env: {
         ...process.env,
-        BILI_SYNCPLAY_DEFAULT_SERVER_URL: url + "/a",
+        BILI_SYNCPLAY_DEFAULT_SERVER_URL: url,
         BILI_SYNCPLAY_EXTENSION_KEY: "",
       },
     },
   );
-  const dist = path.join(dir, "extension/dist");
+  return path.join(dir, "extension/dist");
+}
+
+export async function buildExtension(dir, ref, url) {
+  const dist = await buildIsolatedExtension(dir, url + "/a", ref);
   await writeFile(
     path.join(dist, "driver.html"),
     "<!doctype html><title>Local benchmark</title>",

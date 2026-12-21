@@ -1,0 +1,257 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { once, EventEmitter } from "node:events";
+import { WebSocket } from "ws";
+import { bounded, sourceLine, until, validateRestart } from "./runtime.mjs";
+
+// Chromium creates the action popup as "other", outside Playwright's
+// Page collection. Attach before its first script and use logpoints only.
+export async function observe(profile, dist, origin, clean) {
+  const [port, path] = (await readFile(profile + "/DevToolsActivePort", "utf8"))
+    .trim()
+    .split("\n");
+  assert.match(port, /^\d+$/);
+  assert.match(path, /^\/devtools\/browser\/[\da-f-]+$/i);
+  const ws = new WebSocket("ws://127.0.0.1:" + port + path, {
+    handshakeTimeout: 4000,
+  });
+  await once(ws, "open");
+  const pending = new Map(),
+    events = new EventEmitter();
+  let next = 0,
+    fatal;
+  function fail(error) {
+    fatal ??= error;
+    for (const finish of pending.values()) finish({ error });
+  }
+  ws.on("error", fail);
+  ws.on("close", () => fail(Error("Inspector closed")));
+  clean.push(async () => {
+    if (ws.readyState !== WebSocket.CLOSED) {
+      const closed = once(ws, "close");
+      ws.terminate();
+      await closed;
+    }
+  });
+  function send(method, params = {}, sessionId) {
+    if (fatal) throw fatal;
+    const id = ++next;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => finish({ error: true }), 5000);
+      function finish(msg) {
+        clearTimeout(timer);
+        pending.delete(id);
+        if (msg.error) reject(Error("CDP failed: " + method));
+        else resolve(msg.result);
+      }
+      pending.set(id, finish);
+      ws.send(JSON.stringify({ id, method, params, sessionId }));
+    });
+  }
+  ws.on("message", (raw) => {
+    const msg = JSON.parse(raw);
+    if (msg.id) pending.get(msg.id)?.(msg);
+    else events.emit(msg.method, msg.params, msg.sessionId);
+  });
+  const attach = async (targetId) =>
+    (await send("Target.attachToTarget", { targetId, flatten: true }))
+      .sessionId;
+  const targets = async () => (await send("Target.getTargets")).targetInfos;
+  const worker = async () =>
+    (await targets()).find(
+      (t) => t.type === "service_worker" && t.url === origin + "/background.js",
+    );
+  const target = await until(worker, "extension worker");
+  const workerSession = await attach(target.targetId);
+  const contexts = [],
+    disconnections = [],
+    popups = new Map();
+  let cleared = 0;
+  events.on("Runtime.executionContextsCleared", (_, sid) => {
+    if (sid === workerSession) cleared++;
+  });
+  events.on("Runtime.executionContextCreated", ({ context }, sid) => {
+    if (sid === workerSession)
+      contexts.push({ id: context.uniqueId, at: performance.now() });
+  });
+  events.on("Runtime.consoleAPICalled", ({ args }, sid) => {
+    const label = args[0]?.value;
+    if (sid === workerSession && label === "m0:disconnect")
+      disconnections.push(args[1]?.value);
+    if (typeof label === "string" && label.startsWith("m0:"))
+      popups
+        .get(sid)
+        ?.signals.push({ label, ok: args[1]?.value, at: performance.now() });
+  });
+  const [bg, popup] = await Promise.all(
+    ["background", "popup"].map((name) =>
+      readFile(dist + "/" + name + ".js", "utf8"),
+    ),
+  );
+  const point = (sid, name, lineNumber, label, expr = "true") =>
+    send(
+      "Debugger.setBreakpointByUrl",
+      {
+        url: origin + "/" + name + ".js",
+        lineNumber,
+        condition: '(console.debug("m0:' + label + '",' + expr + "), false)",
+      },
+      sid,
+    );
+  await send("Runtime.enable", {}, workerSession);
+  await until(() => contexts.length, "worker execution context");
+  let expected;
+  async function prepare({ targetInfo, sessionId, waitingForDebugger }) {
+    if (!waitingForDebugger) return;
+    try {
+      if (targetInfo.type !== "other") return;
+      const signals = [];
+      popups.set(sessionId, { sessionId, id: targetInfo.targetId, signals });
+      await send("Runtime.enable", {}, sessionId);
+      await send("Debugger.enable", {}, sessionId);
+      const query = sourceLine(popup, 'type: "popup:get-state"');
+      const saved = JSON.stringify(expected);
+      await Promise.all([
+        point(
+          sessionId,
+          "popup",
+          sourceLine(popup, "const port = chrome.runtime.connect"),
+          "connect",
+          "!document.querySelector('#create-room')",
+        ),
+        point(sessionId, "popup", query - 1, "query"),
+        point(
+          sessionId,
+          "popup",
+          query + 2,
+          "response",
+          "response?.payload?.serverUrl === " + saved,
+        ),
+        point(
+          sessionId,
+          "popup",
+          sourceLine(popup, "args.onState(message.payload)"),
+          "state",
+          "message.payload.serverUrl === " + saved,
+        ),
+      ]);
+    } finally {
+      await send("Runtime.runIfWaitingForDebugger", {}, sessionId);
+    }
+  }
+  events.on("Target.attachedToTarget", (event) => prepare(event).catch(fail));
+  await send("Target.setAutoAttach", {
+    autoAttach: true,
+    waitForDebuggerOnStart: true,
+    flatten: true,
+    filter: [{ type: "other" }],
+  });
+  return {
+    async open(driver, serverUrl) {
+      expected = serverUrl;
+
+      await bounded(
+        driver.evaluate(() => chrome.action.openPopup()),
+        "open popup",
+        10000,
+      );
+      const info = await until(async () => {
+        const matches = (await targets()).filter(
+          (t) => t.url === origin + "/popup.html",
+        );
+        assert.ok(matches.length <= 1);
+        return Array.from(popups.values()).find(
+          (p) => p.id === matches[0]?.targetId,
+        );
+      }, "action popup target");
+      const { sessionId, signals } = info;
+      const call = (method, params) => send(method, params, sessionId);
+      const read = async (expression) => {
+        const { result, exceptionDetails } = await call("Runtime.evaluate", {
+          expression,
+          returnByValue: true,
+          awaitPromise: true,
+        });
+        assert.ok(!exceptionDetails, "popup evaluation failed");
+        return result.value;
+      };
+      await until(
+        () =>
+          signals.some((e) => e.label === "m0:state") &&
+          signals.some((e) => e.label === "m0:response"),
+        "restored popup state",
+      );
+      assert.deepEqual(
+        signals.slice(0, 2).map((e) => e.label),
+        ["m0:connect", "m0:query"],
+      );
+      assert.ok(
+        signals.every((e) => e.ok),
+        "popup showed provisional settings",
+      );
+      const docs = await driver.evaluate(() =>
+        chrome.runtime.getContexts({ contextTypes: ["POPUP"] }),
+      );
+      assert.equal(docs.length, 1);
+      const documentId = docs[0].documentId;
+      assert.ok(documentId);
+      // The worker debugger is reset when Chrome starts a new execution context.
+      await send("Debugger.disable", {}, workerSession);
+      await send("Debugger.enable", {}, workerSession);
+      const previousDisconnects = disconnections.length;
+      const bp = await point(
+        workerSession,
+        "background",
+        sourceLine(bg, "port.onDisconnect.addListener(() => {") + 1,
+        "disconnect",
+        "popupPorts.has(port) && popupPorts.size===1",
+      );
+      assert.ok(bp.locations.length);
+      return {
+        call,
+        read,
+        documentId,
+        signals,
+        async close() {
+          await send("Target.closeTarget", { targetId: info.id });
+          await until(
+            async () =>
+              disconnections.length > previousDisconnects &&
+              disconnections.at(-1) === true &&
+              !(await targets()).some((t) => t.targetId === info.id),
+            "popup document and port closed",
+          );
+          popups.delete(sessionId);
+        },
+      };
+    },
+    async stop() {
+      const current = await worker();
+      assert.equal(current?.targetId, target.targetId);
+      const previous = contexts.at(-1);
+      const beforeClear = cleared;
+      const { success } = await send("Target.closeTarget", {
+        targetId: current.targetId,
+      });
+      assert.ok(success);
+      await until(async () => !(await worker()), "worker target gone");
+      const stopped = performance.now();
+      assert.equal(previous, contexts.at(-1));
+      return async (first) => {
+        const fresh = await until(
+          () => contexts.at(-1) !== previous && contexts.at(-1),
+          "new worker context",
+        );
+        return validateRestart({
+          target: current.targetId,
+          current: (await worker())?.targetId,
+          previous,
+          fresh,
+          first,
+          stopped,
+          cleared: cleared > beforeClear,
+        });
+      };
+    },
+  };
+}

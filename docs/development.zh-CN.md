@@ -64,6 +64,23 @@ CI 会在 `npm ci` 后执行 `npm run audit`。该门禁会运行 `npm audit --j
 3. 过期时间应尽量短。过期、格式错误或缺少过期时间的条目都会自动让门禁失败。
 4. 修复或移除漏洞依赖时，应在同一变更中删除对应白名单条目。
 
+## M0 浏览器可行性验证
+
+在 Linux 或 WSL 的仓库根目录安装项目依赖。Ubuntu 24.04 另需 `ffmpeg`（支持 VP8 和 Opus）、`openssl`、`libnss3-tools`、`redis-server`、`redis-tools`、`xvfb` 和 `xauth`。首次执行 setup 需要联网，运行测试使用本机回环地址和自动生成的视频。
+
+```bash
+npm run bench:weak-network:setup
+npm run bench:browser-spike -- --blank
+npm run bench:browser-spike
+npm run bench:browser-spike -- --audible
+npm run bench:browser-spike -- --clock
+xvfb-run -a npm run bench:browser-spike -- --headed
+```
+
+空白模式只检查浏览器启动和关闭。默认流程检查临时 Redis、两个扩展配置、证书、WSS、真实弹窗、剪贴板、worker 恢复和播放控制。`--audible` 保留接收端声音，必须观察到自动播放拒绝。`--clock` 只调整服务端的测试时钟。这三种选项互斥。`--headed` 可叠加使用，务必通过独立 Xvfb 运行，防止测试邀请串覆盖桌面剪贴板。请关闭会记录请求或 CDP 正文的调试开关。
+
+报告输出到标准输出，可用 `npm run --silent bench:browser-spike` 取纯 JSON。探针使用本轮临时 HOME 和 NSS 证书库，不需要导入系统证书。Redis 单独启动检查，不使用已有的 `REDIS_URL`，房间服务仍用内存。参见[结果及限制](./design/automated-real-browser-testing-design.zh-CN.md#m0-验证结果)。此命令只验证代表性路径。
+
 ## 双端弱网测试
 
 在 Linux 或 WSL 的项目根目录运行。先安装项目依赖，再执行一次 `npm run bench:weak-network:setup`，它将 Playwright Core 安装到 `bench/node_modules`，并准备 Chromium 和 FFmpeg。使用系统 FFmpeg 时可指定 `FFMPEG_PATH`。
