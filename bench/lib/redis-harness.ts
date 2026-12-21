@@ -94,6 +94,10 @@ export async function ensureRedis(required: boolean): Promise<RedisHarness> {
     };
   }
 
+  return startEphemeralRedis();
+}
+
+export async function startEphemeralRedis(): Promise<RedisHarness> {
   const port = await reservePort();
   const directory = await mkdtemp(join(tmpdir(), "bili-syncplay-bench-redis-"));
   const processRef = spawn(

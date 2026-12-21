@@ -1,6 +1,6 @@
 # 自动化实机测试：需求规格
 
-**状态：提案，尚未实现。**
+**M0 已有[可执行探针](../development.zh-CN.md#m0-浏览器可行性验证)。** 本规格描述后续目标，完整操作门禁尚未启用。
 
 **基线：`7e43f0f`（#335）。** 本文描述目标测试能力，不表示当前仓库已经具备这些能力。实现前后都应对照当前源码、浏览器支持范围和 CI 配置复核本文中的路径与命令。
 
@@ -18,6 +18,7 @@
 - 根脚本 `npm run test:e2e` 只调用 server workspace 的 `test/e2e-smoke.test.ts`；该测试用 Node WebSocket 客户端验证房间协议，不启动浏览器。
 - `npm run test:e2e:smoke:plan` 只输出一份 Playwright 计划，不执行计划中的 popup、background 或 content 流程。
 - [`npm run bench:weak-network`](../development.zh-CN.md#双端弱网测试) 已在两个独立 Chromium 中加载真实扩展，使用本地视频页和服务端测试正常播放、延迟突增、积压、持续延迟、抖动及正常网络下的播放控制。它直接发送 `popup:*` 消息，放宽自动播放策略，记录偏差和恢复时间，未按偏差或恢复超时判失败。
+- `npm run bench:browser-spike` 执行隔离的 Chromium 可行性验证，见[实测范围](./automated-real-browser-testing-design.zh-CN.md#m0-验证结果)。
 - GitHub Actions 的 `verify` job 构建 Chrome/Edge 与 Firefox 目标，但不加载扩展、不打开 Bilibili 页面，也不验证播放器行为。
 
 本提案要让以下链路从真实用户入口跑通，并在接收端未收敛或产生反向回声时自动判失败。

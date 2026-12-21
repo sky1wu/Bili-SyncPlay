@@ -64,6 +64,23 @@ When a high-severity audit finding appears:
 3. Keep the expiry date short. Expired, malformed, or missing-expiry entries fail the gate automatically.
 4. Remove the allowlist entry in the same change that fixes or removes the vulnerable dependency.
 
+## M0 browser feasibility probe
+
+Run from the repository root on Linux or WSL after installing project dependencies. On Ubuntu 24.04 install `ffmpeg` with VP8 and Opus, `openssl`, `libnss3-tools`, `redis-server`, `redis-tools`, `xvfb` and `xauth`. Setup needs network access. The probe uses loopback services and generated media.
+
+```bash
+npm run bench:weak-network:setup
+npm run bench:browser-spike -- --blank
+npm run bench:browser-spike
+npm run bench:browser-spike -- --audible
+npm run bench:browser-spike -- --clock
+xvfb-run -a npm run bench:browser-spike -- --headed
+```
+
+The blank mode checks launch and teardown. The default run checks a disposable Redis process, two isolated Chromium profiles, TLS, WSS, action popups, clipboard, worker recovery and player controls. Use `--audible` to require a real autoplay rejection or `--clock` for a drifting test server clock. Those modes and `--blank` are mutually exclusive. Always run `--headed` inside a dedicated Xvfb display to avoid overwriting the desktop clipboard. Keep raw protocol logging disabled.
+
+Use `npm run --silent bench:browser-spike` for JSON on stdout. Trust is scoped to temporary browser homes with isolated NSS databases. The Redis check ignores `REDIS_URL`. The room server uses memory. See the [probe results and limits](./design/automated-real-browser-testing-design.zh-CN.md#m0-验证结果) for the scope of these representative scenarios.
+
 ## Two-browser playback under network delay
 
 On Linux or WSL, install the project dependencies, then run `npm run bench:weak-network:setup` once from the repository root. This installs Playwright Core in `bench/node_modules` and prepares Chromium and FFmpeg. Set `FFMPEG_PATH` to use a system FFmpeg.
