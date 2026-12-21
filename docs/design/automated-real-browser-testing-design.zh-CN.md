@@ -2,7 +2,7 @@
 
 **状态：提案，尚未实现。**
 
-**基线：`6cc0702`（2026-08-03）。** 本文中的目录、脚本名和 CI job 名都是拟议接口；当前仓库中不存在 `packages/e2e` 和下文列出的浏览器 E2E 命令。
+**基线为 `7e43f0f`（#335）。** 现有 `bench:weak-network` 已能运行双 Chromium 基准。下文的 `packages/e2e`、`test:e2e:browser*` 和浏览器 CI 任务仍属提案。
 
 相关文档：
 
@@ -32,14 +32,15 @@
 - Playwright 能以 persistent context 加载 MV3 unpacked extension，并能取得 service worker、page、popup、trace 和网络路由。
 - 两个 persistent context 可以自然表达两个隔离用户。
 - admin-ui 可以复用同一测试运行器，不需要再维护一套浏览器断言框架。
-- 现有 `scripts/e2e-smoke-plan.mjs` 已把 Playwright 作为拟议工具，继续该方向能减少概念迁移。
+- 现有 [双端基准](../../bench/weak-network.mjs) 已验证两个隔离的浏览器配置、独立构建、回环服务和媒体采样，M0 可直接从这些实现开始。
 
 限制：
 
 - Playwright 扩展测试的可靠基线是其自带 Chromium，不能把结果标成稳定版 Chrome/Edge 已验证。
 - 扩展必须使用 persistent context；普通 `browser.newContext()` 不适用。
-- 纯渲染、输入和错误反馈可以通过 `chrome-extension://<id>/popup.html` 测试；凡是依赖活动 tab 的分享、打开共享视频等流程，都先激活 Bilibili tab，再通过 `chrome.action.openPopup()` 打开真实 action popup 并捕获其 page。Phase 0 必须证明目标 Chromium 支持这一入口。
-- `REQ-F032` 依赖测试运行器能主动终止而不是仅等待空闲挂起 MV3 service worker。Phase 0 必须用选定 Playwright/Chromium 版本证明：双方先通过真实入口绑定同一共享视频，浏览器调试协议再确实终止已加入该同步房间的目标扩展 worker；下一次 popup/content 生产事件重新启动 worker、恢复持久化房间会话并完成重连及跨端消息闭环，且恢复不是未真正失效的旧执行上下文、自动重试或测试后门造成的假象。popup 周期在终止前必须显式关闭旧 popup、确认旧文档及 port 消失，再从全新 action popup 触发；当前新 popup 先建立 runtime port、随后才查询状态。bootstrap pending 时首次查询可以返回默认过渡快照，不能要求它立即已入房；最终恢复由后续 port 更新与服务端房间收敛证明。受控页面重载则先请求页内分享按钮设置、随后才执行房间 hydration。首事件负责证明唤醒归因，查询/hydration 另负责证明对应消息路径工作，不能把后者倒推成唤醒源。只恢复未入房或没有共享视频的 popup 不算通过。Playwright 可以保留同一个 Worker 对象句柄，但不能把句柄存活误判为旧 worker 仍在运行。若 Playwright 暴露的 CDP 能力不足，必须在进入 M1 前调整适配器，而不是把风险留到生命周期矩阵。
+- 纯渲染和输入可直接打开 `chrome-extension://<id>/popup.html`。分享和打开共享视频必须保留真实活动标签页，使用 action popup。先记录活动 tab，再调用 `chrome.action.openPopup()`。若 Playwright 未返回 Page，通过 CDP `Target.getTargets` 匹配当前扩展的 `popup.html`，核对新增的 `POPUP` 上下文和活动 tab，附加到唯一目标后使用浏览器输入事件。找不到、匹配不唯一或活动页被替换均失败，不能退回到直接发送 `popup:*`。
+- `REQ-F032` 另测 worker 冷启动。普通弹窗场景可以从运行中的 worker 发起打开动作。终止以后不得为了打开弹窗先在目标 worker 求值。M0 必须验证浏览器外部入口或与目标 worker 独立的扩展页能触发真实 action popup，并记录新文档、端口和执行上下文的时序。无法证明唤醒来源时保留该项未验证，先调整适配器再进入 M1。
+- [弹窗初始化](../../extension/src/background/chrome-runtime-bus.ts)需要区分连接发起和首个可用状态。popup 先连接端口再发查询，二者都等初始化完成才接收状态。首份有效状态可以来自任一路径，迟到查询不可覆盖较新的设置。随后独立等待重连和房间同步。重载内容页时记录按钮设置、公告与房间查询，按实际首事件归因。
 - 不使用脆弱的操作系统坐标点击作为主要入口；坐标点击只可能作为稳定版浏览器最外层 smoke，不能承载功能矩阵。
 
 官方能力参考：
@@ -118,7 +119,7 @@ packages/e2e/
 - popup 操作通过 DOM 和 `chrome.runtime` 的真实监听链路。
 - 播放操作通过页面中的真实 `HTMLVideoElement`。
 - 房间观察通过 popup、接收端播放器和公开 admin API。
-- service worker 终止通过 Phase 0 已验证的浏览器调试协议路径，而不是新增生产消息；终止前后要用目标 ID、worker 执行上下文、触发入口实际发出的首个生产事件和恢复后的用户消息闭环证明被关闭的是当前生产 worker。popup 周期还要证明旧文档/port 已关闭、新文档确实创建；popup port 或 content 设置 hydration 等先行事件必须如实记录，不能为了让后续查询/房间 hydration 看似负责唤醒而绕过真实入口，也不能把 bootstrap pending 的查询过渡态误判成恢复失败。
+- service worker 终止通过 Phase 0 已验证的浏览器调试协议路径，而不是新增生产消息；终止前后要用目标 ID、worker 执行上下文、触发入口实际发出的首个生产事件和恢复后的用户消息闭环证明被关闭的是当前生产 worker。popup 周期还要证明旧文档/port 已关闭、新文档确实创建；popup port 或 content 设置 hydration 等先行事件必须如实记录，不能为了让后续查询/房间 hydration 看似负责唤醒而绕过真实入口，也不能用仍存活的 Playwright Worker 句柄证明旧执行上下文存活。
 
 只允许添加以下窄观测能力，并要求单独评审：
 
@@ -145,8 +146,9 @@ Firefox 确定性 lane 始终使用回环 HTTPS fixture server，因为 Selenium
 
 - 只实现扩展实际依赖的 DOM、页面快照和导航信号，不复制整页 Bilibili HTML。
 - 每种受支持路由有独立 fixture contract。
-- 普通视频、多 P、番剧、festival、两种稍后再看路径使用不同 ID 和标题，防止用例因值相同而误通过。
+- 依照需求 §4.2 为九类路由提供不同的视频 ID 和标题。`ep` 与 `ss` 分别构造陈旧页内数据和滞后地址栏。六种列表入口各测 `bvid`、`cid` 和 `p` 在规范 URL 中的作用，缺 `bvid` 时禁止凭列表 ID 猜测视频。
 - 提供可控制的 metadata 延迟、buffering、视频元素重建、自动连播和快速连续导航。
+- 全屏夹具提供真正的 `requestFullscreen()` 与 `exitFullscreen()` 按钮。分享按钮在全屏中移除，退出后回到 `document.body`。每次切换后重新触发 toast，核验当前挂载点。有置顶警告时还要验证它随 `fullscreenchange` 立即迁移，无需等待新 toast。
 - 为 `playback.user.hold-fast-forward` 提供与当前 Bilibili 语义一致的键盘契约：短按 ArrowRight 仍是 5 秒 seek，持续按住并进入重复 keydown 后才把 live rate 临时切到 3×，keyup 恢复长按开始时保存的 rate；场景必须用浏览器键盘 API 驱动这条页面路径，不能由测试直接写媒体属性。
 - 确定性同步媒体包含音轨但从初始 HTML 就带 `muted` 属性，并在任何生产脚本绑定前把实例的 `muted` 属性设为 `true`；页面 contract 暴露只读断言证明两端首个远端 play 前仍静音。browser/page fixture 不得先调用 `play()` 制造用户激活，也不得用 `--autoplay-policy=no-user-gesture-required` 等启动参数绕过全新 profile 的默认策略。另保留一个从相同 contract 单独取消静音的诊断变体，确认默认策略拒绝远端有声 `play()` 时 `NotAllowedError` 及生产诊断可见。
 - 媒体为短小、自有或明确可再分发的测试资源；至少包含足够时长执行 seek、倍速和 ended 场景。
@@ -196,26 +198,26 @@ flowchart LR
 每次运行创建一个 `runId`、一个经校验的运行时临时根和一个独立 artifact 暂存根，负责：
 
 1. 记录 commit、OS、浏览器版本和随机种子。
-2. 先在随机回环端口启动本次运行独占的 bootstrap sink；WSS 场景还须在浏览器启动前生成本次 run 的临时 CA、SAN 只包含 `wssUrl` 实际回环主机名/IP 的叶证书，以及仅供隔离 profile 使用的信任描述。再用 `BILI_SYNCPLAY_DEFAULT_SERVER_URL` 把测试构建的默认地址指向 sink。在跨进程构建锁内完成生产构建、校验 manifest，并把产物原子复制到 `.tmp/e2e-runtime/<runId>/extension/<target>/`；浏览器只加载这份 run-scoped 不可变副本，复制完成后才释放构建锁。sink 只处理启动探测并记录意外请求，不承载房间协议。
+2. 先在随机回环端口启动本次运行独占的 bootstrap sink；WSS 场景还须在浏览器启动前生成本次 run 的临时 CA、SAN 只包含 `wssUrl` 实际回环主机名/IP 的叶证书，以及仅供隔离 profile 使用的信任描述。再用 `BILI_SYNCPLAY_DEFAULT_SERVER_URL` 把测试构建的默认地址指向 sink。在本轮独占目录调用生产构建脚本，校验 manifest 后原子发布到 `.tmp/e2e-runtime/<runId>/extension/<target>/`。浏览器只加载这份固定产物。sink 只处理启动探测并记录意外请求，不承载房间协议。
 3. 使用上一步的可选信任描述启动 owner/member 浏览器上下文并发现扩展 ID/Origin；此时任何自动连接只能命中 bootstrap sink，不能接触日常开发服务或公网。默认并发只有在两个 run 同时构建、启动和重启 background 的隔离压力测试通过后启用；此前 Playwright 固定 `workers: 1`。
 4. 以发现的 Origin 启动真正的同步服务端；端口使用 `listen(0)` 取得。需要核验 `wss://` 时，再启动只转发到该实例的受管 TLS facade；它使用本次 run 的临时证书和独立随机回环端口，同时代理 HTTPS 普通请求与 WebSocket upgrade。
-5. 把真正的 `ws://` 或 `wss://` 服务端 URL 交给 page model，由 popup UI 保存；若当前尚无房间操作，继续通过 create/join 用户入口触发连接，再确认握手并关闭 bootstrap sink。
+5. 把真正的 `ws://` 或 `wss://` 服务端 URL 交给 page model，由 popup UI 保存；若当前尚无房间操作，继续通过 create/join 用户入口触发连接，再确认握手并关闭 bootstrap sink。`adjust-default` 单独运行，保留 sink 直到观察到默认地址上的探测与预期拒绝。
 6. 运行场景并持续收集浏览器、worker 和服务端日志到 artifact 暂存根。
 7. 先关闭浏览器，再等待同步服务端与 fixture server 完整 shutdown，最后只清理运行时临时根；完成的 artifact 暂存根保留给调用方或 CI 上传步骤。
 
 所有资源进入显式 LIFO disposer stack。某一步启动失败时仍运行已注册 disposer；任何 disposer 超时都会写入结果并使 job 失败。
 
-完整矩阵通过 `RedisRuntimeFixture` 取得 Redis。未设置 `REDIS_URL` 时采用 managed 模式：校验受支持的 `redis-server` 版本，生成关闭持久化且只绑定回环地址的临时配置，以随机端口启动子进程，立即登记 disposer，再等待 `redis-cli ping` 成功。设置 `REDIS_URL` 时采用 external 模式：不管理外部进程，但仍须在场景前健康检查，并为每个 run 创建、登记和清理唯一 key 前缀。两种模式都不得在 Redis 不可用时跳过 `REQ-F037`；managed 进程退出、前缀清理或健康检查失败都合并进根命令退出结果。CI 的 job-scoped service 使用 external 模式，本地开发和 CI 外 soak 默认使用 managed 模式。
+完整矩阵通过 `RedisRuntimeFixture` 取得 Redis。未设置 `REDIS_URL` 时采用 managed 模式：校验受支持的 `redis-server` 版本，生成关闭持久化且只绑定回环地址的临时配置，以随机端口启动子进程，立即登记 disposer，再等待 `redis-cli ping` 成功。设置 `REDIS_URL` 时采用 external 模式：不管理外部进程，但仍须在场景前健康检查，并为每个 run 创建、登记和清理唯一 key 前缀。两种模式都不得在 Redis 不可用时跳过 `recovery.server-restart` 或 `REQ-F037`；managed 进程退出、前缀清理或健康检查失败都合并进根命令退出结果。CI 的 job-scoped service 使用 external 模式，本地开发和 CI 外 soak 默认使用 managed 模式。
 
 目录生命周期严格分离：run-scoped 不可变扩展副本、profile、socket 和媒体临时文件位于 `.tmp/e2e-runtime/<runId>/`，根测试命令返回前必须清理；待上传材料位于 `.tmp/e2e-artifacts/<runId>/`，根命令只完成定稿并返回其路径，CI 在 `upload-artifact` 完成后另行清理。两类删除都必须校验精确 runId 路径。
 
 ### 4.2 Extension build fixture
 
-- Chromium lane 使用生产命令生成 `extension/dist`，但在持有跨进程构建锁时立即复制到本次 run 的不可变目录；persistent context 只加载副本，不直接加载可变的 `extension/dist`。
-- Firefox lane 同样从 `extension/dist-firefox` 生成 run-scoped 不可变副本或临时 XPI；打包、复制完成前不释放构建锁。
+- 复用 [buildExtension](../../bench/lib/playback-browser.mjs) 的隔离构建方式。将生产构建脚本、源码与资源复制到本轮独占的临时目录，在该目录执行 `extension/scripts/build.mjs`。把基准专用的 `driver.html` 留给基准入口，浏览器 E2E 使用未经驱动页修改的产物。
+- Firefox 目标同样在本轮目录执行生产构建，从该目录的 `extension/dist-firefox` 生成临时 XPI。
 - 确定性测试构建通过项目已有的 `BILI_SYNCPLAY_DEFAULT_SERVER_URL` 构建参数指向本次 bootstrap sink；fixture 必须在副本 manifest/脚本中校验该值绑定当前 runId，发布构建流程和仓库默认值不因此改变。
 - fixture 在启动前检查 manifest 目标形态：Chromium 必须是 `background.service_worker`，Firefox 必须是 `background.scripts`。
-- 构建锁覆盖“清理共享 dist → 构建 → 校验 → 原子复制”的完整临界区；浏览器启动后副本设为只读，任何后续构建不得修改它。两个 run 的 bootstrap URL、文件 inode/内容哈希和 background 重启结果必须互不串扰。
+- 构建和校验完成前不启动浏览器。两个并发运行使用独立目录，禁止清空或写入开发者的 `extension/dist*`。重启 background 前后核对扩展文件哈希和各自的连接地址。
 - 不缓存跨 commit 的 build 输出；CI artifact 复用时必须同时绑定 commit SHA、目标浏览器和构建参数，复用后仍复制到 run-scoped 目录。
 - 扩展 ID 默认从启动后的 worker/page 发现，不要求把私钥或商店签名密钥放入 E2E。
 
@@ -231,14 +233,19 @@ flowchart LR
 - `closeBootstrapSink()` 返回前必须等待 sink 端口可重新绑定，同时保持同步后端和可选 TLS facade 可用；`close()` 在任何阶段均可安全调用，并汇总各资源的关闭失败。
 - 结构化日志写入本次 artifact 目录并同步进入内存 ring buffer，供失败摘要使用。
 
-普通场景默认使用上述内存实例。为 `REQ-F037` 单独增加一个隔离的 Redis/双节点模式：
+普通场景默认使用上述内存实例。两个恢复场景有额外的隔离要求。
+
+- `recovery.browser-offline-online` 为目标客户端分配独立的透明回环代理。设置离线后确认旧 WebSocket 实际关闭，必要时切断存量连接并阻止新连接。保留另一端在线，观察重连失败和退避后再解除阻断，验证同一成员建立了新连接。不能只读 `navigator.onLine`。
+- `recovery.server-restart` 在独立子进程运行同步服务。等待优雅关闭及原进程退出，在原地址以新 PID 复用同一 Redis 实例、房间和运行时前缀。比较重启前后的成员 ID、连接会话 ID 和新房间快照。该用例不要求启动第二个并行节点。
+
+另为 `REQ-F037` 增加隔离的 Redis 双节点模式。
 
 - 每次运行使用唯一 Redis key 前缀，两个 server/runtime store 节点共享 Redis 和事件总线；存活浏览器客户端与随后离线节点上的成员位于同一房间。
 - 通过可控租约让后一节点离线，由 reaper 清理其会话；事件总线故障注入只拒收首次清理通告 `room_state_updated`，此后不再执行任何房间操作。
 - 下一次 sweep 即使已经找不到离线节点或该房间，也必须在提前返回前重试保留记录；最终只通过这条重试让存活客户端移除幽灵成员并刷新分享所有者。
 - 负向控制临时停用保留记录重试后必须稳定失败，以证明用例不是被后续房间广播意外治愈。
 
-进程入口和信号行为继续由现有专项测试负责；Redis/多节点模式只服务上述代表性确定性场景，不扩散到全部浏览器 E2E。夜间仍可增加一条使用真实 `server/dist/index.js` 和 Redis 的浏览器 smoke。
+进程入口和系统信号继续由专项测试负责。浏览器重启场景仅控制测试子进程的生命周期，使用生产 `createSyncServer` 和 `close()`。
 
 ### 4.4 Browser client fixture
 
@@ -260,13 +267,24 @@ interface BrowserClient {
 
 fixture 不暴露 extension store 的任意写接口。`snapshot()` 只读取用户可观察状态和诊断字段，并明确标注每个采样值属于哪个本地时钟。
 
+#### 本地可行性记录
+
+在主干 `7e43f0f` 的 WSL 环境下，用 Node 22.22.2、Playwright Core 1.63.0 和无头 Chromium 153.0.8010.12 做了双端探针。通过生产构建加载扩展，拦截普通视频页并提供静音 WebM，未放宽自动播放策略。
+
+- 从运行中的 worker 打开 action popup 后，单独等待 Playwright 的 `page` 事件超时。通过 CDP 找到实际 popup 目标，并用鼠标和键盘输入完成设置、建房、入房、分享和双向控制。邀请串取自 popup 表单，复制按钮仅验证成功反馈，剪贴板读回仍待验证。
+- 用真实全屏按钮进出全屏，确认分享按钮卸载和恢复、退出后浮层可打开、两次新 toast 的挂载位置正确。
+- 验证了刷新、关闭后手动重开、Redis 保留状态的新进程重启和单端离线恢复。单用 `setOffline(true)` 后 10 秒内未观察到旧连接断开。配合代理切断旧连接后观察到了失败重试、原身份恢复及新的跨端控制。
+
+以上是手工运行的可行性记录。未覆盖有声音轨的拒播对照、冷启动归因、WSS、其他浏览器和重复稳定性验收，不计入操作覆盖率。
+
 ### 4.5 Page models
 
 Page model 只封装稳定交互，不承担业务判定：
 
 - `PopupPage`：服务器地址、房间表单、邀请、成员、共享视频卡片、设置和日志；通过真实高级信息 summary 分别暴露 open/close 操作，close 必须断言服务器地址、页内按钮设置和日志内容重新隐藏。服务器地址 adapter 把普通 `ws://` / `wss://` 保存、空白值回退默认地址、首尾空格裁剪、非法值和入房后换址重连作为独立操作，两个调整操作分别核验输入框回填值及包含该值的“已调整”反馈。实例记录它来自 action popup 还是普通扩展页，活动-tab-dependent 操作拒绝在普通扩展页实例上执行。
 - `BilibiliPage`：视频元素、页面身份、可见 toast、页内分享按钮、导航、真实键盘长按/释放和 fixture 控制面。
-- `AdminPage`：登录与已有 token 的身份恢复重试；通过真实侧栏菜单分别导航到 overview、rooms、events、audit、config，并核验 path、页头标题、唯一选中项和目标页面内容；处理房间选择、详情、每种单项/批量治理确认框的确认与取消，以及批量结果框关闭。取消和结果关闭 helper 必须点击真实按钮并观测稳定窗口内没有治理请求，不能直接调用 React 回调或移除 DOM。
+- `AdminPage`：登录与已有 token 的身份恢复重试；通过真实侧栏菜单分别导航到 overview、rooms、events、audit、config、announcement，并核验 path、页头标题、唯一选中项和目标页面内容；处理房间选择、详情、每种单项/批量治理确认框的确认与取消，以及批量结果框关闭。取消和结果关闭 helper 必须点击真实按钮并观测稳定窗口内没有治理请求，不能直接调用 React 回调或移除 DOM。
+- `AnnouncementPage` 封装发布、替换确认框和撤回原因框。固定轮询和点击刷新分开观测，另一个管理会话触发更新。扩展侧用独立成员验证通知与警告的显示范围、关闭记忆、换 ID、撤回和失效。
 
 业务断言放在 oracle；例如 `PopupPage.shareCurrentVideo()` 只点击并处理 confirm，是否同步成功由 room/playback oracle 判断。
 
@@ -302,6 +320,15 @@ performance.now() / sample sequence
 
 具体数值由 Phase 0 结合当前 `playback-reconcile.ts` 阈值和 Windows 实测校准，未经基线数据不在本文拍脑袋固定。
 
+#### 弱网与协议 v6
+
+复用 [weak-link.mjs](../../bench/lib/weak-link.mjs) 的保序调度和模拟时钟，以及 [playback-measurement.mjs](../../bench/lib/playback-measurement.mjs) 的采样与连续恢复判定。保留基准的独立入口。浏览器 E2E 需要以下额外约束。
+
+1. 代理只连接本轮后端，保留两个浏览器各自的真实 Origin，透明转发预检、握手和关闭原因。现有基准的固定上游 Origin、`/a`、`/b` 路径和直发消息驱动不能充当这条证据。
+2. 正常网络先建立基线，再注入单次延迟、积压、持续延迟或抖动。另将两种角色的四项控制与持续延迟组合，分别命中实际操作帧。记录注入方向、连接、消息序号、偏差分布和恢复窗口。播放须持续推进，暂停须保持静止。主动 seek 的瞬时位置差单列，不能当成持续偏差。
+3. 依照[计时不变量](../reference/invariants.zh-CN.md)比较同一连接的 `relayElapsedMs` 间隔、扣除 `playbackAgeMs` 的本地到达间隔和按基础倍速折算的媒体进度。校时只改测试服务的墙钟。新连接首帧不得沿用旧连接的传输间隔，缓存重读不算新样本。v5/v6 字段兼容性仍由 WebSocket 测试负责。
+4. 对恢复超时、未命中注入、超出经校准的偏差或纠偏频率预算判失败。核对反向更新和状态翻转，区分一次操作产生的多个媒体事件与重复发往房间的指令。基准的连续 2 秒、450 ms 只作恢复指标的初始参考，不能用它替代暂停、跳转和倍速的独立阈值。
+
 长按快进 oracle 先通过真实房间状态制造一个尚未结束的 rate-only soft apply 会话，再由页面夹具响应真实 ArrowRight hold/release。采样须同时证明四件事：发起端确实短暂进入 3×；该手势触发并被服务端接受的快照仍携带按住前的房间基础倍速；接收端在基础倍速下跟进发起端超出普通播放推进量的位置；释放后双方在稳定窗口内保持同一基础倍速。永久倍速操作、直接写 `HTMLVideoElement` 或只看最终倍率均不能替代这些证据。两个单因素负向对照分别把 ArrowRight 错认成永久倍速接管、以及让 ArrowRight 不刷新一般用户手势；前者只能因倍率污染失败，后者只能因位置跳跃未及时传播失败，夹具未进入 3× 或纠偏前置条件不成立不能算有效红灯。
 
 跨时钟场景通过 E2E-only WSL launcher 使用现有 `ServerBootstrapDependencies.now` 注入点控制服务端逻辑墙钟，不修改 Windows 或 WSL 系统时钟，也不改变浏览器本地单调钟。每次正向实现或负向对照都创建全新的 server 进程、房间和浏览器 profiles：先固定注入 `+D`，直到 `sync:ping` 原始样本与 popup 已发布诊断值一致；随后在时长 `T` 内把偏移从 `+D` 线性降到 `0`，其中 `D >= max(5_000ms, 4 × playing 动态位置容差)`、`T >= 2 × CLOCK_SYNC_INTERVAL_MS` 且以毫秒计 `T > D`。因此注入时钟以 `1 - D/T` 的正速率前进，取整后的服务端时间与播放版本也不得倒退，但滤波后的 `clockOffsetMs` 会落后于当前原始钟差。runner 必须从每次 pong 的原始 out/in 分量和 popup 值证明两者之差至少大于 playing 动态位置容差，并在这个滞后窗口让 owner 连续产生新的 playing 快照；未形成该滞后、任一版本时间倒退或诊断缺失都属于夹具失败。正确实现只用本地单调到达锚点，须持续进入稳定窗口；负向对照仅临时在当前代码中恢复 `estimatedServerNow = localNow + clockOffsetMs` 再减 `playback.serverTime` 的 #210 前位置补偿，必须因滞后的估计持续过度外推而越过容差。进程终身固定的 `+D`/`-D` 会让偏移同时进入估计值与快照时间而抵消，不能作为这项负向对照。
@@ -310,8 +337,8 @@ performance.now() / sample sequence
 
 在一次用户操作完成后的观察窗口内统计：
 
-- 服务端收到/广播的 `playback:update` 数量。
-- actor/seq 是否持续向前。
+- 服务端收到的 `playback:update` 与下发的 `room:state` 分开统计。
+- 同一连接内各 actor 的 seq 是否按预期推进，排除重播的同一快照。
 - 是否出现状态来回翻转。
 - 是否有未处理页面错误、worker 崩溃或连接泄漏。
 
@@ -370,16 +397,16 @@ CI 无论成功或失败都上传已通过扫描的 `metadata.json` 和摘要；
 9. member 离房，owner 观察成员消失。
 10. 关闭两个浏览器和服务端，验证无遗留资源。
 
-这条场景必须在 5 分钟内完成，是基础设施是否可用的第一判据。
+这条场景的时间目标为 5 分钟。它只覆盖 P0 中的主流程，完整 P0 还需要 M3 的各页面、反向控制和生命周期用例。
 
 ### 5.2 分域场景
 
-- Popup：输入、确认框、剪贴板、pending/错误和设置持久化。
-- Playback：每种媒体事件、软追赶、hard seek、缓冲和 ended；独立有声变体在默认自动播放策略下验证远端 `play()` rejection 及诊断链路，主同步场景则用初始静音媒体确定性穿过同一生产调用路径。
-- Navigation：五种路由、多 P、festival 快照、自动连播、非共享本地浏览和连续导航竞态。
-- Lifecycle：service worker 终止、离线/在线、服务端重启、tab reload/close、浏览器退出。四个 `REQ-F033` 操作使用不可互换的 oracle：离线恢复在线后必须自动重连并复用原成员身份；服务端重启固定使用同一 run 的 Redis room/runtime store，进程恢复后必须以原身份重新加入并取得新鲜房间态（memory store 丢失后的 `room_not_found` 只属于另行标记的负向诊断，不能满足该键）；tab reload 必须由新 content 文档重新绑定标准化共享 URL、hydrate 当前房间态并完成重载后的跨端播放；shared tab close 必须先观察 source-tab binding 清除、房间/共享视频/身份保留且稳定窗口内不自动建 tab，再经真实 popup“打开共享视频”动作重新打开/认领并恢复同步。断网或停服窗口内的暂时性重试反馈可以记录，但恢复完成时必须清除；其余终态错误都使相应操作失败。
+- Popup：输入、确认框、剪贴板、pending/错误和设置持久化、冷启动与初始化错误。
+- Playback：双向控制、弱网收敛、v6 计时、每种媒体事件、软追赶、hard seek、缓冲和 ended；独立有声变体在默认自动播放策略下验证远端 `play()` rejection 及诊断链路，主同步场景则用初始静音媒体确定性穿过同一生产调用路径。
+- Navigation：九类路由、多 P、festival 快照、自动连播、非共享本地浏览和连续导航竞态。
+- Lifecycle：service worker 终止、离线/在线、服务端重启、tab reload/close、浏览器退出。四个 `REQ-F033` 操作使用不可互换的 oracle：先证实原连接断开且发生失败重试，恢复在线后必须自动重连并复用原成员身份；服务端重启固定使用同一 run 的 Redis room/runtime store，进程恢复后必须以原身份重新加入并取得新鲜房间态（memory store 丢失后的 `room_not_found` 只属于另行标记的负向诊断，不能满足该键）；tab reload 必须由新 content 文档重新绑定标准化共享 URL、hydrate 当前房间态并完成重载后的跨端播放；shared tab close 必须先观察 source-tab binding 清除、房间/共享视频/身份保留且稳定窗口内不自动建 tab，再经真实 popup“打开共享视频”动作重新打开/认领并恢复同步。断网或停服窗口内的暂时性重试反馈可以记录，但恢复完成时必须清除；其余终态错误都使相应操作失败。
 - Ownership/concurrency：晚加入、近同时操作、成员断连、所有者转移、房间切换，以及首次归属重同步或 runtime index reaper 清理通告被事件总线拒收后的独立重试收敛。
-- Admin：真实扩展客户端配合后台治理；五个单项和两个批量治理对话框逐一验证确认/取消，批量结果框验证关闭，房间表格验证选择与清空选择。
+- Admin：真实扩展客户端配合后台治理和公告生命周期，房间列表覆盖人数排序；五个单项和两个批量治理对话框逐一验证确认/取消，批量结果框验证关闭，房间表格验证选择与清空选择。
 
 同一行为的细粒度边界继续放在单元测试中；浏览器 E2E 只保留能穿过多个运行时边界、且替身无法证明的代表场景。
 
@@ -410,9 +437,9 @@ Ownership  = none | owner | peer
 
 - Ubuntu GitHub-hosted runner。
 - `npm ci` 后安装与锁定版本匹配的 Playwright Chromium。
-- 最终 `browser-e2e` 在同一 job 内通过 GitHub Actions service 启动锁定版本的 Redis，并配置 `redis-cli ping` 健康检查；不得依赖并行 `redis-integration` job 的 service。健康后才把 job-scoped `REDIS_URL` 传给 run coordinator，由 coordinator 为 `REQ-F037` 生成唯一 key 前缀、登记并清理该前缀；service 容器由 Actions 随 job 回收。Redis 启动、健康检查、连接或前缀清理失败都使 job 非零。只覆盖 M2 的非 required `browser-e2e-smoke` 可以不启动 Redis。
+- 最终 `browser-e2e` 在同一 job 内通过 GitHub Actions service 启动锁定版本的 Redis，并配置 `redis-cli ping` 健康检查；不得依赖并行 `redis-integration` job 的 service。健康后才把 job-scoped `REDIS_URL` 传给 run coordinator，由 coordinator 为 `recovery.server-restart` 和 `REQ-F037` 分别分配、登记并清理独立的 key 前缀；service 容器由 Actions 随 job 回收。Redis 启动、健康检查、连接或前缀清理失败都使 job 非零。只覆盖 M2 的非 required `browser-e2e-smoke` 可以不启动 Redis。
 - 构建 protocol、server、extension、admin-ui 和 e2e 类型。
-- 先跑 P0 smoke；失败则立即上传 artifact，不继续跑长矩阵。
+- 先跑 P0 smoke；失败则完成清理和安全扫描后上传诊断材料，不继续跑长矩阵。
 - smoke 通过后运行确定性分域场景和 admin-ui 真实客户端治理场景。
 - 与现有 `verify` 并行，最终都作为 branch protection required checks。
 - E2E-207 必须在 M2 接入 `browser-e2e-smoke`，以非 required 信号取得 GitHub-hosted P0 实测；E2E-501 在 M3/M4 完成后先让 non-required 的 `browser-e2e` 与它并存。只有需求—场景追踪检查和 100 轮稳定性基线全部完成，且权威表中的每个 P0/P1 展开操作键、断言策略、必要断言键及必要断言类别都有实际执行证据后，E2E-506 才能把 `browser-e2e` 设为 required 并停用阶段性 smoke。两个 job 不复用检查上下文。
@@ -453,15 +480,15 @@ GitHub 明确说明持久化 self-hosted runner 可能被不可信 workflow 持�
 
 ## 8. 浏览器矩阵
 
-| 能力                               | Chromium fixture | Chrome stable | Edge stable  | Firefox stable   | 真实 Bilibili |
-| ---------------------------------- | ---------------- | ------------- | ------------ | ---------------- | ------------- |
-| 每 PR 双客户端全链路               | 全量             | 否            | 否           | 否               | 否            |
-| popup 核心操作                     | 全量             | smoke         | smoke        | smoke            | smoke         |
-| 五种页面 route contract            | 全量             | 普通页 smoke  | 普通页 smoke | 普通页 smoke     | 公开页 canary |
-| 播放/暂停/seek/倍速                | 全量             | smoke         | smoke        | smoke            | smoke         |
-| service worker/event page 生命周期 | 全量 SW          | SW smoke      | SW smoke     | event page smoke | 不单独依赖    |
-| WSL/Windows 跨时钟                 | 否               | 全量核心      | 可选         | 可选             | 核心 smoke    |
-| 管理后台                           | 全量 Chromium    | 不重复        | 不重复       | 不重复           | 不依赖        |
+| 能力                               | Chromium fixture | Chrome stable | Edge stable  | Firefox stable  | 真实 Bilibili |
+| ---------------------------------- | ---------------- | ------------- | ------------ | --------------- | ------------- |
+| 每 PR 双客户端全链路               | 全量             | 否            | 否           | 否              | 否            |
+| popup 核心操作                     | 全量             | smoke         | smoke        | smoke           | smoke         |
+| 九类页面 route contract            | 全量             | 普通页 smoke  | 普通页 smoke | 普通页 smoke    | 公开页 canary |
+| 播放/暂停/seek/倍速                | 全量             | smoke         | smoke        | smoke           | smoke         |
+| service worker/event page 生命周期 | 全量 SW          | 启动 smoke    | 启动 smoke   | event page 启动 | 不单独依赖    |
+| WSL/Windows 跨时钟                 | 否               | 全量核心      | 可选         | 可选            | 否            |
+| 管理后台                           | 全量 Chromium    | 不重复        | 不重复       | 不重复          | 不依赖        |
 
 “全量”指需求中的有界操作目录，不表示穷举全部序列。
 
@@ -504,7 +531,7 @@ GitHub 明确说明持久化 self-hosted runner 可能被不可信 workflow 持�
 除第 8 项按其列出的后续门禁分阶段实测外，以下问题都必须在进入 M1 前通过可执行 spike 回答，答案记录到任务文档并更新本文。第 8 项在 Phase 0 只要求代表性样本和预算可行性，不能反过来要求尚不存在的 P0/完整套件给出实测结果：
 
 1. 当前 Playwright/Chromium 版本下，route-fulfilled Bilibili 主文档是否稳定触发 manifest content script 和 page bridge。
-2. `chrome.action.openPopup()` 能否在保持 Bilibili tab 活动的情况下稳定取得 popup page；headless 与 headed 是否一致。
+2. `chrome.action.openPopup()` 能否在保持目标 tab 活动的情况下稳定取得 popup 目标，Playwright Page 与 CDP 适配器各自覆盖哪些环境；headless 与 headed 是否一致。
 3. 两个 persistent profile 从同一构建目录加载时扩展 ID 是否一致；若不一致，服务端能否精确放行两个 Origin。
 4. headless 模式是否稳定产生项目依赖的 video 事件；哪些场景必须用 headed + Xvfb。
 5. 当前稳定版 Chrome/Edge 是否能用自动化加载当前 commit 的扩展；若只能验证已签名产物，实机 lane 应明确标成发布产物验证。

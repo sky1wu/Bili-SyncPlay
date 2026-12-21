@@ -2,7 +2,7 @@
 
 **状态：待实施。本文所有任务均未开始。**
 
-**基线：`6cc0702`（2026-08-03）。** 任务中的拟议目录和命令只有在对应任务完成后才存在，不能把本文当作当前可运行的操作手册。
+**基线：`7e43f0f`（#335）。** 任务中的拟议目录和命令只有在对应任务完成后才存在，不能把本文当作当前可运行的操作手册。
 
 相关文档：
 
@@ -41,9 +41,9 @@ M3 和 M4 可在 M2 合并后并行开发，但会同时修改 `packages/e2e` �
 | PR 1  | Phase 0 spike 结果、依赖选型和已验证设计修订                                 | 全操作矩阵、Windows runner |
 | PR 2  | `packages/e2e`、资源生命周期、操作覆盖基础设施、页面夹具、最小扩展启动测试   | 双客户端房间旅程           |
 | PR 3  | P0 双客户端 create/join/share/play/seek/rate/pause/leave                     | 页面全矩阵、管理后台       |
-| PR 4  | Popup 与五种页面/导航场景                                                    | 生命周期故障、管理后台     |
-| PR 5  | 播放、缓冲、回声、并发、重连、所有权和 reaper 故障场景                       | CI required check          |
-| PR 6  | 管理后台真实客户端治理 E2E                                                   | Windows/Firefox            |
+| PR 4  | Popup 与九类页面/导航场景                                                    | 生命周期故障、管理后台     |
+| PR 5  | 双向播放、弱网、缓冲、回声、并发、重连、所有权和 reaper 故障场景             | CI required check          |
+| PR 6  | 管理后台真实客户端治理与公告 E2E                                             | Windows/Firefox            |
 | PR 7  | GitHub-hosted `browser-e2e`、artifact、追踪、完整套件 soak 与 required check | 真实 Bilibili              |
 | PR 8  | 受保护 Windows runner、Chrome/Edge、WSL 跨时钟                               | Firefox、登录账号          |
 | PR 9  | Firefox WebDriver/XPI smoke                                                  | 真实站点                   |
@@ -53,6 +53,8 @@ M3 和 M4 可在 M2 合并后并行开发，但会同时修改 `packages/e2e` �
 若某个 PR 同时需要大幅改动 extension 生产代码和 E2E 框架，应再次拆分：先让测试稳定地暴露问题，再单独提交产品修复。
 
 ## 4. M0：技术可行性 spike
+
+先复核[本地可行性记录](./automated-real-browser-testing-design.zh-CN.md#本地可行性记录)，复用 [双端基准](../../bench/weak-network.mjs) 已有的隔离构建、视频生成、网络调度和采样。每个 spike 记录缺口、失败条件和复现步骤。现有基准直接发送 popup 消息并调整 Chromium 播放策略，不能用一次基准成功代替下面的用户操作验收。
 
 ### E2E-001：锁定工具版本和最小 workspace 草案
 
@@ -65,8 +67,8 @@ M3 和 M4 可在 M2 合并后并行开发，但会同时修改 `packages/e2e` �
 
 - **依赖**：E2E-001
 - **需求**：REQ-G02、REQ-F002、REQ-F003
-- **工作**：构建 `extension/dist`，复制到本次 spike 独占且启动后不可变的临时目录，再加载到 persistent context，发现 MV3 service worker 和 extension ID；分别用扩展页 URL 和 `chrome.action.openPopup()` 打开 popup。完成初始断言后显式关闭 action popup，确认其文档和 runtime port 均已消失，再用选定的浏览器调试协议路径定位并终止该扩展的 worker target；随后创建全新 action popup，以其当前生产顺序中的首个 runtime port 连接触发 worker 恢复，状态查询只验证生产查询路径与合法 bootstrap 过渡态，不新增生产测试消息；content 与房间恢复闭环留给已建立页面夹具和双客户端房间的 E2E-004。
-- **验收**：断言 manifest 版本与根 `package.json` 一致、service worker URL 属于发现的扩展 ID、popup 渲染连接状态和房间表单；action popup 打开前后的活动 tab 都是目标 Bilibili tab。终止步骤必须记录旧 popup 文档关闭、旧 port 断开、目标 ID 和终止确认，证明旧执行上下文已经失效；恢复步骤必须记录不同的新 popup 文档标识、port 连接、随后状态查询和新 worker target 创建时刻，证明实际首个 port 事件负责唤醒。查询若遇到 bootstrap pending 可以返回结构合法的过渡态，不能要求它立即反映持久化状态，也不能等待当前生产代码不会发送的 bootstrap 完成通知；本任务以新 worker target、port 应答和合法查询结果证明恢复，持久化房间状态的最终收敛由 E2E-004 在真实房间和服务端重连路径验收。扩展 ID、构建副本和连接目标保持不变。若生产顺序变化，spike 必须按观测更新适配器，不能复用旧 popup 或跳过 port 把查询伪装成首事件。若 Playwright 当前能力无法稳定完成，M0 必须调整适配器或范围，不能把 `terminateBackground()` 留作未验证假设。
+- **工作** 在本轮独占目录用生产脚本构建扩展并加载到 persistent context，发现 MV3 service worker 和扩展 ID。分别打开扩展页和真实 action popup。若没有 Playwright `page` 事件，用 CDP 识别属于当前扩展的新 popup target，核对 `POPUP` 类型，再用浏览器输入事件操作。关闭旧 popup 并确认端口已断开后，终止目标 worker。通过不依赖该 worker 求值的入口重新打开真实弹窗。
+- **验收** 校验 manifest 版本、worker URL、扩展 ID、服务地址和活动 tab。记录旧文档消失、端口断开、旧执行上下文失效、触发动作、新 target、新文档和首次端口连接请求。新 popup 先连接端口再查询，初始化完成前不得暴露默认草稿或可编辑控件，初始化后首帧和查询都须反映真实设置。依赖预先唤醒 worker、使用普通扩展页冒充 action popup 或无法对首事件归因均不通过。房间与 content 闭环由 E2E-004 验收。
 - **判别力检查**：改用一个不存在的扩展目录时必须在启动阶段失败，不能退化为空浏览器仍报通过；改为不存在或其他扩展的 worker target 时终止验收必须失败，不能由刷新 popup、重载扩展或等待自动重试伪装成成功。
 - **估算**：1 天
 
@@ -84,14 +86,14 @@ M3 和 M4 可在 M2 合并后并行开发，但会同时修改 `packages/e2e` �
 - **依赖**：E2E-003
 - **需求**：REQ-G03、REQ-F003、REQ-F004、REQ-F010、REQ-F032
 - **工作**：先生成 run-scoped 临时 CA、SAN 只包含 `wssUrl` 实际回环主机名/IP 的叶证书和仅供隔离 profile 使用的信任描述，再启动独占 bootstrap sink，并把测试构建默认服务端地址指向它；随后同时启动 owner/member 两个临时 profile，发现各自扩展 Origin，用这些 Origin 创建随机端口同步服务端和 HTTPS/WSS facade。创建服务端时同时传入 run-scoped 内存管理员配置；用户名、密码、密码哈希和 session secret 只保留在测试进程内，session/event/audit store 均选用 memory provider。fixture 以其中一个已允许的扩展 Origin 调用真实登录端点取得 bearer token，供本任务直接读取房间列表和详情。owner popup 先点击真实高级信息 summary 打开面板，保存 `wss://`，再点击同一 summary 关闭并确认内部内容隐藏，然后继续点击创建房间，以真实用户入口触发连接并复制邀请串；member popup 必须在自己的隔离 storage 中完成相同的打开、保存同一 `wss://` 和关闭流程，再输入邀请串加入同一房间。owner 随后通过真实 action popup 分享当前 fixture 视频，并确认 member 已导航、绑定同一规范化共享 URL。关闭分享用 popup 并确认其文档及 port 消失后，用 E2E-002 已证明的调试协议路径执行两个独立终止周期：第一次在目标消失后创建全新 action popup，由真实入口先建立 runtime port、再查询状态，最终通过后续 port 更新和服务端收敛验证房间恢复；待重连稳定后关闭该 popup、再次确认文档及 port 消失，再终止 worker 并确认目标仍不存在，随后重载 owner 的共享视频 tab，由新注入的生产 content script 按当前顺序先发送页内分享按钮设置 hydration 以唤醒 worker，再执行房间 hydration；待新 worker 完成 bootstrap 与重连后，由 owner 在同一视频执行真实播放操作并验证跨端同步。
-- **验收**：两个 profile 的 storage、tab 和 background 不共享；启动阶段只命中 bootstrap sink，即使本机 `localhost:8787` 放置诱饵服务也收不到请求；同步服务端精确允许本次 Origin，第三个伪造网页 Origin 被拒绝。owner 与 member 必须分别通过各自 popup 保存并持久化同一个 `wss://`；邀请串只含房间代码和 join token，不能代替 member 的服务端配置。随后创建/加入/分享必须让两端 extension background 各自依次完成 HTTPS `/api/connection-check`、`/` 预检以及真实 TLS、WebSocket 和同步协议握手，且分享前后直接从双方 popup、member 播放器和本 spike 服务端的只读 admin API 响应逐项证明房间已有同一共享视频；admin API 取证必须先以允许的 Origin 向 `POST /api/admin/auth/login` 提交本次内存凭据，再用响应 token 的 `Authorization: Bearer` 读取 `/api/admin/rooms` 与目标详情，缺少或伪造 token 的同一读接口必须得到 401，凭据和 token 不得写入日志或 artifact。M0 不依赖 E2E-201 才实现的可复用 room oracle。两个终止周期都必须记录各自目标 ID、旧执行上下文失效、实际首个生产事件和新 target 创建时刻：popup 周期必须证明旧 popup 文档及 port 已消失、新 popup 文档标识不同，并如实记录新 port 连接先于状态查询；bootstrap pending 时首次查询允许返回结构合法的过渡态，不能把它当成恢复结论，新 worker 最终必须以相同扩展 ID、服务端地址、房间代码和成员 token 重连，后续 port 状态恢复已加入且服务端在稳定窗口内不存在重复成员。content 周期必须如实记录 tab 重载后的首个 `content:get-page-share-button-settings` 先于 `content:get-room-state`，在页面重载动作前不得出现新 worker target 或 popup、alarm、自动重试等其他唤醒源，设置消息发出后必须创建新 worker，随后的房间 hydration 经生产重试路径完成，真实播放更新再从已恢复的 owner background 到达 member 播放器并稳定收敛。若生产顺序变化，必须更新首事件断言并保留后续闭环，不能复用旧 popup 或绕开先行消息让查询/房间 hydration 冒充唤醒源。若 member 未先保存真实地址、只终止一次、跳过建房或分享、只恢复未入房 popup，或通过重载扩展/测试后门恢复，REQ-F032 验收必须失败。临时信任不修改系统信任库，SAN 不匹配、错误 CA、非本 run 证书和公网回退均失败，profile 删除后无证书状态残留。
+- **验收**：两个 profile 的 storage、tab 和 background 不共享；启动阶段只命中 bootstrap sink，即使本机 `localhost:8787` 放置诱饵服务也收不到请求；同步服务端精确允许本次 Origin，第三个伪造网页 Origin 被拒绝。owner 与 member 必须分别通过各自 popup 保存并持久化同一个 `wss://`；邀请串只含房间代码和 join token，不能代替 member 的服务端配置。随后创建/加入/分享必须让两端 extension background 各自依次完成 HTTPS `/api/connection-check`、`/` 预检以及真实 TLS、WebSocket 和同步协议握手，且分享前后直接从双方 popup、member 播放器和本 spike 服务端的只读 admin API 响应逐项证明房间已有同一共享视频；admin API 取证必须先以允许的 Origin 向 `POST /api/admin/auth/login` 提交本次内存凭据，再用响应 token 的 `Authorization: Bearer` 读取 `/api/admin/rooms` 与目标详情，缺少或伪造 token 的同一读接口必须得到 401，凭据和 token 不得写入日志或 artifact。M0 不依赖 E2E-201 才实现的可复用 room oracle。两个终止周期都必须记录各自目标 ID、旧执行上下文失效、实际首个生产事件和新 target 创建时刻：popup 周期必须证明旧 popup 文档及 port 已消失、新 popup 文档标识不同，并如实记录新 port 连接先于状态查询；端口首帧和查询答复须在初始化完成后反映已恢复设置，新 worker 最终必须以相同扩展 ID、服务端地址、房间代码和成员 token 重连，最终 popup 显示已加入且服务端在稳定窗口内不存在重复成员。content 周期必须如实记录 tab 重载后的首个 `content:get-page-share-button-settings` 先于 `content:get-announcement` 和 `content:get-room-state`，在页面重载动作前不得出现新 worker target 或 popup、alarm、自动重试等其他唤醒源，设置消息发出后必须创建新 worker，随后的房间 hydration 经生产重试路径完成，真实播放更新再从已恢复的 owner background 到达 member 播放器并稳定收敛。若生产顺序变化，必须更新首事件断言并保留后续闭环，不能复用旧 popup 或绕开先行消息让查询/房间 hydration 冒充唤醒源。若 member 未先保存真实地址、只终止一次、跳过建房或分享、只恢复未入房 popup，或通过重载扩展/测试后门恢复，REQ-F032 验收必须失败。临时信任不修改系统信任库，SAN 不匹配、错误 CA、非本 run 证书和公网回退均失败，profile 删除后无证书状态残留。
 - **估算**：1～2 天
 
 ### E2E-005：校准媒体事件和时间策略
 
 - **依赖**：E2E-003、E2E-004
-- **需求**：REQ-F002、REQ-F021～REQ-F023、REQ-O002、REQ-O006
-- **工作**：在没有预先媒体播放或伪造用户激活的全新 headless/headed Chromium profile 中，以初始静音媒体采样远端 play、pause、seek、rate、waiting、canplay、ended；结合 `playback-reconcile.ts` 当前阈值测 paused/playing 收敛分布和消息数量。另运行单独的有声变体，在默认浏览器启动策略下采集远端 `play()` 自动播放拒绝、异常名称和生产日志。
+- **需求**：REQ-F002、REQ-F021～REQ-F023、REQ-F029、REQ-O002、REQ-O006
+- **工作**：在没有预先媒体播放或伪造用户激活的全新 headless/headed Chromium profile 中，以初始静音媒体采样远端 play、pause、seek、rate、waiting、canplay、ended；结合 `playback-reconcile.ts` 当前阈值测 paused/playing 收敛分布和消息数量。分别确定持续播放、主动操作和弱网恢复时允许的偏差、非用户跳转与倍速纠偏次数。另运行单独的有声变体，在默认浏览器启动策略下采集远端 `play()` 自动播放拒绝、异常名称和生产日志。
 - **验收**：形成包含样本量、P50/P95/P99、建议容差、等待上限和消息上限的 JSON/Markdown 结果；初始静音变体通过真实 background → content → player 路径播放，有声变体因默认策略产生可诊断的 `NotAllowedError`/等价浏览器拒绝且不会变成未处理 rejection。结果能区分产品失败、自动播放前置条件失败和调度噪声；禁止使用关闭自动播放策略的启动参数把有声对照伪装成通过。
 - **估算**：1～2 天
 
@@ -124,7 +126,7 @@ M3 和 M4 可在 M2 合并后并行开发，但会同时修改 `packages/e2e` �
 
 - **依赖**：E2E-101
 - **需求**：REQ-F002、REQ-F006、REQ-N013、REQ-N024
-- **工作**：实现 run ID、相互独立的 runtime 根与 artifact 暂存根、bootstrap sink、LIFO disposer、逐资源 timeout、退出结果合并和路径校验。根命令清理 runtime 根，但只定稿并返回 artifact 根。
+- **工作**：实现 run ID、相互独立的 runtime 根与 artifact 暂存根、对 E2E-104 的 bootstrap sink 生命周期编排、LIFO disposer、逐资源 timeout、退出结果合并和路径校验。根命令清理 runtime 根，但只定稿并返回 artifact 根。
 - **验收**：单测覆盖启动中途失败、多个 disposer 失败、超时、重复 close、拒绝删除任一已验证根之外路径，以及 runtime 清理后 artifact 仍可供后续上传。
 - **估算**：1～2 天
 
@@ -132,8 +134,8 @@ M3 和 M4 可在 M2 合并后并行开发，但会同时修改 `packages/e2e` �
 
 - **依赖**：E2E-101、E2E-102
 - **需求**：REQ-G02、REQ-F001
-- **工作**：定位构建目录，以本次 bootstrap sink URL 设置 `BILI_SYNCPLAY_DEFAULT_SERVER_URL`；在跨进程构建锁内完成“清理共享 dist、生产构建、校验、原子复制到 run-scoped 目录”，释放锁后只返回不可变副本的只读元数据。
-- **验收**：产物默认地址只指向本次 sink；Chrome 目标误指向 Firefox manifest、缺文件、版本不一致、复用其他 runId 的产物或浏览器直接加载共享 `extension/dist*` 均快速失败。两个 run 并发构建时，扩展文件哈希和连接目标始终属于各自 run；构建锁异常退出后可恢复且不会遗留半份副本。
+- **工作** 复用 `bench/lib/playback-browser.mjs` 的独占目录构建方式。指定 `BILI_SYNCPLAY_DEFAULT_SERVER_URL` 为本轮 sink，用正式脚本构建 Chrome 和 Firefox 目标，校验产物后原子发布到本轮只读目录。基准的 `driver.html` 在基准入口单独添加。
+- **验收**：产物默认地址只指向本次 sink；Chrome 目标误指向 Firefox manifest、缺文件、版本不一致、复用其他 runId 的产物或浏览器直接加载共享 `extension/dist*` 均快速失败。两个 run 并发构建时，扩展文件哈希和连接目标始终属于各自 run；构建中断后不得加载半份产物或改写开发者正在使用的 `extension/dist*`。
 - **估算**：1 天
 
 ### E2E-104：实现 server runtime fixture
@@ -148,7 +150,7 @@ M3 和 M4 可在 M2 合并后并行开发，但会同时修改 `packages/e2e` �
 
 - **依赖**：E2E-102～E2E-104
 - **需求**：REQ-F002、REQ-F003、REQ-F005、REQ-N011
-- **工作**：接收 E2E-104 `prepare()` 返回的可选 profile 信任描述后启动 persistent context，发现 service worker/ID、创建活动 Bilibili tab、打开 popup、捕获 page/worker console 和错误；把发现的 Origin 交回 server fixture 的 `start()`。fixture 禁止为暖场直接调用媒体 `play()`、注入用户激活或追加关闭自动播放限制的启动参数，并记录启动至首个场景动作的媒体调用审计。
+- **工作**：接收 E2E-104 `prepare()` 返回的可选 profile 信任描述后启动 persistent context，发现 service worker/ID、创建活动 Bilibili tab、按 E2E-002 的结论打开真实 popup、捕获 page/worker console 和错误；把发现的 Origin 交回 server fixture 的 `start()`。fixture 禁止为暖场直接调用媒体 `play()`、注入用户激活或追加关闭自动播放限制的启动参数，并记录启动至首个场景动作的媒体调用审计。
 - **验收**：两个 client 并行启动且隔离；启动至 popup 切换成功前只连接 bootstrap sink，且媒体调用审计中没有 fixture 发起的 `play()`；两个并发 run 分别终止/恢复 background 后，连接目标、扩展文件和证书信任仍属于各自 run；重复创建/关闭 20 轮无孤儿 Chromium 进程、profile 锁或信任状态残留。
 - **估算**：2 天
 
@@ -156,7 +158,7 @@ M3 和 M4 可在 M2 合并后并行开发，但会同时修改 `packages/e2e` �
 
 - **依赖**：E2E-003、E2E-101
 - **需求**：REQ-F002、REQ-F020、REQ-F024～REQ-F028、REQ-N004
-- **工作**：实现普通视频、多 P、番剧、festival、两种稍后再看页面；提供 SPA、自动连播、metadata 延迟、buffering 和 video 重建控制。每个确定性媒体 contract 使用带音轨资源，自初始 HTML 同时设置 `muted` attribute/property，并提供只读静音状态与受控“有声自动播放拒绝”诊断变体。
+- **工作**：实现普通视频及多 P、番剧 `ep` 和 `ss`、festival，以及稍后再看、收藏夹、UP 主合集各两种路径；提供 SPA、自动连播、metadata 延迟、buffering 和 video 重建控制。每个确定性媒体 contract 使用带音轨资源，自初始 HTML 同时设置 `muted` attribute/property，并提供只读静音状态与受控“有声自动播放拒绝”诊断变体。
 - **验收**：每个 contract 有独立单测/浏览器 smoke；ID/标题互不相同；每次 video 重建也在 content script 绑定前保持初始静音；诊断变体只改变目标媒体的静音前置条件，不改变扩展代码或浏览器策略；运行期间无意外公网请求。
 - **估算**：3～5 天
 
@@ -187,9 +189,9 @@ M3 和 M4 可在 M2 合并后并行开发，但会同时修改 `packages/e2e` �
 ### E2E-110：实现 Redis runtime fixture
 
 - **依赖**：E2E-102
-- **需求**：REQ-F001、REQ-F006、REQ-F037、REQ-N013
+- **需求**：REQ-F001、REQ-F006、REQ-F033、REQ-F037、REQ-N013
 - **工作**：实现 managed/external 两种模式。managed 模式校验受支持的 `redis-server` 版本，生成关闭持久化、仅绑定回环地址且使用随机端口/临时目录的配置，启动后立即登记 LIFO disposer，并等待 `redis-cli ping`；external 模式接收显式 `REDIS_URL`，只做健康检查而不接管进程。两种模式都生成唯一 key 前缀并在结束时清理、确认。
-- **验收**：fixture 自测在未设置 `REDIS_URL` 时启动 managed Redis、完成 ping 和前缀写入/清理，结束后子进程退出、端口可重绑且无 key/临时目录残留；缺失或版本不兼容的 `redis-server` 在场景启动前给出安装要求并失败。外部 URL 不可达或健康检查失败时快速失败；使用外部实例时只清理本 run 前缀且绝不终止外部进程。两个并发 run 的端口和前缀互不串扰，启动中断和清理超时均使入口非零；E2E-308 在 M3 完成后负责真实浏览器/双节点集成验收。
+- **验收**：fixture 自测在未设置 `REDIS_URL` 时启动 managed Redis、完成 ping 和前缀写入/清理，结束后子进程退出、端口可重绑且无 key/临时目录残留；缺失或版本不兼容的 `redis-server` 在场景启动前给出安装要求并失败。外部 URL 不可达或健康检查失败时快速失败；使用外部实例时只清理本 run 前缀且绝不终止外部进程。两个并发 run 的端口和前缀互不串扰，启动中断和清理超时均使入口非零；E2E-305 和 E2E-308 分别负责重启与双节点集成验收。
 - **估算**：2～3 天
 
 ### E2E-111：实现操作目录、断言证据与覆盖检查基础设施
@@ -197,8 +199,14 @@ M3 和 M4 可在 M2 合并后并行开发，但会同时修改 `packages/e2e` �
 - **依赖**：E2E-101
 - **需求**：REQ-G04、REQ-O003、需求规格第 5.1、9 节
 - **工作**：把需求规格第 5.1 节的操作键和权威断言策略展开为机器可读 operation catalog；每项包含唯一 `operationKey`、所属 requirement ID、priority、独立 `assertionPolicy`、非空 `requiredAssertionKeys`、断言键到类别的固定映射和 `requiredAssertionCategories`。实现共享断言 helper 和本地 coverage check：每个 catalog 操作实例开始时先由 helper 分配本次尝试内唯一的 `operationExecutionId`，真实用户动作、自动加载/刷新、生命周期事件以及 runner 驱动的后台终止、浏览器退出、reaper 等非手势操作都不得遗漏；每条证据同时记录 `runId`、`scenarioId`、`attemptId`、`operationExecutionId` 和本次尝试内唯一的 `evidenceId`。检查器以完整执行组为单位，对权威策略、catalog 必需断言键、必要类别与本次实际通过证据做精确集合差。后续 M2～M4 场景从首个用例起直接产出该证据，不在 M5 返工补 tag。
-- **验收**：任一展开键没有或重复匹配策略、catalog 漏键、多键、重复声明键、空 `requiredAssertionKeys`、策略/类别错配，或与第 5.1 节 priority/requirement/policy 映射漂移时检查失败。表驱动判别力测试分别删除 `playback.user.seek`、`background.terminate.recover-popup` 的旧 popup/port 关闭证据或新文档 port 首事件断言、`background.terminate.recover-message` 的实际 content 设置首事件断言或 `peer-result`、`popup.advanced-info.close` 的真实 summary 点击或内容隐藏断言、`popup.server-url.{adjust-default,adjust-trim}` 各自的调整输入、回填值或包含该值的反馈断言、`page-ui.fullscreen-mount` 的进入全屏动作、当前全屏宿主挂载或可见/可操作断言、`page-ui.fullscreen-exit-remount` 的退出全屏动作、旧全屏宿主脱离或普通容器重新可见/可操作断言、`page-ui.settings-popover.{close,quick-disable}`、`recovery.browser-offline-online` 的原成员身份复用/错误清除/恢复后跨端结果、`recovery.server-restart` 的 Redis 状态保留/新鲜房间态/原身份重连/恢复后跨端结果、`recovery.tab-reload` 的新 content 文档/标准化 URL 重新绑定/hydration/重载后跨端结果、`recovery.shared-tab-close` 的绑定清除/房间与共享视频保留/不自动建 tab 稳定窗口/显式重新打开认领/恢复后跨端结果、`admin.navigation.events` 的目标 path、页头标题、侧栏选中项或页面可见内容断言、`admin.page.events.filter.include-system`、`admin.page.rooms.sort.created-at.desc`、`admin.page.rooms.selection.{select,clear}` 的选中数量/批量栏可见性证据、`admin.page.overview.{load,refresh,error-retry,auto-refresh.enable,auto-refresh.disable}` 各自的 readyz 查询断言、`admin.page.rooms.{load,refresh,error-retry,auto-refresh.enable,auto-refresh.disable}` 各自的房间详情查询断言、两个 auto-refresh disable 的 `stability-window`、`admin.governance.{close-room,expire-room,clear-shared-video,kick-member,disconnect-session}.cancel` 或 `admin.governance.batch.{close-room,expire-room}.cancel` 中任一键的确认框关闭/重开状态重置/无请求/房间与客户端稳定证据、`admin.governance.batch.result.close` 的结果框关闭或无重复请求稳定窗口证据、`admin.governance.disconnect-session.success`、`admin.authorization.operator.server-success`、任一必要 `assertionKey`、`playback.user.seek` 的 `peer-result` 和 `stability-window` 证据、`browser.exit.no-session-recovery` 的重启后 `initiator-visible` 证据，把 `ownership.owner-leave` 从 `peer-sync` 误标成 `local-visible`，并尝试用同操作的 `server-result` 补 `peer-result` 缺口；这些对照都必须失败。同需求兄弟操作（包括高级信息 open/close、服务器地址普通保存/默认值调整/裁剪调整/非法值/重连、fullscreen enter/exit、popover open/close/quick-disable、四个互有独立终态的恢复操作、五个管理导航、房间选择/清空选择、不同管理筛选字段、排序字段/方向、auto-refresh enable/disable、五个单项与两个批量治理取消和 operator/admin 的授权成功）、未知键、花括号/通配键、只写 tag/requirement ID、空测试、skip、未执行断言、漏给任一自动加载/刷新、生命周期或 runner 驱动的非手势操作分配执行 ID、把同一 `operationExecutionId` 分配给两个不同的 catalog 操作实例或同一次尝试内重复 `evidenceId` 均不能补缺；`room_not_found` 或任意用户可见错误也不能替 `recovery.server-restart` 的 Redis 保留状态成功路径。另有分组反例把同一次 seek 或 share 的必要断言拆到两个 `operationExecutionId`、两个场景或原始尝试与诊断重试，所有部分证据都通过也必须报告未覆盖；正向聚合测试则让 P0 smoke、分域场景和一次诊断重试各自用独立执行组提交该操作的完整必要证据，coverage 通过并保留三组记录。首次尝试或任一场景失败/skip 时，完整 job 仍失败。
+- **验收** 同一需求可以占多行。逐行展开后，每个操作键须唯一，并恰好匹配一种策略。对照第 5.1 节验证 priority、requirement、policy 和类别，拒绝漏键、多键、重复声明或空 `requiredAssertionKeys`。以下对照逐项移除或篡改一条证据，每次都应精确指出缺失项。
+  - **弹窗与页面** 移除高级信息关闭时的 summary 点击或隐藏结果，默认地址与裁剪调整各自的输入、回填或反馈，浮层关闭或快捷停用。全屏进入须核验动作、分享按钮卸载及新 toast 的位置。退出须核验真实退出、旧提示宿主移除、普通容器新 toast 及按钮重新可用。
+  - **生命周期** 移除旧 popup 和端口断开、新文档首次连接、content 设置首事件或恢复后的对端结果。依次删去离线断连与失败重试、Redis 保留和维护提示、新文档重新绑定及 hydration、共享页关闭后的绑定清除与手动重开。逐项复核四条路径各自的最终状态和对端同步，任意错误或 `room_not_found` 不能替代恢复成功。
+  - **管理后台** 逐一删除六个导航目标的路径、标题、选中项或页面内容，检查筛选、排序方向、选择与清空选择、overview 的 readyz 及 rooms 的详情查询。每个自动刷新关闭操作都要证明整个窗口无请求。逐项删除五个单项及两个批量取消操作的关闭、重开重置、无请求或客户端稳定证据，另测结果框关闭后无重复请求。断开会话的成功、operator 与 admin 授权成功分别取证。
+  - **策略和分组** 删除 `playback.user.seek` 的对端或稳定窗口、`browser.exit.no-session-recovery` 的重启后可见结果，或把 `ownership.owner-leave` 降为 `local-visible`。服务端结果不能补对端结果，兄弟操作不能补缺。分别把同一次 seek 或 share 的证据拆到不同操作实例、场景或重试，所有片段都通过也须报告未覆盖。
+  - **完整性** 拒绝未知键、未展开的键、只写 tag 或需求 ID、重复证据 ID、复用执行 ID、无执行 ID 的自动事件、空测试、跳过和未执行的断言。正向对照用主流程、分域场景和诊断重试各自提交完整执行组，保留三组记录。首次失败或跳过仍使完整 job 失败。
 - **补充判别力**：对 `admin.auth.restore-retry` 分别删除错误页按钮点击、点击后新的 `/api/admin/me` 请求、同一 bearer token 和恢复后身份可见证据，对 `playback.user.hold-fast-forward` 分别删除发起端临时 3× 可见、服务端所收快照保持基础倍速、接收端位置跟进和稳定窗口内双方基础倍速证据，coverage check 都必须失败。登录成功、业务页面 error-retry、永久 `set-rate` 或普通 `seek` 等兄弟操作不能补这些缺口。
+- **新增对照** 分别移除反向暂停、任一新增列表入口的身份断言、弱网操作帧命中、恢复窗口、v6 重连首帧、公告撤回后的扩展端结果。逐次断言缺失项，正向控制、其他列表、常规播放和管理端成功均不能补缺。
 - **估算**：2～3 天
 
 ## 6. M2：P0 双客户端 smoke
@@ -231,8 +239,8 @@ M3 和 M4 可在 M2 合并后并行开发，但会同时修改 `packages/e2e` �
 
 - **依赖**：E2E-201～E2E-203
 - **需求**：REQ-G03、REQ-F002、REQ-F010～REQ-F014、REQ-F021、REQ-F023、REQ-F031
-- **工作**：owner 打开页面和 popup，点击真实高级信息 summary 打开面板、保存随机 server，再点击同一 summary 关闭并确认内部内容隐藏，然后建房、复制邀请；member 在自己的 popup 完成相同的打开、保存同一个 server 和关闭流程后再输入邀请入房；owner 分享，在双方页面逐一确认媒体从初始解析起静音且 fixture 从未调用 `play()`，再由 owner 经真实用户入口执行 play、seek、rate、pause；member 离房。
-- **验收**：每一步验证发起端、接收端和稳定窗口；首个远端 play 前两端均是带音轨且 `muted === true`，没有预热用户激活或浏览器策略豁免。member profile 的持久化服务端地址必须等于 owner 使用的随机地址，省略该保存步骤或保留 bootstrap sink 时用例须在 join 阶段失败；单次运行 5 分钟内；连续本地运行 20 次无 harness failure。
+- **工作**：owner 打开页面和 popup，点击真实高级信息 summary 打开面板、保存随机 server，再点击同一 summary 关闭并确认内部内容隐藏，然后建房、复制邀请；member 从不含目标视频的普通标签页打开自己的 popup，完成相同的打开、保存同一个 server 和关闭流程后再输入邀请入房；owner 分享，确认 member 自动打开规范化 URL，在双方页面逐一确认媒体从初始解析起静音且 fixture 从未调用 `play()`，再由 owner 经真实用户入口执行 play、seek、rate、pause；member 离房。
+- **验收**：每一步按操作策略验收，播放操作必须验证发起端、接收端和稳定窗口；首个远端 play 前两端均是带音轨且 `muted === true`，没有预热用户激活或浏览器策略豁免。member profile 的持久化服务端地址必须等于 owner 使用的随机地址，省略该保存步骤或保留 bootstrap sink 时用例须在 join 阶段失败；单次运行 5 分钟内；连续本地运行 20 次无 harness failure。
 - **估算**：2～3 天
 
 ### E2E-205：验证 smoke 的判别力
@@ -264,24 +272,25 @@ M3 和 M4 可在 M2 合并后并行开发，但会同时修改 `packages/e2e` �
 ### E2E-301：Popup 全操作场景
 
 - **依赖**：M2
-- **需求**：REQ-F010～REQ-F017
-- **工作**：覆盖高级信息面板 open/close、合法/非法服务器地址、Enter join、确认取消、替换分享、打开共享视频、复制、设置持久化、pending 和服务端错误。高级信息 open/close 分别点击真实 summary，关闭后断言服务器地址、页内按钮设置和日志内容重新隐藏。`save-ws`、`save-wss` 分别在保存后通过 create/join 触发真实握手；`adjust-default` 输入空白并核验后端默认地址回填及反馈，`adjust-trim` 输入带首尾空格的合法地址并核验发送值已裁剪、回填值及反馈；`reconnect-after-change` 在已入房时切换独立端点并验证重连，不用同一连接证据同时代替这些操作键。
-- **验收**：使用 E2E-111 的 coverage check 证明需求规格第 5.1 节为 REQ-F010～F017 展开的每个操作键均有本次实际通过的必要断言及类别证据；删除 `popup.advanced-info.{open,close}` 任一键或关闭后的内容隐藏断言、`popup.server-url.{adjust-default,adjust-trim}` 任一路径的输入/回填/反馈断言、`room.join-enter`、任一确认/取消分支或任一错误键时检查失败，不能由同需求下的兄弟操作代替。
+- **需求**：REQ-F010～REQ-F018
+- **工作**：覆盖高级信息面板 open/close、合法/非法服务器地址、Enter join、确认取消、替换分享、打开共享视频、复制、设置持久化、pending 和服务端错误。高级信息 open/close 分别点击真实 summary，关闭后断言服务器地址、页内按钮设置和日志内容重新隐藏。`save-ws`、`save-wss` 分别在保存后通过 create/join 触发真实握手；`adjust-default` 在独立运行中先保存非默认值再输入空白，核验默认地址回填与反馈，触发并观察本轮 sink 的探测和预期拒绝，`adjust-trim` 输入带首尾空格的合法地址并核验发送值已裁剪、回填值、反馈及真实握手；`reconnect-after-change` 在已入房时切换至同一后端的另一端口并验证旧连接退出、新连接握手和入房，不用同一连接证据同时代替这些操作键。
+- **冷启动** 延迟配置读取，验证新 popup 在初始化期间不暴露可编辑默认值。分别安排端口先返回、查询先返回、初始化中途关闭和存储读取失败。正常路径核验已保存设置且迟到答复不能覆盖新状态，关闭路径核验旧端口不会收到迟到状态，失败路径核验可见的初始化错误。
+- **验收**：使用 E2E-111 的 coverage check 证明需求规格第 5.1 节为 REQ-F010～REQ-F018 展开的每个操作键均有本次实际通过的必要断言及类别证据；删除 `popup.advanced-info.{open,close}` 任一键或关闭后的内容隐藏断言、`popup.server-url.{adjust-default,adjust-trim}` 任一路径的输入/回填/反馈断言、`room.join-enter`、任一确认/取消分支或任一错误键时检查失败，不能由同需求下的兄弟操作代替。
 - **估算**：3～4 天
 
-### E2E-302：五种页面和身份场景
+### E2E-302：九类页面和身份场景
 
 - **依赖**：M2、E2E-106
 - **需求**：REQ-F020、REQ-F024、REQ-F027
-- **工作**：参数化五种 manifest route、多 P、festival `bvid + cid`、标题和规范 URL。
-- **验收**：删除任一专用 bridge/snapshot 适配时对应页面场景失败，其他页面保持可诊断。
+- **工作** 按需求 §4.2 参数化九类路由。分别验证注入、身份、标题、按钮挂载和分享。多 P、festival `bvid + cid`、番剧 `ep` 与 `ss` 分别构造快照或地址栏滞后的反例。六种列表入口各用不同的 `bvid`，验证 `cid` 优先于 `p`，并独立验证缺 `bvid` 时不能从地址栏推断视频。
+- **验收** 接收端打开预先给定的规范 URL。删除某一路由匹配或交换 `ep` 和 `ss` 的身份优先级时，只有对应断言应报出缺失或陈旧身份，其他入口的结果不能补缺。
 - **估算**：3～5 天
 
 ### E2E-303：播放和缓冲场景
 
 - **依赖**：M2
 - **需求**：REQ-F021～REQ-F023
-- **工作**：覆盖 play/pause/seek/永久 rate、waiting/stalled/canplay、soft apply、hard seek、ended 和 video 重建。另在操作者已有活动 rate-only soft apply 会话时执行 `playback.user.hold-fast-forward`：确定性 Bilibili 页面夹具按当前站点语义处理真实 ArrowRight keydown/repeat/keyup，按住期间把 live rate 临时切到 3×，释放时恢复按下前保存的纠偏倍率；用例必须通过浏览器键盘 API 驱动，不得直接赋值 `video.playbackRate` 或 `currentTime`。记录按住前的房间基础倍速、纠偏倍率和两端位置，按住到足以让发起端前进量超过普通基础倍速推进量与动态容差后释放，并持续采集该手势触发的 `playback:update`、服务端结果和两端播放器状态。
+- **工作**：让房主和普通成员分别发起 play/pause/seek/永久 rate，分开验证 `playback.user` 和 `playback.member` 两组操作。另覆盖缓冲、waiting/stalled/canplay、soft apply、hard seek、ended 和 video 重建。另在操作者已有活动 rate-only soft apply 会话时执行 `playback.user.hold-fast-forward`：确定性 Bilibili 页面夹具按当前站点语义处理真实 ArrowRight keydown/repeat/keyup，按住期间把 live rate 临时切到 3×，释放时恢复按下前保存的纠偏倍率；用例必须通过浏览器键盘 API 驱动，不得直接赋值 `video.playbackRate` 或 `currentTime`。记录按住前的房间基础倍速、纠偏倍率和两端位置，按住到足以让发起端前进量超过普通基础倍速推进量与动态容差后释放，并持续采集该手势触发的 `playback:update`、服务端结果和两端播放器状态。
 - **验收**：每类信号既验证最终结果，也验证没有反向回声污染；固定窗口等待不进入用例。`playback.user.hold-fast-forward` 必须提交独立的 `initiator-visible`、`server-result`、`peer-result` 和 `stability-window` 证据：发起端实际进入临时 3× 并在释放后继续/完成原纠偏；该手势期间每个被服务端接受的快照都携带按住前的房间基础倍速而非 3× 或纠偏倍率，同时至少一个快照的 `currentTime` 体现超出普通播放推进量的前向跳跃；接收端在保持基础倍速的同时于统一上限内跟进该位置，最后双方稳定回到同一基础倍速。用文件备份分别做两个单因素负向对照：临时让 `isRateControlGesture` 把 ArrowRight 当成永久倍速接管时必须只因 3×/纠偏倍率污染房间而失败；临时让 ArrowRight keydown 不刷新 `lastUserGestureAt` 时必须在仍真实进入 3×、且基础倍速未污染的前提下，只因位置跳跃未及时到达接收端而失败。每次还原后重跑均通过；直接写媒体属性、未建立活动纠偏会话、负向对照因夹具未进入 3× 或其他前置条件失败都不算有判别力。
 - **估算**：4～6 天
 
@@ -289,7 +298,7 @@ M3 和 M4 可在 M2 合并后并行开发，但会同时修改 `packages/e2e` �
 
 - **依赖**：E2E-302、E2E-303
 - **需求**：REQ-F025～REQ-F028
-- **工作**：覆盖自动连播、非共享页加载即暂停后手动本地播放、前进后退、快速 A→B→C→D 和共享视频被远端替换。
+- **工作**：覆盖共享者自然结束自动连播、非共享者连播不接管、手动选集不自动共享、非共享页加载即暂停后手动本地播放、前进后退、快速 A→B→C→D 和共享视频被远端替换。`ss` 切集时保留自然结束前的身份作比较。
 - **验收**：房间共享源、活动页面、播放器状态和消息数量全部收敛；非共享本地播放不改变房间。
 - **估算**：4～6 天
 
@@ -297,8 +306,13 @@ M3 和 M4 可在 M2 合并后并行开发，但会同时修改 `packages/e2e` �
 
 - **依赖**：M2、E2E-110
 - **需求**：REQ-F031～REQ-F033、REQ-F036
-- **工作**：覆盖 service worker terminate、offline/online、服务端重启、tab reload/close、显式离房和浏览器完全退出。worker 恢复必须在双客户端已加入同一房间且通过真实 action popup 分享 fixture 视频后，使用 E2E-002 已验证的调试路径执行两个独立终止周期：先关闭分享用 popup 并确认旧文档/port 消失，终止 worker 后创建全新 action popup，由实际首个新 port 连接唤醒；初始查询允许处于 bootstrap 过渡态，最终用后续 port 和服务端收敛验证恢复。再关闭该 popup 并确认文档/port 消失，重新终止 worker 并重载共享视频 tab，由实际首个 content 设置 hydration 消息唤醒，随后等待房间 hydration，并以真实播放操作验证跨端同步。四个 `REQ-F033` 操作各用独立执行组：offline/online 在恢复在线后等待自动重连、原 member ID 和错误清除；server restart 由 coordinator 终止并重启服务进程但复用 E2E-110 提供的同一 run Redis room/runtime store，等待原身份、新鲜房间态和恢复后跨端播放；tab reload 记录旧/新 content 文档 ID，验证新文档重新绑定同一标准化 URL、hydrate 当前房间态并发起重载后的真实播放；shared tab close 从真实 popup 高级信息读取生产诊断日志以证明 source-tab binding 清除，同时验证 popup 仍在原房间且共享视频未变、稳定窗口内 tab 未自动重建，再从真实 popup 点击“打开共享视频”，验证新/复用 tab 被认领并恢复跨端播放。
-- **验收**：每个终止周期都记录本周期目标 ID、旧执行上下文失效、目标消失、实际首个生产事件和新 target 创建时刻，且不得复用同一次终止或恢复证据。popup 周期必须证明旧 popup 文档/port 已消失、新文档标识不同且其 port 连接先于状态查询；首次查询的合法过渡态不算恢复失败，后续 port 与服务端必须收敛到已入房。content 周期必须证明 `content:get-page-share-button-settings` 先于 `content:get-room-state`；若生产顺序改变则按实测更新断言，不能复用旧 popup 或跳过先行事件。`background.terminate.recover-popup`、`background.terminate.recover-room` 分别具备发起端和服务端恢复证据；`background.terminate.recover-message` 还必须具备 member 播放器的 `peer-result` 和稳定窗口证据，不能用 owner 本地 UI 或 server result 代替。两个触发动作前都不得由 popup、alarm、自动重试等其他来源预先唤醒。自动重连与显式离房的 token/成员语义可从用户结果区分；`recovery.browser-offline-online` 只允许离线窗口内出现暂时性错误，在线后必须清除并以原成员身份同步；`recovery.server-restart` 必须证明重启前后的进程不同、Redis 状态保留、原成员身份复用、新鲜房间态和恢复后同步，memory store 丢失后的 `room_not_found` 或任意终态错误都不算通过；`recovery.tab-reload` 必须证明 content 文档确已替换、标准化 URL 重新绑定、hydration 和重载后同步；`recovery.shared-tab-close` 必须证明绑定清除、房间/身份/共享视频保留、不自动建 tab 的稳定窗口、显式重新打开/认领和恢复后同步。浏览器完全退出并重启同一隔离 profile 后，popup 明确处于未加入房间状态，服务端已移除旧会话，且稳定窗口内该会话不会重新出现。删除任一旧文档/port 关闭证据、实际首事件、固定生命周期终态、最终 UI、服务端、peer-result 或稳定窗口断言都必须让 coverage check 失败；四个恢复操作之间以及任意错误终态都不能相互补缺。
+- **工作** 两端入房并通过真实 action popup 共享视频后，按 E2E-002 分别终止 worker 两次。第一轮关闭旧 popup 及端口，打开新 action popup，确认连接请求早于查询，初始化完成后再核验已恢复的设置、房间和跨端同步。第二轮重新关闭 popup 和端口、终止 worker，通过重载共享页唤醒，核验设置、公告、房间 hydration 的实际顺序和后续播放。
+- **恢复路径** 分别执行[需求规格](./automated-real-browser-testing-requirements.zh-CN.md#55-房间和连接生命周期)中 REQ-F033 的四个操作，每次用独立执行组并在结束后验证新的跨端控制。
+  1. 单端离线时结合浏览器离线模式和受管代理断开已有 WebSocket，保留对端在线。核实首次重试未成功后恢复通信，比较连接前后的成员 ID、新会话和错误清除状态。
+  2. 通过测试子进程的生产关闭路径重启服务，捕获维护提示。新进程在原地址使用 E2E-110 的同一 Redis 实例和前缀，核验新 PID、原身份、新房间快照和维护提示消失。另以不持久化的内存服务验证 `room_not_found`、清空房间与错误提示。
+  3. 重载前后核对不同的文档 ID、同一规范 URL 和新文档取得的当前播放状态。控制操作必须来自新文档。
+  4. 关闭唯一共享 tab，保留无关标签页。核对 popup 高级日志中的绑定清除、房间及共享视频保留。对端更新播放时不应自动开页，再点击共享卡片，确认重开或认领后可以反向控制。
+- **验收** 每次终止记录原 target、旧执行上下文失效、首个生产事件和新 target，排除 alarm、自动重试、测试求值或复用旧 popup 提前唤醒。`background.terminate.recover-popup` 与 `background.terminate.recover-room` 各自提交发起端、服务端证据，`background.terminate.recover-message` 还要有对端播放器及稳定窗口证据。自动重连复用身份，显式离房再加入不得复用。完全退出后用原隔离 profile 重启，popup 不在房内，服务端旧会话消失且稳定窗口内不再出现。缺少任一触发条件、固定终态、恢复后跨端结果或必要的稳定窗口时必须失败，临时错误不能替代恢复成功。
 - **估算**：4～5 天
 
 ### E2E-306：并发、陈旧快照和分享所有者
@@ -313,8 +327,8 @@ M3 和 M4 可在 M2 合并后并行开发，但会同时修改 `packages/e2e` �
 
 - **依赖**：E2E-302
 - **需求**：REQ-F028
-- **工作**：验证 toast、分享按钮拖动、popover 打开、经 pointerleave 或 focusout 正常关闭、popover 内快捷停用分享按钮，以及进入全屏后挂载到全屏宿主、退出全屏后重新挂载到普通页面容器；精细坐标仍留给现有组件测试。
-- **验收**：浏览器级用例只断言关键可见性、可操作性和设置结果，不建立大面积脆弱截图基线；`page-ui.fullscreen-mount` 必须在真实进入全屏后证明 UI 位于当前全屏宿主且可见、可操作，`page-ui.fullscreen-exit-remount` 必须执行真实退出全屏，证明旧全屏宿主脱离、UI 在普通页面容器重新可见且可操作，两者提交独立 operation evidence 并互不补缺；`page-ui.settings-popover.{open,close,quick-disable}` 分别提交独立 operation evidence，close 必须让浮层在按钮仍挂载时消失，快捷停用还须证明真实 content→background 设置消息已生效，三个兄弟操作不能互相补缺。
+- **工作** 验证短提示、按钮拖动、浮层打开、经 pointerleave 或 focusout 正常关闭以及快捷停用。另在设置启用时用页面按钮调用原生全屏 API，分别在进入、退出之后让对端触发内容可区分的新 toast。
+- **验收** `page-ui.fullscreen-mount` 要求 `document.fullscreenElement` 为播放器容器、分享按钮已卸载且新 toast 可见于该容器内。`page-ui.fullscreen-exit-remount` 要求真实退出全屏，按钮在 `document.body` 下可用并能打开浮层，最新 toast 挂在普通容器，旧提示宿主移除。保留原播放器 DOM，防止删除整个容器掩盖挂载错误。两键分别取证。`page-ui.settings-popover.{open,close,quick-disable}` 也各自取证，正常关闭后按钮仍可用，快捷停用须写入设置。
 - **估算**：2～3 天
 
 ### E2E-308：runtime index reaper 一次性通告重试
@@ -325,14 +339,22 @@ M3 和 M4 可在 M2 合并后并行开发，但会同时修改 `packages/e2e` �
 - **验收**：首次通告失败、后续扫描已无法重新发现该房间且没有 share/playback/profile/成员操作或页面刷新时，存活客户端仍最终移除幽灵成员并获得完整房间态中的正确所有者；临时停用保留记录重试后，用例必须因成员或所有者持续陈旧而失败。Redis、端口、租约时钟和进程均按 run 隔离并在失败时留存诊断。
 - **估算**：2～4 天
 
+### E2E-309：弱网控制和 v6 计时
+
+- **依赖** E2E-202、E2E-203、E2E-303、E2E-305
+- **需求** REQ-F029、REQ-O002、REQ-O006
+- **工作** 复用基准的保序调度和连续恢复计算。分别跑延迟突增、积压、持续延迟和抖动。另在持续延迟期间由两端分别发起暂停、继续、跳转和永久倍速修改，验证目标操作帧确实命中延迟。叠加服务端墙钟跳变，并在另一场景重建连接，检查 `relayElapsedMs` 的连接边界。
+- **验收** 每个操作都须收敛到预期状态，偏差、恢复耗时、额外跳转、倍速震荡和反向广播不得超过 E2E-005 校准的预算。去掉延迟、关闭对端应用或让新连接沿用旧传输间隔时，应分别因注入未命中、未收敛或错误补偿失败。
+- **估算** 2～3 天
+
 ## 8. M4：管理后台 E2E
 
 ### E2E-401：实现 admin server 和 AdminPage fixture
 
 - **依赖**：M2
 - **需求**：REQ-F040、REQ-F041
-- **工作**：生成内存管理员配置，打开真实构建后的 admin UI；实现登录、身份恢复重试和导航 page model。`admin.auth.restore-retry` 先通过真实登录取得并持久化 token，再重载受保护路由；让第一次 `/api/admin/me` 因网络或 5xx 失败，确认错误页后点击其“重试”按钮，并让下一次真实 `/api/admin/me` 成功，不得重新登录或直接调用 context 方法。导航 page model 必须从当前页面点击真实侧栏菜单，分别驱动 overview、rooms、events、audit 和 config 五个目标，不得用 `page.goto()` 或直接写 history 代替菜单交互。rooms 分别实现 keyword、status、include-expired 筛选，created-at/last-active-at 排序及升降序、分页/页大小、真实行选择/取消选择和详情抽屉；events 分别实现 event、room-code、session-id、remote-address、origin、result、time-range、include-system 筛选，分页/页大小和事件详情；audit 分别实现 actor、action、target-id、target-type、result、time-range 筛选，分页/页大小和请求 JSON 详情。overview、config、rooms、events、audit 分别覆盖 load、manual refresh 和 error-retry；overview、rooms、events、audit 另覆盖 auto-refresh enable/disable，其中 overview 同时观测 overview 与 readyz 查询，rooms 保持详情抽屉打开并同时观测房间列表与详情查询。
-- **验收**：密码仅存在测试进程内存；登录成功、失败、会话过期、退出和身份恢复重试均可观察。`admin.auth.restore-retry` 独立提交错误文案及按钮可见、真实按钮点击、点击后新增且携带原 bearer token 的 `/api/admin/me` 请求、成功响应和管理员身份/受保护页面恢复证据；初次失败只能消费一次，点击前不能提前重试，且全程不得出现第二次登录请求。Authorization 值只在测试进程内比较，运行证据仅记录不含 token 的 `sameBearer=true`，不得把 header 原文写入日志或 artifact。`admin.navigation.{overview,rooms,events,audit,config}` 五个展开键各自提交独立 operation evidence，并逐项绑定点击后的精确 path、对应页头标题、唯一侧栏选中项和目标页面可见内容四项 `initiator-visible` 断言；直接打开目标路由或复用另一菜单项的任一断言都不计覆盖。REQ-F041 其余每个展开键也提交独立 operation evidence，rooms 的排序值分别断言真实 `sortBy`/`sortOrder`，各筛选值分别断言对应查询参数；选择/清空选择分别断言已选数量和批量操作栏显隐。每个 load、manual refresh、error-retry、auto-refresh operation 的 `requiredAssertionKeys` 逐条绑定其驱动的全部查询：除 disable 外都必须观察后续请求，disable 则在一个完整刷新周期加容差内证明无请求；overview 不可遗漏 readyz，rooms 在详情打开时不可遗漏 detail。删除身份恢复重试的任一必要证据、任一导航键或导航必要断言、config 的任一基础操作、任一筛选、排序方向、选择/清空选择、详情、分页、任一 fanout 查询证据或 disable 稳定窗口时 coverage check 必须失败。
+- **工作**：生成内存管理员配置，打开真实构建后的 admin UI；实现登录、身份恢复重试和导航 page model。`admin.auth.restore-retry` 先通过真实登录取得并持久化 token，再重载受保护路由；让第一次 `/api/admin/me` 因网络或 5xx 失败，确认错误页后点击其“重试”按钮，并让下一次真实 `/api/admin/me` 成功，不得重新登录或直接调用 context 方法。导航 page model 必须从当前页面点击真实侧栏菜单，分别驱动 overview、rooms、events、audit、config 和 announcement 六个目标，不得用 `page.goto()` 或直接写 history 代替菜单交互。rooms 分别实现 keyword、status、include-expired 筛选，created-at/last-active-at/member-count 排序及升降序、分页/页大小、真实行选择/取消选择和详情抽屉；events 分别实现 event、room-code、session-id、remote-address、origin、result、time-range、include-system 筛选，分页/页大小和事件详情；audit 分别实现 actor、action、target-id、target-type、result、time-range 筛选，分页/页大小和请求 JSON 详情。overview、config、rooms、events、audit、announcement 分别覆盖 load、manual refresh 和 error-retry；overview、rooms、events、audit 另覆盖 auto-refresh enable/disable，其中 overview 同时观测 overview 与 readyz 查询，rooms 保持详情抽屉打开并同时观测房间列表与详情查询。
+- **验收**：密码仅存在测试进程内存；登录成功、失败、会话过期、退出和身份恢复重试均可观察。`admin.auth.restore-retry` 独立提交错误文案及按钮可见、真实按钮点击、点击后新增且携带原 bearer token 的 `/api/admin/me` 请求、成功响应和管理员身份/受保护页面恢复证据；初次失败只能消费一次，点击前不能提前重试，且全程不得出现第二次登录请求。Authorization 值只在测试进程内比较，运行证据仅记录不含 token 的 `sameBearer=true`，不得把 header 原文写入日志或 artifact。`admin.navigation.{overview,rooms,events,audit,config,announcement}` 六个展开键各自提交独立 operation evidence，并逐项绑定点击后的精确 path、对应页头标题、唯一侧栏选中项和目标页面可见内容四项 `initiator-visible` 断言；直接打开目标路由或复用另一菜单项的任一断言都不计覆盖。REQ-F041 其余每个展开键也提交独立 operation evidence，rooms 的排序值分别断言真实 `sortBy`/`sortOrder` 和显示行序，使用人数、创建时间、活跃时间顺序不同的房间，各筛选值分别断言对应查询参数；选择/清空选择分别断言已选数量和批量操作栏显隐。每个 load、manual refresh、error-retry、auto-refresh operation 的 `requiredAssertionKeys` 逐条绑定其驱动的全部查询：除 disable 外都必须观察后续请求，disable 则在一个完整刷新周期加容差内证明无请求；overview 不可遗漏 readyz，rooms 在详情打开时不可遗漏 detail。删除身份恢复重试的任一必要证据、任一导航键或导航必要断言、config 的任一基础操作、任一筛选、排序方向、选择/清空选择、详情、分页、任一 fanout 查询证据或 disable 稳定窗口时 coverage check 必须失败。
 - **估算**：2～3 天
 
 ### E2E-402：实现治理动作场景
@@ -351,14 +373,22 @@ M3 和 M4 可在 M2 合并后并行开发，但会同时修改 `packages/e2e` �
 - **验收**：viewer 的隐藏按钮和直接 API 越权两层均有断言；`admin.authorization.operator.server-success` 与 `admin.authorization.admin.server-success` 分别具备发起端可见和服务端成功证据，不能复用一个角色的请求补另一个角色，不构造当前权限模型中不存在的 operator 拒绝。
 - **估算**：1～2 天
 
+### E2E-404：公告管理和扩展接收
+
+- **依赖** E2E-401、E2E-403
+- **需求** REQ-F041、REQ-F044、REQ-F045
+- **工作** 通过管理页发布、替换、撤回，分别走确认与取消。校验等级、计划时间、到期时间、撤回原因和各项拒绝条件。另开管理会话验证固定轮询和旧查询迟到不覆盖新结果。对照只读与可管理角色的控件及写权限。
+- **验收** 按操作核对真实请求与结果，取消或表单校验失败不得写入。两个隔离扩展分别验证通知、警告、晚加入、公告替换、撤回和过期。分别点击 popup 和页内关闭，验证同 ID 记忆、其他客户端仍可见和新 ID 再显示。已有置顶警告随全屏进退立即移位，通知不生成页内横幅。后台写成功不能替代扩展端证据。
+- **估算** 2～3 天
+
 ## 9. M5：GitHub-hosted CI 硬门禁
 
 ### E2E-501：新增 `browser-e2e` workflow job
 
 - **依赖**：M3、M4
 - **需求**：REQ-G01、REQ-N001、REQ-N002
-- **工作**：新增根命令 `test:e2e:browser`，并在 Ubuntu runner 安装锁定 Chromium；`browser-e2e` 在同一 job 配置锁定版本的 Redis service、`redis-cli ping` 健康检查和 job-scoped `REDIS_URL`，由 run coordinator 为 `E2E-308` 创建并清理唯一 key 前缀，不得依赖并行 `redis-integration` job 的 service。命令先跑 smoke，再运行完整 P0/P1 分域矩阵和 admin-ui 真实客户端场景；与现有 verify 并行。该完整 job 初次接通时保持 non-required，并与 E2E-207 的 `browser-e2e-smoke` 并存、使用不同检查上下文；smoke 无需启动 Redis。只有 E2E-504 soak 与 E2E-505 追踪完成后，E2E-506 才把 `browser-e2e` 提升为 required 并移除阶段性 smoke。
-- **验收**：干净 CI 环境从 `npm ci` 开始能启动并通过 Redis 健康检查、注入连接地址、执行 `E2E-308` 并清理登记的 key 前缀；Redis 启动、健康检查、连接或清理失败时 job 非零。权威优先级表展开后的任一 P0/P1 操作键、断言策略、必要断言键、必要断言类别或 admin-ui E2E 缺失/失败时 job 非零；smoke 失败时长矩阵跳过但安全 artifact 仍上传；job 总 timeout 明确，并记录完整 GitHub 检查从开始到结束的耗时、CPU、内存和 artifact 大小，验证 `REQ-N001` 当前 10 分钟目标。若不达标，先优化；若需调整目标，必须基于实测修改需求规格并取得评审同意，不能仅记录慢值后继续。E2E-504、E2E-505 完成前 `browser-e2e` 必须保持 non-required，`browser-e2e-smoke` 也必须继续存在。
+- **工作**：新增根命令 `test:e2e:browser`，并在 Ubuntu runner 安装锁定 Chromium；`browser-e2e` 在同一 job 配置锁定版本的 Redis service、`redis-cli ping` 健康检查和 job-scoped `REDIS_URL`，由 run coordinator 为 `E2E-305` 和 `E2E-308` 分别创建并清理唯一 key 前缀，不得依赖并行 `redis-integration` job 的 service。命令先跑 smoke，再运行完整 P0/P1 分域矩阵和 admin-ui 真实客户端场景；与现有 verify 并行。该完整 job 初次接通时保持 non-required，并与 E2E-207 的 `browser-e2e-smoke` 并存、使用不同检查上下文；smoke 无需启动 Redis。只有 E2E-504 soak 与 E2E-505 追踪完成后，E2E-506 才把 `browser-e2e` 提升为 required 并移除阶段性 smoke。
+- **验收**：干净 CI 环境从 `npm ci` 开始能启动并通过 Redis 健康检查、注入连接地址、执行 `E2E-305` 与 `E2E-308` 并清理登记的 key 前缀；Redis 启动、健康检查、连接或清理失败时 job 非零。权威优先级表展开后的任一 P0/P1 操作键、断言策略、必要断言键、必要断言类别或 admin-ui E2E 缺失/失败时 job 非零；smoke 失败时长矩阵跳过但安全 artifact 仍上传；job 总 timeout 明确，并记录完整 GitHub 检查从开始到结束的耗时、CPU、内存和 artifact 大小，验证 `REQ-N001` 当前 10 分钟目标。若不达标，先优化；若需调整目标，必须基于实测修改需求规格并取得评审同意，不能仅记录慢值后继续。E2E-504、E2E-505 完成前 `browser-e2e` 必须保持 non-required，`browser-e2e-smoke` 也必须继续存在。
 - **估算**：1～2 天
 
 ### E2E-502：实现变更分类
@@ -380,9 +410,9 @@ M3 和 M4 可在 M2 合并后并行开发，但会同时修改 `packages/e2e` �
 ### E2E-504：执行 100 轮稳定性 soak
 
 - **依赖**：E2E-501～E2E-503
-- **需求**：REQ-N001、REQ-O004、需求规格 3.2.1
-- **工作**：在实际 GitHub-hosted Ubuntu runner 上，以独立且非 required 的 soak workflow 复用 E2E-501 `browser-e2e` 的相同 runner image、安装步骤、完整命令和 Redis service 配置，触发 100 次拟设为 required 的完整检查；每轮覆盖权威清单展开后的全部 P0/P1 操作键（包括执行 `E2E-308`）及其断言策略、必要断言键、必要断言类别和 admin-ui 真实客户端场景，并按场景域记录产品失败、harness 失败、完整检查耗时、CPU、内存和 artifact 大小。
-- **验收**：附上 100 个实际 GitHub Actions run/job ID 与链接；100 次完整套件运行中 harness failure 不超过 1 次，且每个失败有根因。每轮 operation coverage 的操作键、断言策略、必要断言键和必要类别集合差均为空，并包含 `reaper.failed-first-announcement.retry-converge` 的实际 `peer-result` 及稳定窗口证据；逐轮记录从检查开始到结束的 GitHub-hosted 总耗时并验证当前已批准的 `REQ-N001` 目标，预算结论未通过时不得进入 E2E-506。结束后无 run 前缀残留。不能用本地或 self-hosted 机器、只跑 P0 smoke、跳过 Redis 场景或与 E2E-501 不同的 runner/安装/service 配置代替。稳定性或预算未达标时先修基础设施，不启用 required check。
+- **需求**：REQ-N001、REQ-O004、需求规格第 3.2 节第 1 项
+- **工作**：在实际 GitHub-hosted Ubuntu runner 上，以独立且非 required 的 soak workflow 复用 E2E-501 `browser-e2e` 的相同 runner image、安装步骤、完整命令和 Redis service 配置，触发 100 次拟设为 required 的完整检查；每轮覆盖权威清单展开后的全部 P0/P1 操作键（包括 `E2E-305` 的 Redis 重启和 `E2E-308` 的双节点清理）及其断言策略、必要断言键、必要断言类别和 admin-ui 真实客户端场景，并按场景域记录产品失败、harness 失败、完整检查耗时、CPU、内存和 artifact 大小。
+- **验收**：附上 100 个实际 GitHub Actions run/job ID 与链接；100 次完整套件运行中 harness failure 不超过 1 次，且每个失败有根因。缺少证据的轮次保留失败状态并计入统计，不能以重跑代替。每个成功轮次的 operation coverage 的操作键、断言策略、必要断言键和必要类别集合差均为空，并包含 `reaper.failed-first-announcement.retry-converge` 的实际 `peer-result` 及稳定窗口证据；逐轮记录从检查开始到结束的 GitHub-hosted 总耗时并验证当前已批准的 `REQ-N001` 目标，预算结论未通过时不得进入 E2E-506。结束后无 run 前缀残留。不能用本地或 self-hosted 机器、只跑 P0 smoke、跳过 Redis 场景或与 E2E-501 不同的 runner/安装/service 配置代替。稳定性或预算未达标时先修基础设施，不启用 required check。
 - **估算**：2～4 天，取决于完整套件耗时和失败轮次
 
 ### E2E-505：完成需求—场景追踪汇总
@@ -405,7 +435,7 @@ M3 和 M4 可在 M2 合并后并行开发，但会同时修改 `packages/e2e` �
 
 - **依赖**：E2E-501
 - **工作**：同步更新 `docs/development.md`、`docs/development.zh-CN.md` 和需要的 README；说明 Node server E2E 与浏览器 E2E 区别，并记录受支持的 `redis-server`/`redis-cli` 本地前置版本、managed 默认模式、external `REDIS_URL` 模式和 CI service 的责任边界。
-- **验收**：所有文档命令从仓库根分别以 managed Redis 和显式 external Redis 实际执行一遍；旧 `test:e2e:smoke:plan` 不再冒充可执行测试。文档不得暗示并行 `redis-integration` job、维护者日常 Redis 或被跳过的 `REQ-F037` 可以满足完整矩阵。
+- **验收**：所有文档命令从仓库根分别以 managed Redis 和显式 external Redis 实际执行一遍；旧 `test:e2e:smoke:plan` 不再冒充可执行测试。文档不得暗示并行 `redis-integration` job、维护者日常 Redis 或被跳过的重启或 `REQ-F037` 可以满足完整矩阵。
 - **估算**：1 天
 
 ## 10. M6：Windows、Firefox 与真实站点
@@ -525,12 +555,12 @@ smoke 命令在 E2E-207 完成前不存在，完整命令在 E2E-501 完成前�
 
 ## 13. 总体估算
 
-| 范围                               |       估算 |
-| ---------------------------------- | ---------: |
-| M0～M2：可执行 P0 双客户端 smoke   |  2～3 人周 |
-| M3～M5：操作矩阵、后台和 CI 硬门禁 |  2～4 人周 |
-| M6：Windows、Firefox、真实站点     |  2～4 人周 |
-| M7：状态模型与治理                 |  1～2 人周 |
-| 合计                               | 7～13 人周 |
+| 范围                              | 任务数 | 逐项估算之和（人日） |
+| --------------------------------- | -----: | -------------------: |
+| M0～M2 可执行双客户端 smoke       |     25 |               37～55 |
+| M3～M5 操作矩阵、后台和 CI 硬门禁 |     20 |           43.5～68.5 |
+| M6 Windows、Firefox、真实站点     |      8 |               17～29 |
+| M7 状态模型与治理                 |      3 |                 6～9 |
+| 合计                              |     56 |         103.5～161.5 |
 
-该估算按一名熟悉仓库的工程师计算，不含 Bilibili 测试账号审批、购买/准备专用 Windows 机器、浏览器厂商行为变化造成的额外适配。M2 完成后可先把 smoke 作为本地或非 required CI 信号投入使用；PR 硬门禁仍必须等待 M3～M5 的范围与稳定性条件全部满足。
+按各任务标注的人日相加，包含可选登录场景。并行开发可缩短日历工期。估算不含 Bilibili 测试账号审批、购买/准备专用 Windows 机器、浏览器厂商行为变化造成的额外适配。M2 完成后可先把 smoke 作为本地或非 required CI 信号投入使用；PR 硬门禁仍必须等待 M3～M5 的范围与稳定性条件全部满足。
