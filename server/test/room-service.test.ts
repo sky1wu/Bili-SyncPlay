@@ -8,10 +8,17 @@ import {
   getDefaultSecurityConfig,
 } from "../src/app.js";
 import { createSessionRateLimitState } from "../src/rate-limit.js";
-import { createInMemoryRoomStore, type RoomStore } from "../src/room-store.js";
-import { createRoomService } from "../src/room-service.js";
+import {
+  createInMemoryRoomStore,
+  type RoomReadCaller,
+  type RoomStore,
+} from "../src/room-store.js";
+import { RedisStoreUnavailableError } from "../src/redis-store-unavailable.js";
+import { createRoomService, RoomServiceError } from "../src/room-service.js";
+import { settleWithin } from "../src/retry-pacer.js";
 import {
   createInMemoryRuntimeStore,
+  type RuntimeReadCaller,
   type RuntimeStore,
 } from "../src/runtime-store.js";
 import type { ActiveRoom, LogEvent, Session } from "../src/types.js";
@@ -166,12 +173,14 @@ test("room service rejects reconnect skip path when room was deleted concurrentl
   let validationReadCount = 0;
   const roomStore = {
     ...baseRoomStore,
-    async getRoom(code: string) {
-      const room = await baseRoomStore.getRoom(code);
+    async getRoom(code: string, caller?: RoomReadCaller) {
+      const room = await baseRoomStore.getRoom(code, caller);
       if (validateDeletedRoom) {
         validationReadCount += 1;
         if (validationReadCount === 2) {
-          await baseRoomStore.deleteRoom(code);
+          if (room) {
+            await baseRoomStore.deleteRoom(room);
+          }
           return null;
         }
       }
@@ -269,7 +278,477 @@ test("room service refreshes lastActiveAt for active room joins after refresh wi
   assert.equal(persisted?.lastActiveAt, currentTime);
 });
 
-test("room service restores member state when empty-room expiry scheduling fails", async () => {
+test("a leave whose revocation fails has nothing to compensate", async () => {
+  // Why the revocation goes FIRST. It is bounded (#277), so it can answer its
+  // caller while still unanswered; done after the removal, every such answer
+  // left a member torn out of the runtime that something had to put back — and
+  // that compensating write is unguarded, so it would re-seat the departed
+  // session over a successor who reconnected onto another node meanwhile. Done
+  // first, there is nothing to put back.
+  const roomStore = createInMemoryRoomStore({ now: () => 1_000 });
+  const activeRooms = createActiveRoomRegistry();
+  const events: string[] = [];
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: getDefaultPersistenceConfig(),
+    roomStore,
+    activeRooms: {
+      ...activeRooms,
+      revokeMemberToken: async () => {
+        throw new Error("redis unavailable");
+      },
+    },
+    generateToken: (() => {
+      let id = 0;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: ((name) => {
+      events.push(name);
+    }) satisfies LogEvent,
+    now: () => 1_000,
+    createRoomCode: () => "ROOMNC",
+  });
+
+  const owner = createSession("owner");
+  const created = await service.createRoomForSession(owner, "Alice");
+
+  await assert.rejects(
+    service.leaveRoomForSession(owner),
+    (error: unknown) =>
+      error instanceof Error && error.message === "Internal server error.",
+  );
+
+  // Still seated, because the removal never ran.
+  assert.equal(activeRooms.getRoom(created.room.code)?.members.size, 1);
+  assert.equal(
+    activeRooms.getRoom(created.room.code)?.members.get("owner"),
+    owner,
+  );
+  // And no recovery happened, because there was nothing to recover. This is the
+  // assertion the old ordering fails: it removed first, so the failure had to
+  // be compensated.
+  assert.ok(!events.includes("room_leave_recovered"));
+});
+
+test("a revocation that stood is not undone when the removal then fails", async () => {
+  // The other side of the reordering, pinned so it is not "fixed" later into a
+  // compensation. Once the revocation has landed the identity is over ON
+  // PURPOSE; putting the token back would undo a write that succeeded. The
+  // member keeps only a seat they can no longer authenticate against, which the
+  // next message or the socket-close leave resolves — and unlike before the
+  // reordering, a synchronous failure here is inside the try and reported.
+  const roomStore = createInMemoryRoomStore({ now: () => 1_000 });
+  const activeRooms = createActiveRoomRegistry();
+  const events: string[] = [];
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: getDefaultPersistenceConfig(),
+    roomStore,
+    activeRooms: {
+      ...activeRooms,
+      removeMember: () => {
+        throw new Error("runtime store backpressure");
+      },
+    },
+    generateToken: (() => {
+      let id = 0;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: ((name) => {
+      events.push(name);
+    }) satisfies LogEvent,
+    now: () => 1_000,
+    createRoomCode: () => "ROOMRF2",
+  });
+
+  const owner = createSession("owner");
+  const created = await service.createRoomForSession(owner, "Alice");
+
+  await assert.rejects(
+    service.leaveRoomForSession(owner),
+    (error: unknown) =>
+      error instanceof Error && error.message === "Internal server error.",
+  );
+
+  const room = activeRooms.getRoom(created.room.code);
+  assert.equal(room?.memberTokens.has("owner"), false, "the revocation stood");
+  assert.ok(!events.includes("room_leave_recovered"));
+  assert.ok(events.includes("room_persist_failed"));
+});
+
+test("a leave answers on its own deadline and the write still reports itself", async () => {
+  // Two facts, two lines, and the second one is the effect's. The leave stops
+  // waiting on its OWN deadline — `updateRoom`'s CAS is uncapped in the store,
+  // so a leave that simply awaited it hung forever on a stalled Redis. After
+  // that a late answer reaches nobody through the returned promise, so the
+  // effect owns the last word: without it the timeout line would stand as the
+  // final statement about a room whose expiry did get scheduled (#266, #277).
+  const roomStore = createInMemoryRoomStore({ now: () => 1_000 });
+  const activeRooms = createActiveRoomRegistry();
+  const events: string[] = [];
+  let releaseExpiryWrite: (() => void) | undefined;
+  const held = new Promise<void>((resolve) => {
+    releaseExpiryWrite = resolve;
+  });
+  const baseService = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: { ...getDefaultPersistenceConfig(), emptyRoomTtlMs: 5_000 },
+    roomStore,
+    activeRooms,
+    generateToken: (() => {
+      let id = 0;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: (() => undefined) satisfies LogEvent,
+    now: () => 1_000,
+    createRoomCode: () => "ROOMEX",
+  });
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: { ...getDefaultPersistenceConfig(), emptyRoomTtlMs: 5_000 },
+    roomStore: {
+      ...roomStore,
+      async updateRoom(code, expected, patch, options) {
+        if (patch.expiresAt === undefined || patch.expiresAt === null) {
+          return roomStore.updateRoom(code, expected, patch, options);
+        }
+        await held;
+        return roomStore.updateRoom(code, expected, patch, options);
+      },
+    },
+    activeRooms,
+    generateToken: (() => {
+      let id = 2;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: ((name) => {
+      events.push(name);
+    }) satisfies LogEvent,
+    now: () => 1_000,
+    // The only small one, so a wait built on a sibling's deadline would fail
+    // here instead of passing on a value that happens to be small too.
+    roomExpiryScheduleConfirmationTimeoutMs: 20,
+    roomDeleteConfirmationTimeoutMs: 30_000,
+    roomRollbackConfirmationTimeoutMs: 30_000,
+  });
+
+  const owner = createSession("owner");
+  const created = await baseService.createRoomForSession(owner, "Alice");
+
+  const answered = await settleWithin(
+    service.leaveRoomForSession(owner).catch(() => undefined),
+    500,
+  );
+  assert.equal(answered, true, "the leave must not wait on the expiry write");
+
+  // The WAIT ended — said as its own fact, and not as the room's.
+  assert.ok(events.includes("room_expiry_schedule_unconfirmed"));
+  assert.ok(!events.includes("room_expiry_scheduled"));
+  assert.equal((await roomStore.getRoom(created.room.code))?.expiresAt, null);
+
+  // Now the write lands. The effect reports it, long after its caller left.
+  releaseExpiryWrite?.();
+  await service.close();
+
+  assert.ok(
+    events.includes("room_expiry_scheduled"),
+    "the effect must report its own outcome after the wait ended",
+  );
+  assert.equal((await roomStore.getRoom(created.room.code))?.expiresAt, 6_000);
+});
+
+test("a late expiry schedule does not land on a room that recycled the code", async () => {
+  // A version is not an identity. This effect can reach Redis long after the
+  // leave stopped waiting, and a replacement that took the freed code starts at
+  // version 0 — exactly the version a leave sees for a room its creator never
+  // joined. Pinning the version alone would match it and hand the reaper a room
+  // that has members (#277 review).
+  const roomStore = createInMemoryRoomStore({ now: () => 1_000 });
+  const activeRooms = createActiveRoomRegistry();
+  let releaseExpiryWrite: (() => void) | undefined;
+  const held = new Promise<void>((resolve) => {
+    releaseExpiryWrite = resolve;
+  });
+  const baseService = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: { ...getDefaultPersistenceConfig(), emptyRoomTtlMs: 5_000 },
+    roomStore,
+    activeRooms,
+    generateToken: (() => {
+      let id = 0;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: (() => undefined) satisfies LogEvent,
+    now: () => 1_000,
+    createRoomCode: () => "ROOMRC2",
+  });
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: { ...getDefaultPersistenceConfig(), emptyRoomTtlMs: 5_000 },
+    roomStore: {
+      ...roomStore,
+      async updateRoom(code, expected, patch, options) {
+        if (patch.expiresAt === undefined || patch.expiresAt === null) {
+          return roomStore.updateRoom(code, expected, patch, options);
+        }
+        await held;
+        return roomStore.updateRoom(code, expected, patch, options);
+      },
+    },
+    activeRooms,
+    generateToken: (() => {
+      let id = 2;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: (() => undefined) satisfies LogEvent,
+    now: () => 1_000,
+    roomExpiryScheduleConfirmationTimeoutMs: 20,
+  });
+
+  const owner = createSession("owner");
+  const created = await baseService.createRoomForSession(owner, "Alice");
+  assert.equal(created.room.version, 0);
+  await service.leaveRoomForSession(owner);
+
+  // The room is collected and the code handed out again while the write is
+  // still out. The replacement is at version 0, just like the one that left.
+  const original = await roomStore.getRoom(created.room.code);
+  assert.ok(original);
+  await roomStore.deleteRoom(original);
+  const replacement = await roomStore.createRoom({
+    code: created.room.code,
+    joinToken: "replacement-tok",
+    createdAt: 2_000,
+  });
+  assert.equal(replacement.version, created.room.version);
+
+  releaseExpiryWrite?.();
+  await service.close();
+
+  const current = await roomStore.getRoom(created.room.code);
+  assert.equal(current?.joinToken, "replacement-tok");
+  assert.equal(
+    current?.expiresAt,
+    null,
+    "a late expiry write landed on the room that recycled the code",
+  );
+});
+
+test("a late expiry schedule does not land on a room somebody rejoined", async () => {
+  // The interleaving the deadline opens up: the leave stops waiting, and while
+  // its write is still out somebody joins and revives the room. The write is
+  // pinned to the version this leave judged EMPTY against, so it declines — a
+  // retry loop would have read the newer version and written the old expiry
+  // over a live room, which the reaper then deletes (#237's hazard, re-entered
+  // through the back door) (#277 review).
+  const roomStore = createInMemoryRoomStore({ now: () => 1_000 });
+  const activeRooms = createActiveRoomRegistry();
+  let releaseExpiryWrite: (() => void) | undefined;
+  const held = new Promise<void>((resolve) => {
+    releaseExpiryWrite = resolve;
+  });
+  const baseService = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: { ...getDefaultPersistenceConfig(), emptyRoomTtlMs: 5_000 },
+    roomStore,
+    activeRooms,
+    generateToken: (() => {
+      let id = 0;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: (() => undefined) satisfies LogEvent,
+    now: () => 1_000,
+    createRoomCode: () => "ROOMRJ",
+  });
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: { ...getDefaultPersistenceConfig(), emptyRoomTtlMs: 5_000 },
+    roomStore: {
+      ...roomStore,
+      async updateRoom(code, expected, patch, options) {
+        if (patch.expiresAt === undefined || patch.expiresAt === null) {
+          return roomStore.updateRoom(code, expected, patch, options);
+        }
+        await held;
+        return roomStore.updateRoom(code, expected, patch, options);
+      },
+    },
+    activeRooms,
+    generateToken: (() => {
+      let id = 2;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: (() => undefined) satisfies LogEvent,
+    now: () => 1_000,
+    roomExpiryScheduleConfirmationTimeoutMs: 20,
+  });
+
+  const owner = createSession("owner");
+  const created = await baseService.createRoomForSession(owner, "Alice");
+  await service.leaveRoomForSession(owner);
+
+  // Somebody joins while the expiry write is still out; the join clears the
+  // expiry and moves the version.
+  const latecomer = createSession("latecomer");
+  await baseService.joinRoomForSession(
+    latecomer,
+    created.room.code,
+    created.room.joinToken,
+    "Bob",
+  );
+
+  releaseExpiryWrite?.();
+  await service.close();
+
+  assert.equal(
+    (await roomStore.getRoom(created.room.code))?.expiresAt,
+    null,
+    "a late expiry write landed on a room that had been rejoined",
+  );
+  assert.equal(activeRooms.getRoom(created.room.code)?.members.size, 1);
+});
+
+test("a join reports the revival it could not confirm", async () => {
+  // The join's write is capped like any other request command, so it can answer
+  // while still landing. When it was REVIVING a room — the room was counting
+  // down and this join was what kept it alive — a late landing leaves it alive
+  // with nobody seated: the one shape no expiry sweep collects. Reported, not
+  // compensated, the same trade the leave's own expiry write takes (#277).
+  const currentTime = 1_000;
+  const roomStore = createInMemoryRoomStore({ now: () => currentTime });
+  const activeRooms = createActiveRoomRegistry();
+  const events: string[] = [];
+  const baseService = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: { ...getDefaultPersistenceConfig(), emptyRoomTtlMs: 5_000 },
+    roomStore,
+    activeRooms,
+    generateToken: (() => {
+      let id = 0;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: (() => undefined) satisfies LogEvent,
+    now: () => currentTime,
+    createRoomCode: () => "ROOMJR",
+  });
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: { ...getDefaultPersistenceConfig(), emptyRoomTtlMs: 5_000 },
+    roomStore: {
+      ...roomStore,
+      async updateRoom(code, expected, patch, options) {
+        if (patch.expiresAt === null) {
+          throw new RedisStoreUnavailableError(
+            "room",
+            "update_room_cas",
+            "timeout",
+            "Redis room store command went unanswered.",
+          );
+        }
+        return roomStore.updateRoom(code, expected, patch, options);
+      },
+    },
+    activeRooms,
+    generateToken: (() => {
+      let id = 2;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: ((name) => {
+      events.push(name);
+    }) satisfies LogEvent,
+    now: () => currentTime,
+  });
+
+  // The room is left empty, so it is counting down: the next join revives it.
+  const owner = createSession("owner");
+  const created = await baseService.createRoomForSession(owner, "Alice");
+  await baseService.leaveRoomForSession(owner);
+  assert.notEqual(
+    (await roomStore.getRoom(created.room.code))?.expiresAt,
+    null,
+  );
+
+  const latecomer = createSession("latecomer");
+  await assert.rejects(
+    service.joinRoomForSession(
+      latecomer,
+      created.room.code,
+      created.room.joinToken,
+      "Bob",
+    ),
+  );
+
+  assert.ok(events.includes("room_join_revive_unconfirmed"));
+});
+
+test("a join whose read timed out reports nothing: the write never issued", async () => {
+  // The other polarity. `updateRoom` caps its READ half too, and a timeout
+  // there means the CAS was never issued — confirmed not to have happened, not
+  // possibly late. Reporting it would be a false alarm on the one line an
+  // operator acts on (#277 review).
+  const currentTime = 1_000;
+  const roomStore = createInMemoryRoomStore({ now: () => currentTime });
+  const activeRooms = createActiveRoomRegistry();
+  const events: string[] = [];
+  const baseService = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: { ...getDefaultPersistenceConfig(), emptyRoomTtlMs: 5_000 },
+    roomStore,
+    activeRooms,
+    generateToken: (() => {
+      let id = 0;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: (() => undefined) satisfies LogEvent,
+    now: () => currentTime,
+    createRoomCode: () => "ROOMJR2",
+  });
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: { ...getDefaultPersistenceConfig(), emptyRoomTtlMs: 5_000 },
+    roomStore: {
+      ...roomStore,
+      async updateRoom(code, expected, patch, options) {
+        if (patch.expiresAt === null) {
+          throw new RedisStoreUnavailableError(
+            "room",
+            "update_room",
+            "timeout",
+            "Redis room store command went unanswered.",
+          );
+        }
+        return roomStore.updateRoom(code, expected, patch, options);
+      },
+    },
+    activeRooms,
+    generateToken: (() => {
+      let id = 2;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: ((name) => {
+      events.push(name);
+    }) satisfies LogEvent,
+    now: () => currentTime,
+  });
+
+  const owner = createSession("owner");
+  const created = await baseService.createRoomForSession(owner, "Alice");
+  await baseService.leaveRoomForSession(owner);
+
+  const latecomer = createSession("latecomer");
+  await assert.rejects(
+    service.joinRoomForSession(
+      latecomer,
+      created.room.code,
+      created.room.joinToken,
+      "Bob",
+    ),
+  );
+
+  assert.ok(!events.includes("room_join_revive_unconfirmed"));
+});
+
+test("a failed empty-room expiry schedule leaves the leave alone", async () => {
   const roomStore = createInMemoryRoomStore({ now: () => 1_000 });
   const activeRooms = createActiveRoomRegistry();
   const events: Array<{ event: string; data: Record<string, unknown> }> = [];
@@ -293,11 +772,11 @@ test("room service restores member state when empty-room expiry scheduling fails
   });
   const failingRoomStore: RoomStore = {
     ...roomStore,
-    async updateRoom(code, expectedVersion, patch) {
+    async updateRoom(code, expected, patch, options) {
       if (patch.expiresAt !== undefined) {
         throw new Error("expiry write failed");
       }
-      return roomStore.updateRoom(code, expectedVersion, patch);
+      return roomStore.updateRoom(code, expected, patch, options);
     },
   };
   const service = createRoomService({
@@ -321,31 +800,28 @@ test("room service restores member state when empty-room expiry scheduling fails
   const owner = createSession("owner");
   const created = await baseService.createRoomForSession(owner, "Alice");
 
-  await assert.rejects(
-    service.leaveRoomForSession(owner),
-    (error: unknown) =>
-      error instanceof Error && error.message === "Internal server error.",
-  );
+  // The leave stands. What failed is the ROOM's bookkeeping — scheduling the
+  // expiry of a room nobody is in — and the member was removed and the session
+  // cleared long before that write. Undoing all of it used to put a member back
+  // into a room they had successfully left, and left the room body saying
+  // "expiring" while it had an occupant again: the one shape neither collect
+  // path can judge, because membership lives in the other store (#277).
+  await service.leaveRoomForSession(owner);
 
-  assert.equal(owner.roomCode, created.room.code);
-  assert.equal(owner.memberId, "owner");
-  assert.equal(owner.memberToken, created.memberToken);
-  assert.equal(activeRooms.getRoom(created.room.code)?.members.size, 1);
+  assert.equal(owner.roomCode, null);
+  assert.equal(owner.memberId, null);
+  assert.equal(activeRooms.getRoom(created.room.code), null);
+  assert.ok(!events.some((entry) => entry.event === "room_leave_recovered"));
 
+  // Exactly one thing is left wrong, and it is reported: the room may now be a
+  // memberless record with no expiry, which no reaper collects.
   const persisted = await roomStore.getRoom(created.room.code);
   assert.equal(persisted?.expiresAt, null);
   assert.ok(
     events.some(
       (entry) =>
-        entry.event === "room_leave_recovered" &&
-        entry.data.reason === "leave_room_persist_failed",
-    ),
-  );
-  assert.ok(
-    events.some(
-      (entry) =>
-        entry.event === "room_persist_failed" &&
-        entry.data.reason === "leave_room_persist_failed",
+        entry.event === "room_leave_orphan_possible" &&
+        entry.data.reason === "leave_room_expiry_schedule_failed",
     ),
   );
 });
@@ -374,7 +850,7 @@ test("room service does not recover stale session leave state when member remova
   });
   const failingRoomStore = {
     ...roomStore,
-    async getRoom() {
+    async getRoom(_code: string, _caller?: RoomReadCaller) {
       throw new Error("transient read failure");
     },
   };
@@ -454,18 +930,24 @@ test("room service skips leave recovery when room is concurrently deleted", asyn
   const owner = createSession("owner");
   await baseService.createRoomForSession(owner, "Alice");
 
-  // Make updateRoom fail on expiry writes and delete the room from persistence
-  // after the failed attempt to simulate concurrent deletion before the
-  // catch block's existence check.
+  // Driven from the room read that follows the removal, not from the expiry
+  // write: a failed expiry schedule no longer reaches the catch at all, because
+  // it is not a reason to undo a leave that already happened (#277). The read
+  // deletes the room and then fails, so the catch's existence check sees it
+  // gone — concurrent deletion, from the recovery's point of view.
+  let roomReads = 0;
   const concurrentDeleteRoomStore: RoomStore = {
     ...roomStore,
-    async updateRoom(code, expectedVersion, patch) {
-      if (patch.expiresAt !== undefined) {
-        // Delete the room so the catch block's getRoom check sees the room is gone.
-        await roomStore.deleteRoom(code);
-        throw new Error("expiry write failed");
+    async getRoom(code, caller) {
+      roomReads += 1;
+      if (roomReads === 1) {
+        const existing = await roomStore.getRoom(code);
+        if (existing) {
+          await roomStore.deleteRoom(existing);
+        }
+        throw new Error("room read failed");
       }
-      return roomStore.updateRoom(code, expectedVersion, patch);
+      return roomStore.getRoom(code, caller);
     },
   };
   const service = createRoomService({
@@ -530,13 +1012,12 @@ test("room service skips leave recovery when socket is already closed", async ()
     now: () => 1_000,
     createRoomCode: () => "ROOM01",
   });
+  // Driven from the room read that follows the removal: a failed expiry
+  // schedule no longer reaches the catch (#277).
   const failingRoomStore: RoomStore = {
     ...roomStore,
-    async updateRoom(code, expectedVersion, patch) {
-      if (patch.expiresAt !== undefined) {
-        throw new Error("expiry write failed");
-      }
-      return roomStore.updateRoom(code, expectedVersion, patch);
+    async getRoom() {
+      throw new Error("room read failed");
     },
   };
   const service = createRoomService({
@@ -636,7 +1117,7 @@ test("room service still notifies remaining members when socket-detached leave h
   // `room_member_changed` and remaining clients see a fresh roster.
   const failingRoomStore = {
     ...roomStore,
-    async getRoom() {
+    async getRoom(_code: string, _caller?: RoomReadCaller) {
       throw new Error("transient read failure");
     },
   };
@@ -1051,7 +1532,7 @@ test("expiring a room collects the runtime state that outlives it", async () => 
   );
 
   currentTime += getDefaultPersistenceConfig().emptyRoomTtlMs + 1;
-  assert.equal(await service.deleteExpiredRooms(), 1);
+  assert.equal((await service.deleteExpiredRooms()).deletedRooms, 1);
 
   // The reaper is the only path that ever deletes a room nobody touches again.
   // If it leaves the runtime state behind, tokens pile up for every abandoned
@@ -1190,9 +1671,6 @@ test("room service flushes pending runtime store writes before exposing updated 
     findMemberIdByToken(code, memberToken) {
       return activeRooms.findMemberIdByToken(code, memberToken);
     },
-    blockMemberToken(code, memberToken, expiresAt) {
-      activeRooms.blockMemberToken(code, memberToken, expiresAt);
-    },
     isMemberTokenBlocked(code, memberToken, currentTime) {
       return activeRooms.isMemberTokenBlocked(code, memberToken, currentTime);
     },
@@ -1200,7 +1678,7 @@ test("room service flushes pending runtime store writes before exposing updated 
       return Promise.resolve(true);
     },
     releaseMessageSlot() {
-      return Promise.resolve();
+      return Promise.resolve(true);
     },
     acquireRoomLock() {
       return Promise.resolve(true);
@@ -1211,8 +1689,8 @@ test("room service flushes pending runtime store writes before exposing updated 
     removeMember(code, memberId, session) {
       return activeRooms.removeMember(code, memberId, session);
     },
-    revokeMemberToken(code, memberId) {
-      activeRooms.revokeMemberToken(code, memberId);
+    revokeMemberToken(code, memberId, session) {
+      activeRooms.revokeMemberToken(code, memberId, session);
     },
     evictMemberToken(code, memberId, memberToken, blockedUntil) {
       activeRooms.evictMemberToken(code, memberId, memberToken, blockedUntil);
@@ -1220,15 +1698,15 @@ test("room service flushes pending runtime store writes before exposing updated 
     hasRoomResidue(code) {
       return activeRooms.hasRoomResidue(code);
     },
-    getRoomGeneration(code) {
-      return activeRooms.getRoomGeneration(code);
+    getRoomGeneration(code, caller?: RuntimeReadCaller) {
+      return activeRooms.getRoomGeneration(code, caller);
     },
-    markRoomGeneration(code, generation) {
-      return activeRooms.markRoomGeneration(code, generation);
+    markRoomGeneration(code, generation, expectedPrevious) {
+      return activeRooms.markRoomGeneration(code, generation, expectedPrevious);
     },
-    deleteRoom(code) {
+    deleteRoom(code, expectedGeneration) {
       clusterSessionsByRoom.delete(code);
-      return activeRooms.deleteRoom(code);
+      return activeRooms.deleteRoom(code, expectedGeneration);
     },
     async heartbeatNode() {},
     async listNodeStatuses() {
@@ -2657,10 +3135,10 @@ test("cross-node concurrent joins respect capacity via shared admission lock", a
       flush: async () => {
         await Promise.allSettled(pendingSharedWrites.splice(0));
       },
-      tryClaimMessageSlot: (roomCode, key, expiresAt) =>
-        shared.tryClaimMessageSlot(roomCode, key, expiresAt),
-      releaseMessageSlot: (roomCode, key) =>
-        shared.releaseMessageSlot(roomCode, key),
+      tryClaimMessageSlot: (roomCode, key, token, expiresAt) =>
+        shared.tryClaimMessageSlot(roomCode, key, token, expiresAt),
+      releaseMessageSlot: (roomCode, key, token) =>
+        shared.releaseMessageSlot(roomCode, key, token),
       acquireRoomLock: (roomCode, key, token, expiresAt) =>
         shared.acquireRoomLock(roomCode, key, token, expiresAt),
       releaseRoomLock: (roomCode, key, token) =>
@@ -3012,9 +3490,9 @@ test("join admission restores shared previous session when reconnect rollback ha
       shared.removeMember(code, memberId, session);
       return removal;
     },
-    revokeMemberToken: (code, memberId) => {
-      local.revokeMemberToken(code, memberId);
-      shared.revokeMemberToken(code, memberId);
+    revokeMemberToken: (code, memberId, session) => {
+      local.revokeMemberToken(code, memberId, session);
+      shared.revokeMemberToken(code, memberId, session);
     },
     evictMemberToken: (code, memberId, memberToken, blockedUntil) => {
       local.evictMemberToken(code, memberId, memberToken, blockedUntil);
@@ -3109,9 +3587,9 @@ test("join admission does not restore stale reconnect session over newer shared 
       shared.removeMember(code, memberId, session);
       return removal;
     },
-    revokeMemberToken: (code, memberId) => {
-      local.revokeMemberToken(code, memberId);
-      shared.revokeMemberToken(code, memberId);
+    revokeMemberToken: (code, memberId, session) => {
+      local.revokeMemberToken(code, memberId, session);
+      shared.revokeMemberToken(code, memberId, session);
     },
     evictMemberToken: (code, memberId, memberToken, blockedUntil) => {
       local.evictMemberToken(code, memberId, memberToken, blockedUntil);
@@ -3390,6 +3868,54 @@ test("concurrent duplicate video:share requests are deduplicated to a single wri
     finalRoom?.version,
     (versionAfterCreate ?? 0) + 1,
     "exactly one updateRoom write must have occurred; version must advance by 1",
+  );
+});
+
+test("message-slot cleanup failures do not replace playback validation errors", async () => {
+  const currentTime = 1_000;
+  const roomStore = createInMemoryRoomStore({ now: () => currentTime });
+  const activeRooms = createActiveRoomRegistry(() => currentTime);
+  const events: Array<{ event: string; data: Record<string, unknown> }> = [];
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: getDefaultPersistenceConfig(),
+    roomStore,
+    activeRooms: {
+      ...activeRooms,
+      async releaseMessageSlot() {
+        throw new Error("cleanup timed out");
+      },
+    },
+    generateToken: (() => {
+      let id = 0;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent(event, data) {
+      events.push({ event, data });
+    },
+    now: () => currentTime,
+    createRoomCode: () => "ROOMCL",
+  });
+
+  const owner = createSession("owner-cleanup");
+  const created = await service.createRoomForSession(owner, "Alice");
+  await assert.rejects(
+    service.updatePlaybackForSession(
+      owner,
+      created.memberToken,
+      createPlayback(owner.memberId ?? owner.id),
+    ),
+    (error: unknown) =>
+      error instanceof RoomServiceError && error.code === "invalid_message",
+  );
+  assert.equal(
+    events.some(
+      (entry) =>
+        entry.event === "message_slot_release_failed" &&
+        entry.data.slotKind === "playback" &&
+        entry.data.error === "cleanup timed out",
+    ),
+    true,
   );
 });
 
@@ -3956,6 +4482,443 @@ test("restores the member when revoking their identity fails on leave", async ()
   );
 });
 
+test("a request stops waiting for runtime teardown while its one real effect still converges", async () => {
+  const currentTime = 1_000;
+  const roomStore = createInMemoryRoomStore({ now: () => currentTime });
+  const created = await roomStore.createRoom({
+    code: "ROOMUC",
+    joinToken: "join-token-123456",
+    createdAt: 1,
+  });
+  await roomStore.updateRoom(created.code, created.version, {
+    expiresAt: currentTime,
+  });
+
+  const activeRooms = createActiveRoomRegistry();
+  const ghost = createSession("runtime-teardown-ghost");
+  ghost.memberId = "member-runtime-teardown-ghost";
+  ghost.memberToken = "token-runtime-teardown-ghost";
+  activeRooms.addMember(created.code, ghost.memberId, ghost, ghost.memberToken);
+
+  let releaseDelete!: () => void;
+  const deleteGate = new Promise<void>((resolve) => {
+    releaseDelete = resolve;
+  });
+  let deleteCalls = 0;
+  let realEffect: Promise<boolean> | null = null;
+  const events: string[] = [];
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: getDefaultPersistenceConfig(),
+    roomStore,
+    activeRooms: {
+      ...activeRooms,
+      deleteRoom(code, expectedGeneration) {
+        deleteCalls += 1;
+        realEffect = deleteGate.then(() =>
+          activeRooms.deleteRoom(code, expectedGeneration),
+        );
+        return realEffect;
+      },
+    },
+    generateToken: () => "generated-token-123456",
+    logEvent: ((event) => events.push(event)) satisfies LogEvent,
+    now: () => currentTime,
+    runtimeTeardownConfirmationTimeoutMs: 10,
+  });
+
+  const request = service.getRoomStateByCode(created.code);
+  assert.equal(await settleWithin(request, 200), true);
+  assert.equal(await request, null);
+  assert.equal(deleteCalls, 1);
+  assert.ok(activeRooms.getRoom(created.code));
+  assert.ok(events.includes("room_runtime_cleanup_unconfirmed"));
+
+  releaseDelete();
+  assert.ok(realEffect);
+  await realEffect;
+  await Promise.resolve();
+  assert.equal(activeRooms.getRoom(created.code), null);
+  assert.ok(events.includes("room_runtime_cleanup_late_settled"));
+
+  // The late success retired the debt itself. An empty later sweep must not
+  // issue a second teardown merely to discover that the first one landed.
+  await service.deleteExpiredRooms();
+  assert.equal(deleteCalls, 1);
+});
+
+test("a maintenance backlog snapshot cannot recreate a teardown debt settled during its reads", async () => {
+  const currentTime = 1_000;
+  const roomStore = createInMemoryRoomStore({ now: () => currentTime });
+  const created = await roomStore.createRoom({
+    code: "ROOMUB",
+    joinToken: "join-token-123456",
+    createdAt: 1,
+  });
+  await roomStore.updateRoom(created.code, created.version, {
+    expiresAt: currentTime,
+  });
+
+  const activeRooms = createActiveRoomRegistry();
+  const ghost = createSession("runtime-teardown-backlog-ghost");
+  ghost.memberId = "member-runtime-teardown-backlog-ghost";
+  ghost.memberToken = "token-runtime-teardown-backlog-ghost";
+  activeRooms.addMember(created.code, ghost.memberId, ghost, ghost.memberToken);
+
+  let holdMaintenanceGenerationRead = false;
+  let markMaintenanceReadStarted!: () => void;
+  const maintenanceReadStarted = new Promise<void>((resolve) => {
+    markMaintenanceReadStarted = resolve;
+  });
+  let releaseMaintenanceRead!: () => void;
+  const maintenanceReadGate = new Promise<void>((resolve) => {
+    releaseMaintenanceRead = resolve;
+  });
+  let releaseDelete!: () => void;
+  const deleteGate = new Promise<void>((resolve) => {
+    releaseDelete = resolve;
+  });
+  let deleteCalls = 0;
+  let realEffect: Promise<boolean> | null = null;
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: getDefaultPersistenceConfig(),
+    roomStore,
+    activeRooms: {
+      ...activeRooms,
+      async getRoomGeneration(code, caller) {
+        if (holdMaintenanceGenerationRead && caller === "maintenance_pass") {
+          holdMaintenanceGenerationRead = false;
+          markMaintenanceReadStarted();
+          await maintenanceReadGate;
+        }
+        return activeRooms.getRoomGeneration(code, caller);
+      },
+      deleteRoom(code, expectedGeneration) {
+        deleteCalls += 1;
+        realEffect = deleteGate.then(() =>
+          activeRooms.deleteRoom(code, expectedGeneration),
+        );
+        return realEffect;
+      },
+    },
+    generateToken: () => "generated-token-123456",
+    logEvent: (() => undefined) satisfies LogEvent,
+    now: () => currentTime,
+    runtimeTeardownConfirmationTimeoutMs: 10,
+  });
+
+  assert.equal(await service.getRoomStateByCode(created.code), null);
+  assert.equal(deleteCalls, 1);
+
+  // The reaper snapshots the pending debt, then blocks before reading the
+  // generation. The original effect settles and retires that exact debt while
+  // the maintenance candidate is still carrying its identity.
+  holdMaintenanceGenerationRead = true;
+  const reaping = service.deleteExpiredRooms();
+  await maintenanceReadStarted;
+  releaseDelete();
+  assert.ok(realEffect);
+  await realEffect;
+  await Promise.resolve();
+  releaseMaintenanceRead();
+
+  assert.deepEqual(await reaping, {
+    deletedRooms: 0,
+    orphanedIndexEntries: 0,
+  });
+  assert.equal(deleteCalls, 1);
+});
+
+test("request waiters reuse one confirmation cap for the same runtime teardown effect", async () => {
+  const currentTime = 1_000;
+  const roomStore = createInMemoryRoomStore({ now: () => currentTime });
+  const created = await roomStore.createRoom({
+    code: "ROOMUD",
+    joinToken: "join-token-123456",
+    createdAt: 1,
+  });
+  await roomStore.updateRoom(created.code, created.version, {
+    expiresAt: currentTime,
+  });
+
+  const activeRooms = createActiveRoomRegistry();
+  let releaseDelete!: () => void;
+  const deleteGate = new Promise<void>((resolve) => {
+    releaseDelete = resolve;
+  });
+  let deleteCalls = 0;
+  let realEffect: Promise<boolean> | null = null;
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: getDefaultPersistenceConfig(),
+    roomStore,
+    activeRooms: {
+      ...activeRooms,
+      deleteRoom(code, expectedGeneration) {
+        deleteCalls += 1;
+        realEffect = deleteGate.then(() =>
+          activeRooms.deleteRoom(code, expectedGeneration),
+        );
+        return realEffect;
+      },
+    },
+    generateToken: () => "generated-token-123456",
+    logEvent: (() => undefined) satisfies LogEvent,
+    now: () => currentTime,
+    runtimeTeardownConfirmationTimeoutMs: 40,
+  });
+
+  assert.equal(await service.getRoomStateByCode(created.code), null);
+
+  // The exact effect is already known to be unconfirmed. A new waiter shares
+  // that settled confirmation instead of creating another timer and another
+  // tracked promise which would live as long as the unanswered Redis command.
+  const repeatedWait = service.teardownRoomRuntime(created.code);
+  assert.equal(await settleWithin(repeatedWait, 10), true);
+  await repeatedWait;
+  assert.equal(deleteCalls, 1);
+
+  releaseDelete();
+  assert.ok(realEffect);
+  await realEffect;
+  await service.deleteExpiredRooms();
+  assert.equal(deleteCalls, 1);
+});
+
+async function assertStaleTeardownWaiterCannotRetakeDebt(
+  settleOldEffectBeforeWaiter: boolean,
+): Promise<void> {
+  let currentTime = 1_000;
+  const roomStore = createInMemoryRoomStore({ now: () => currentTime });
+  const runtime = createInMemoryRuntimeStore(() => currentTime, 5_000);
+  let holdNextMissingRoomRead = false;
+  let markStaleRoomReadStarted!: () => void;
+  const staleRoomReadStarted = new Promise<void>((resolve) => {
+    markStaleRoomReadStarted = resolve;
+  });
+  let releaseStaleRoomRead!: () => void;
+  const staleRoomReadGate = new Promise<void>((resolve) => {
+    releaseStaleRoomRead = resolve;
+  });
+  const serviceRoomStore: typeof roomStore = {
+    ...roomStore,
+    async getRoom(code, caller) {
+      const snapshot = await roomStore.getRoom(code, caller);
+      if (holdNextMissingRoomRead && snapshot === null) {
+        holdNextMissingRoomRead = false;
+        markStaleRoomReadStarted();
+        await staleRoomReadGate;
+      }
+      return snapshot;
+    },
+  };
+  let releaseFirstDelete!: () => void;
+  const firstDeleteGate = new Promise<void>((resolve) => {
+    releaseFirstDelete = resolve;
+  });
+  const deleteGenerations: Array<string | null> = [];
+  let firstDeleteEffect: Promise<boolean> | null = null;
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: {
+      ...getDefaultPersistenceConfig(),
+      emptyRoomTtlMs: 1_000,
+    },
+    roomStore: serviceRoomStore,
+    activeRooms: {
+      ...runtime,
+      deleteRoom(code, expectedGeneration) {
+        deleteGenerations.push(expectedGeneration);
+        if (deleteGenerations.length === 1) {
+          firstDeleteEffect = firstDeleteGate.then(() =>
+            runtime.deleteRoom(code, expectedGeneration),
+          );
+          return firstDeleteEffect;
+        }
+        return runtime.deleteRoom(code, expectedGeneration);
+      },
+    },
+    generateToken: (() => {
+      let id = 0;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: (() => undefined) satisfies LogEvent,
+    now: () => currentTime,
+    createRoomCode: () => "ROOMUG",
+    resolveActiveRoom: async (code) => runtime.getRoom(code),
+    runtimeTeardownConfirmationTimeoutMs: 10,
+  });
+
+  const first = createSession("first-generation-owner");
+  const firstRoom = await service.createRoomForSession(first, "Alice");
+  await service.leaveRoomForSession(first, "disconnect");
+  currentTime += 1_001;
+  assert.equal(await service.getRoomStateByCode(firstRoom.room.code), null);
+  assert.equal(deleteGenerations.length, 1);
+
+  // This waiter pins the old generation and captures the absent room, then
+  // pauses across the room-read await while a new generation takes the code.
+  holdNextMissingRoomRead = true;
+  const staleWaiter = service.teardownRoomRuntime(firstRoom.room.code);
+  await staleRoomReadStarted;
+
+  // The old identity ages out, so allocation may reuse the code even though
+  // its guarded teardown command is still unanswered.
+  currentTime += 5_001;
+  const second = createSession("second-generation-owner");
+  const secondRoom = await service.createRoomForSession(second, "Bob");
+  assert.equal(secondRoom.room.code, firstRoom.room.code);
+  await roomStore.deleteRoom(secondRoom.room);
+
+  // Cleanup for the new generation is a distinct effect. Keying only by code
+  // reused the old promise here, returned unconfirmed, and stranded the new
+  // room's runtime state until some unrelated future teardown happened.
+  await service.teardownRoomRuntime(secondRoom.room.code);
+  assert.equal(deleteGenerations.length, 2);
+  assert.notEqual(deleteGenerations[0], deleteGenerations[1]);
+  assert.equal(runtime.getRoom(secondRoom.room.code), null);
+
+  if (settleOldEffectBeforeWaiter) {
+    // Once the old effect is gone, the stale waiter must not create a new copy
+    // of it and take the newer generation's already-satisfied debt.
+    releaseFirstDelete();
+    assert.ok(firstDeleteEffect);
+    await firstDeleteEffect;
+    releaseStaleRoomRead();
+    await staleWaiter;
+  } else {
+    // While the old effect remains, the stale waiter may reuse its promise but
+    // must not transfer the retry debt back from the newer generation.
+    releaseStaleRoomRead();
+    await staleWaiter;
+    releaseFirstDelete();
+    assert.ok(firstDeleteEffect);
+    await firstDeleteEffect;
+  }
+
+  // The new generation's successful effect owned and satisfied the retry
+  // debt. The older generation now settles as skipped; it must not retain that
+  // debt merely because it happened to finish last.
+  await service.deleteExpiredRooms();
+  assert.equal(deleteGenerations.length, 2);
+}
+
+test("a stale waiter cannot retake debt by reusing an old generation effect", async () => {
+  await assertStaleTeardownWaiterCannotRetakeDebt(false);
+});
+
+test("a stale waiter cannot retake debt by recreating an old generation effect", async () => {
+  await assertStaleTeardownWaiterCannotRetakeDebt(true);
+});
+
+test("a late runtime teardown failure stays on the retry trail", async () => {
+  const currentTime = 1_000;
+  const roomStore = createInMemoryRoomStore({ now: () => currentTime });
+  const created = await roomStore.createRoom({
+    code: "ROOMUF",
+    joinToken: "join-token-123456",
+    createdAt: 1,
+  });
+  await roomStore.updateRoom(created.code, created.version, {
+    expiresAt: currentTime,
+  });
+
+  const activeRooms = createActiveRoomRegistry();
+  const ghost = createSession("runtime-teardown-failure");
+  ghost.memberId = "member-runtime-teardown-failure";
+  ghost.memberToken = "token-runtime-teardown-failure";
+  activeRooms.addMember(created.code, ghost.memberId, ghost, ghost.memberToken);
+
+  let rejectDelete!: (error: Error) => void;
+  const firstDelete = new Promise<boolean>((_resolve, reject) => {
+    rejectDelete = reject;
+  });
+  let deleteCalls = 0;
+  const events: string[] = [];
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: getDefaultPersistenceConfig(),
+    roomStore,
+    activeRooms: {
+      ...activeRooms,
+      deleteRoom(code, expectedGeneration) {
+        deleteCalls += 1;
+        if (deleteCalls === 1) {
+          return firstDelete;
+        }
+        return activeRooms.deleteRoom(code, expectedGeneration);
+      },
+    },
+    generateToken: () => "generated-token-123456",
+    logEvent: ((event) => events.push(event)) satisfies LogEvent,
+    now: () => currentTime,
+    runtimeTeardownConfirmationTimeoutMs: 10,
+  });
+
+  const request = service.getRoomStateByCode(created.code);
+  assert.equal(await settleWithin(request, 200), true);
+  assert.equal(await request, null);
+  assert.equal(deleteCalls, 1);
+
+  rejectDelete(new Error("redis unavailable after deadline"));
+  await assert.rejects(firstDelete, /redis unavailable after deadline/);
+  await Promise.resolve();
+  assert.ok(events.includes("room_runtime_cleanup_late_failed"));
+
+  await service.deleteExpiredRooms();
+  assert.equal(deleteCalls, 2);
+  assert.equal(activeRooms.getRoom(created.code), null);
+});
+
+test("a maintenance pass keeps waiting for the real runtime teardown effect", async () => {
+  const currentTime = 1_000;
+  const roomStore = createInMemoryRoomStore({ now: () => currentTime });
+  const created = await roomStore.createRoom({
+    code: "ROOMUM",
+    joinToken: "join-token-123456",
+    createdAt: 1,
+  });
+  await roomStore.updateRoom(created.code, created.version, {
+    expiresAt: currentTime,
+  });
+
+  const activeRooms = createActiveRoomRegistry();
+  let releaseDelete!: () => void;
+  const deleteGate = new Promise<void>((resolve) => {
+    releaseDelete = resolve;
+  });
+  let deleteCalls = 0;
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: getDefaultPersistenceConfig(),
+    roomStore,
+    activeRooms: {
+      ...activeRooms,
+      deleteRoom(code, expectedGeneration) {
+        deleteCalls += 1;
+        return deleteGate.then(() =>
+          activeRooms.deleteRoom(code, expectedGeneration),
+        );
+      },
+    },
+    generateToken: () => "generated-token-123456",
+    logEvent: (() => undefined) satisfies LogEvent,
+    now: () => currentTime,
+    runtimeTeardownConfirmationTimeoutMs: 10,
+  });
+
+  const reaping = service.deleteExpiredRooms();
+  assert.equal(await settleWithin(reaping, 50), false);
+  assert.equal(deleteCalls, 1);
+
+  releaseDelete();
+  assert.deepEqual(await reaping, {
+    deletedRooms: 1,
+    orphanedIndexEntries: 0,
+  });
+});
+
 test("reaper keeps collecting rooms when one runtime teardown fails", async () => {
   let currentTime = 1_000;
   const roomStore = createInMemoryRoomStore({ now: () => currentTime });
@@ -3967,12 +4930,12 @@ test("reaper keeps collecting rooms when one runtime teardown fails", async () =
     roomStore,
     activeRooms: {
       ...activeRooms,
-      deleteRoom: async (code: string) => {
+      deleteRoom: async (code: string, expectedGeneration: string | null) => {
         if (code === "ROOMF1") {
           failedFor.push(code);
           throw new Error("redis unavailable");
         }
-        return activeRooms.deleteRoom(code);
+        return activeRooms.deleteRoom(code, expectedGeneration);
       },
     },
     generateToken: (() => {
@@ -4000,7 +4963,7 @@ test("reaper keeps collecting rooms when one runtime teardown fails", async () =
   currentTime += getDefaultPersistenceConfig().emptyRoomTtlMs + 1;
   // Both rooms are collected even though the first teardown throws — one
   // failure must not strand every room queued behind it.
-  assert.equal(await service.deleteExpiredRooms(), 2);
+  assert.equal((await service.deleteExpiredRooms()).deletedRooms, 2);
   assert.deepEqual(failedFor, ["ROOMF1"]);
   assert.equal(activeRooms.getRoom("ROOMF2"), null);
 });
@@ -4017,12 +4980,12 @@ test("retries a failed runtime teardown on the next reaper pass", async () => {
     roomStore,
     activeRooms: {
       ...activeRooms,
-      deleteRoom: async (code: string) => {
+      deleteRoom: async (code: string, expectedGeneration: string | null) => {
         if (failTeardown) {
           throw new Error("redis unavailable");
         }
         teardowns.push(code);
-        return activeRooms.deleteRoom(code);
+        return activeRooms.deleteRoom(code, expectedGeneration);
       },
     },
     generateToken: (() => {
@@ -4040,7 +5003,7 @@ test("retries a failed runtime teardown on the next reaper pass", async () => {
   await service.leaveRoomForSession(owner, "disconnect");
 
   currentTime += getDefaultPersistenceConfig().emptyRoomTtlMs + 1;
-  assert.equal(await service.deleteExpiredRooms(), 1);
+  assert.equal((await service.deleteExpiredRooms()).deletedRooms, 1);
   // The persisted room and its expiry index are already gone, so nothing else
   // will ever name this code again — a swallowed failure strands it for good.
   assert.equal(
@@ -4052,7 +5015,7 @@ test("retries a failed runtime teardown on the next reaper pass", async () => {
   teardowns.length = 0;
   // A later pass finds nothing newly expired, but must still work through what
   // it owes.
-  assert.equal(await service.deleteExpiredRooms(), 0);
+  assert.equal((await service.deleteExpiredRooms()).deletedRooms, 0);
   assert.deepEqual(teardowns, ["ROOMRT"]);
   assert.equal(activeRooms.getRoom("ROOMRT"), null);
 });
@@ -4073,11 +5036,11 @@ test("does not hand out a room code that still has runtime state under it", asyn
     roomStore,
     activeRooms: {
       ...activeRooms,
-      deleteRoom: async (code: string) => {
+      deleteRoom: async (code: string, expectedGeneration: string | null) => {
         if (failTeardown) {
           throw new Error("redis unavailable");
         }
-        return activeRooms.deleteRoom(code);
+        return activeRooms.deleteRoom(code, expectedGeneration);
       },
     },
     generateToken: (() => {
@@ -4133,21 +5096,21 @@ test("keeps an owed teardown when the room store cannot be read", async () => {
     persistence: getDefaultPersistenceConfig(),
     roomStore: {
       ...roomStore,
-      getRoom: async (code: string) => {
+      getRoom: async (code: string, caller?: RoomReadCaller) => {
         if (failRoomRead) {
           throw new Error("redis unavailable");
         }
-        return roomStore.getRoom(code);
+        return roomStore.getRoom(code, caller);
       },
     },
     activeRooms: {
       ...activeRooms,
-      deleteRoom: async (code: string) => {
+      deleteRoom: async (code: string, expectedGeneration: string | null) => {
         if (failTeardown) {
           throw new Error("redis unavailable");
         }
         teardowns.push(code);
-        return activeRooms.deleteRoom(code);
+        return activeRooms.deleteRoom(code, expectedGeneration);
       },
     },
     generateToken: (() => {
@@ -4200,7 +5163,7 @@ test("an owed teardown does not wipe a room that took the code in the meantime",
     roomStore,
     activeRooms: {
       ...runtime,
-      deleteRoom: async (code: string, expectedGeneration?: string | null) => {
+      deleteRoom: async (code: string, expectedGeneration: string | null) => {
         if (gateTeardown) {
           await teardownGate;
         }
@@ -4263,8 +5226,8 @@ test("pins the teardown generation before checking whether the room is gone", as
       ...roomStore,
       // Stall the absence check itself. Reading the generation after this point
       // hands the teardown the NEW room's value, which then matches.
-      getRoom: async (code: string) => {
-        const room = await roomStore.getRoom(code);
+      getRoom: async (code: string, caller?: RoomReadCaller) => {
+        const room = await roomStore.getRoom(code, caller);
         if (gateRoomRead) {
           await roomReadGate;
         }
@@ -4344,6 +5307,675 @@ test("rolls the room back when its generation cannot be stamped", async () => {
   assert.equal(await roomStore.countRooms({ includeExpired: false }), 0);
 });
 
+test("rolls the room back when its generation stamp lost the code", async () => {
+  const roomStore = createInMemoryRoomStore({ now: () => 1_000 });
+  const runtime = createInMemoryRuntimeStore(() => 1_000);
+  const events: { name: string; reason?: unknown }[] = [];
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: getDefaultPersistenceConfig(),
+    roomStore,
+    activeRooms: {
+      ...runtime,
+      async getRoomGeneration(code, caller) {
+        const pinned = await runtime.getRoomGeneration(code, caller);
+        // Between this creator's pin and its stamp, the teardown still owed for
+        // the code's PREVIOUS occupant lands and tombstones the key. The stamp
+        // that follows is therefore holding a value that no longer describes
+        // the key — the same shape as a stamp arriving after its caller stopped
+        // waiting, which is why the write has to be conditional (#277).
+        await runtime.markRoomGeneration(code, "deleted", pinned);
+        return pinned;
+      },
+    },
+    generateToken: (() => {
+      let id = 0;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: ((name, payload) => {
+      events.push({
+        name,
+        reason: (payload as { reason?: unknown } | undefined)?.reason,
+      });
+    }) satisfies LogEvent,
+    now: () => 1_000,
+    createRoomCode: () => "ROOMSU",
+    resolveActiveRoom: async (code) => runtime.getRoom(code),
+  });
+
+  await assert.rejects(
+    service.createRoomForSession(createSession("owner"), "Alice"),
+    /internal server error/i,
+  );
+
+  // A stamp that did not land leaves the same memberless, never-expiring room
+  // behind as a stamp that threw, so it takes the same rollback.
+  assert.equal((await roomStore.getRoom("ROOMSU"))?.expiresAt, 1_000);
+  assert.equal(await roomStore.countRooms({ includeExpired: false }), 0);
+  // Reported as what it is: nothing failed, the code was taken.
+  assert.ok(
+    events.some(
+      (event) =>
+        event.name === "room_persist_failed" &&
+        event.reason === "room_generation_superseded",
+    ),
+  );
+  // And the value the winner wrote is untouched.
+  assert.equal(runtime.getRoomGeneration("ROOMSU"), "deleted");
+});
+
+test("rolls an unstamped room back over a concurrent update of the same record", async () => {
+  const roomStore = createInMemoryRoomStore({ now: () => 1_000 });
+  const runtime = createInMemoryRuntimeStore(() => 1_000);
+  const events: string[] = [];
+  let raced = false;
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: getDefaultPersistenceConfig(),
+    roomStore: {
+      ...roomStore,
+      async updateRoom(code, expected, patch, options) {
+        if (!raced) {
+          raced = true;
+          // An admin touches the still-memberless room between our create and
+          // our rollback. The version we are holding is now stale — a conflict
+          // that says nothing about whether our room is still there.
+          const current = await roomStore.getRoom(code);
+          assert.ok(current);
+          await roomStore.updateRoom(code, current.version, {
+            lastActiveAt: 2_000,
+          });
+        }
+        return await roomStore.updateRoom(code, expected, patch, options);
+      },
+    },
+    activeRooms: {
+      ...runtime,
+      markRoomGeneration: async () => {
+        throw new Error("redis unavailable");
+      },
+    },
+    generateToken: (() => {
+      let id = 0;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: ((name) => {
+      events.push(name);
+    }) satisfies LogEvent,
+    now: () => 1_000,
+    createRoomCode: () => "ROOMCF",
+    resolveActiveRoom: async (code) => runtime.getRoom(code),
+  });
+
+  await assert.rejects(
+    service.createRoomForSession(createSession("owner"), "Alice"),
+    /internal server error/i,
+  );
+
+  // Treating the conflict as "somebody else owns this code now" left the room
+  // behind: same record, still memberless, still never expiring.
+  assert.equal((await roomStore.getRoom("ROOMCF"))?.expiresAt, 1_000);
+  assert.ok(!events.includes("room_rollback_failed"));
+});
+
+test("reports the residue when the rollback keeps losing the version race", async () => {
+  const roomStore = createInMemoryRoomStore({ now: () => 1_000 });
+  const runtime = createInMemoryRuntimeStore(() => 1_000);
+  const events: string[] = [];
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: getDefaultPersistenceConfig(),
+    roomStore: {
+      ...roomStore,
+      // A writer that never lets go: every rollback attempt loses to it.
+      async updateRoom() {
+        return { ok: false, reason: "version_conflict" };
+      },
+    },
+    activeRooms: {
+      ...runtime,
+      markRoomGeneration: async () => {
+        throw new Error("redis unavailable");
+      },
+    },
+    generateToken: (() => {
+      let id = 0;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: ((name) => {
+      events.push(name);
+    }) satisfies LogEvent,
+    now: () => 1_000,
+    createRoomCode: () => "ROOMCX",
+    resolveActiveRoom: async (code) => runtime.getRoom(code),
+  });
+
+  await assert.rejects(
+    service.createRoomForSession(createSession("owner"), "Alice"),
+    /internal server error/i,
+  );
+
+  // Bounded, so the request still ends — and the room it could not expire is
+  // named, because nothing else will ever collect it.
+  assert.equal((await roomStore.getRoom("ROOMCX"))?.expiresAt, null);
+  assert.ok(events.includes("room_rollback_failed"));
+});
+
+test("does not report a rollback whose room was replaced on the last attempt", async () => {
+  // Giving up is a report, and a report about a room that has since been
+  // replaced is a false alarm. The rollback no longer re-reads to find that
+  // out: pinned by INSTANCE, the store answers `not_found` for a code that
+  // changed hands — including on the attempt that would otherwise have been
+  // the last (#277 review).
+  const roomStore = createInMemoryRoomStore({ now: () => 1_000 });
+  const runtime = createInMemoryRuntimeStore(() => 1_000);
+  const events: string[] = [];
+  let attempts = 0;
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: getDefaultPersistenceConfig(),
+    roomStore: {
+      ...roomStore,
+      async updateRoom() {
+        attempts += 1;
+        return attempts < 3
+          ? { ok: false, reason: "version_conflict" }
+          : { ok: false, reason: "not_found" };
+      },
+    },
+    activeRooms: {
+      ...runtime,
+      markRoomGeneration: async () => {
+        throw new Error("redis unavailable");
+      },
+    },
+    generateToken: (() => {
+      let id = 0;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: ((name) => {
+      events.push(name);
+    }) satisfies LogEvent,
+    now: () => 1_000,
+    createRoomCode: () => "ROOMLR",
+    resolveActiveRoom: async (code) => runtime.getRoom(code),
+  });
+
+  await assert.rejects(
+    service.createRoomForSession(createSession("owner"), "Alice"),
+    /internal server error/i,
+  );
+
+  assert.equal(attempts, 3);
+  assert.ok(!events.includes("room_rollback_failed"));
+});
+
+test("reports the residue when the rollback of an unstamped room fails", async () => {
+  const roomStore = createInMemoryRoomStore({ now: () => 1_000 });
+  const runtime = createInMemoryRuntimeStore(() => 1_000);
+  const events: { name: string; roomCode?: unknown }[] = [];
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: getDefaultPersistenceConfig(),
+    roomStore: {
+      ...roomStore,
+      async updateRoom() {
+        throw new Error("redis unavailable");
+      },
+    },
+    activeRooms: {
+      ...runtime,
+      markRoomGeneration: async () => {
+        throw new Error("redis unavailable");
+      },
+    },
+    generateToken: (() => {
+      let id = 0;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: ((name, payload) => {
+      events.push({
+        name,
+        roomCode: (payload as { roomCode?: unknown } | undefined)?.roomCode,
+      });
+    }) satisfies LogEvent,
+    now: () => 1_000,
+    createRoomCode: () => "ROOMRF",
+    resolveActiveRoom: async (code) => runtime.getRoom(code),
+  });
+
+  await assert.rejects(
+    service.createRoomForSession(createSession("owner"), "Alice"),
+    /internal server error/i,
+  );
+
+  // The room is still there, memberless and with no `expiresAt`: the reaper
+  // never collects that, so the code and the room total are held until somebody
+  // acts on it. Which nobody could, while this failure was swallowed.
+  const orphan = await roomStore.getRoom("ROOMRF");
+  assert.equal(orphan?.expiresAt, null);
+  assert.ok(
+    events.some(
+      (event) =>
+        event.name === "room_rollback_failed" && event.roomCode === "ROOMRF",
+    ),
+  );
+});
+
+test("expires the room a capped create may have built", async () => {
+  // `createRoom`'s guard pins EXISTENCE, not identity, so unlike the CAS and
+  // the two guarded deletes its late landing is not a no-op: it builds the
+  // memberless, never-expiring room the reaper cannot collect. That is why the
+  // cap is paid for HERE — the creator is the one caller, and it owns the
+  // compensation (#277). Modelled as the write landing and the reply not.
+  const roomStore = createInMemoryRoomStore({ now: () => 1_000 });
+  const runtime = createInMemoryRuntimeStore(() => 1_000);
+  const events: { name: string; reason?: unknown }[] = [];
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: getDefaultPersistenceConfig(),
+    roomStore: {
+      ...roomStore,
+      async createRoom(input) {
+        const created = await roomStore.createRoom(input);
+        throw new RedisStoreUnavailableError(
+          "room",
+          "create_room",
+          "timeout",
+          `Redis room store command "create_room" went unanswered. (${created.code})`,
+        );
+      },
+    },
+    activeRooms: runtime,
+    generateToken: (() => {
+      let id = 0;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: ((name, payload) => {
+      events.push({
+        name,
+        reason: (payload as { reason?: unknown } | undefined)?.reason,
+      });
+    }) satisfies LogEvent,
+    now: () => 1_000,
+    // Distinct per attempt: a loop that kept trying other codes would leave one
+    // orphan per attempt, which is what the room count below is for.
+    createRoomCode: (() => {
+      let id = 0;
+      return () => `ROOMT${++id}`;
+    })(),
+    resolveActiveRoom: async (code) => runtime.getRoom(code),
+  });
+
+  await assert.rejects(
+    service.createRoomForSession(createSession("owner"), "Alice"),
+    /internal server error/i,
+  );
+
+  assert.equal((await roomStore.getRoom("ROOMT1"))?.expiresAt, 1_000);
+  assert.equal(await roomStore.countRooms({ includeExpired: false }), 0);
+  // And it stops on the first one. Another code cannot help a store that is
+  // not answering, and each further attempt would leave another orphan.
+  assert.equal(await roomStore.countRooms({ includeExpired: true }), 1);
+  assert.ok(
+    events.some(
+      (event) =>
+        event.name === "room_persist_failed" &&
+        event.reason === "room_create_unconfirmed",
+    ),
+  );
+  assert.ok(!events.some((event) => event.name === "room_rollback_failed"));
+});
+
+test("answers the creator when its orphan rollback goes unconfirmed", async () => {
+  // The cap on `createRoom` buys nothing if the compensation can hang instead:
+  // the rollback's write half is `updateRoom`'s CAS, which the store leaves
+  // uncapped on purpose. So the request bounds its WAIT and the rollback keeps
+  // going (#277 review).
+  const roomStore = createInMemoryRoomStore({ now: () => 1_000 });
+  const runtime = createInMemoryRuntimeStore(() => 1_000);
+  const events: { name: string; roomCode?: unknown }[] = [];
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: getDefaultPersistenceConfig(),
+    roomStore: {
+      ...roomStore,
+      async createRoom(input) {
+        await roomStore.createRoom(input);
+        throw new RedisStoreUnavailableError(
+          "room",
+          "create_room",
+          "timeout",
+          "Redis room store command went unanswered.",
+        );
+      },
+      // The CAS that never comes back.
+      updateRoom: () => new Promise(() => undefined),
+    },
+    activeRooms: runtime,
+    generateToken: (() => {
+      let id = 0;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: ((name, payload) => {
+      events.push({
+        name,
+        roomCode: (payload as { roomCode?: unknown } | undefined)?.roomCode,
+      });
+    }) satisfies LogEvent,
+    now: () => 1_000,
+    createRoomCode: () => "ROOMUC",
+    resolveActiveRoom: async (code) => runtime.getRoom(code),
+    // Deliberately the only small one. Its two siblings are set far apart so a
+    // wait built on either of them would fail this test instead of passing on
+    // a value that happens to be small too (#277 review).
+    roomRollbackConfirmationTimeoutMs: 20,
+    roomDeleteConfirmationTimeoutMs: 30_000,
+    runtimeTeardownConfirmationTimeoutMs: 30_000,
+  });
+
+  const answered = await settleWithin(
+    service
+      .createRoomForSession(createSession("owner"), "Alice")
+      .catch(() => undefined),
+    500,
+  );
+  assert.equal(answered, true, "the creator must not wait on the rollback");
+  assert.ok(
+    events.some(
+      (event) =>
+        event.name === "room_rollback_unconfirmed" &&
+        event.roomCode === "ROOMUC",
+    ),
+  );
+  // Reported, not silently converted into success: the room is still there and
+  // the rollback that may yet expire it is still out.
+  assert.equal((await roomStore.getRoom("ROOMUC"))?.expiresAt, null);
+
+  // The other direction, so the assertion above cannot pass on any short wait:
+  // with only the rollback constant made long, the creator must still be
+  // waiting.
+  const patientRoomStore = createInMemoryRoomStore({ now: () => 1_000 });
+  const patient = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: getDefaultPersistenceConfig(),
+    roomStore: {
+      ...patientRoomStore,
+      async createRoom(input) {
+        await patientRoomStore.createRoom(input);
+        throw new RedisStoreUnavailableError(
+          "room",
+          "create_room",
+          "timeout",
+          "Redis room store command went unanswered.",
+        );
+      },
+      updateRoom: () => new Promise(() => undefined),
+    },
+    activeRooms: createInMemoryRuntimeStore(() => 1_000),
+    generateToken: (() => {
+      let id = 0;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: (() => undefined) satisfies LogEvent,
+    now: () => 1_000,
+    createRoomCode: () => "ROOMPT",
+    roomRollbackConfirmationTimeoutMs: 30_000,
+    roomDeleteConfirmationTimeoutMs: 1,
+    runtimeTeardownConfirmationTimeoutMs: 1,
+    closeBudgetMs: 1,
+  });
+  assert.equal(
+    await settleWithin(
+      patient
+        .createRoomForSession(createSession("owner"), "Alice")
+        .catch(() => undefined),
+      200,
+    ),
+    false,
+    "the creator's wait must be the rollback's constant, not a sibling's",
+  );
+  await patient.close();
+});
+
+test("refuses an orphan rollback admitted after the shutdown snapshot", async () => {
+  // A session handler may keep running past the drain timeout, so a create can
+  // still be in flight when `close()` returns. An effect admitted then is one
+  // nobody waits for and nobody reports — refused for the same reason a lazy
+  // delete is, and said out loud instead (#277 review).
+  const roomStore = createInMemoryRoomStore({ now: () => 1_000 });
+  const events: { name: string; error?: unknown }[] = [];
+  let releaseCreate: (() => void) | undefined;
+  const createHeld = new Promise<void>((resolve) => {
+    releaseCreate = resolve;
+  });
+  let rollbackAttempts = 0;
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: getDefaultPersistenceConfig(),
+    roomStore: {
+      ...roomStore,
+      async createRoom(input) {
+        await roomStore.createRoom(input);
+        await createHeld;
+        throw new RedisStoreUnavailableError(
+          "room",
+          "create_room",
+          "timeout",
+          "Redis room store command went unanswered.",
+        );
+      },
+      async updateRoom(code, expectedVersion, patch, options) {
+        rollbackAttempts += 1;
+        return await roomStore.updateRoom(
+          code,
+          expectedVersion,
+          patch,
+          options,
+        );
+      },
+    },
+    activeRooms: createInMemoryRuntimeStore(() => 1_000),
+    generateToken: (() => {
+      let id = 0;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: ((name, payload) => {
+      events.push({
+        name,
+        error: (payload as { error?: unknown } | undefined)?.error,
+      });
+    }) satisfies LogEvent,
+    now: () => 1_000,
+    createRoomCode: () => "ROOMSC",
+    roomRollbackConfirmationTimeoutMs: 5,
+    closeBudgetMs: 5,
+  });
+
+  const creating = service
+    .createRoomForSession(createSession("owner"), "Alice")
+    .catch(() => undefined);
+  await service.close();
+  releaseCreate?.();
+  await creating;
+
+  assert.equal(rollbackAttempts, 0);
+  assert.ok(
+    events.some(
+      (event) =>
+        event.name === "room_rollback_failed" &&
+        event.error === "service_closing",
+    ),
+  );
+});
+
+test("waits for an orphan rollback that lands inside the close budget", async () => {
+  // The half a "still pending" assertion cannot make: with no drain, `close()`
+  // returns before the effect lands and the count is still 1 either way. Here
+  // the rollback is slower than the REQUEST's cap but well inside the shutdown
+  // budget, so only a close that actually waits sees it land (#277 review).
+  const roomStore = createInMemoryRoomStore({ now: () => 1_000 });
+  const closeEvents: Array<Record<string, unknown>> = [];
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: getDefaultPersistenceConfig(),
+    roomStore: {
+      ...roomStore,
+      async createRoom(input) {
+        await roomStore.createRoom(input);
+        throw new RedisStoreUnavailableError(
+          "room",
+          "create_room",
+          "timeout",
+          "Redis room store command went unanswered.",
+        );
+      },
+      async updateRoom(code, expected, patch, options) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        return await roomStore.updateRoom(code, expected, patch, options);
+      },
+    },
+    activeRooms: createInMemoryRuntimeStore(() => 1_000),
+    generateToken: (() => {
+      let id = 0;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: (event, data) => {
+      if (event === "room_service_close_unfinished") {
+        closeEvents.push(data);
+      }
+    },
+    now: () => 1_000,
+    createRoomCode: () => "ROOMDR",
+    roomRollbackConfirmationTimeoutMs: 1,
+    closeBudgetMs: 2_000,
+  });
+
+  await assert.rejects(
+    service.createRoomForSession(createSession("owner"), "Alice"),
+  );
+  // The creator already gave up on it; the effect is still out.
+  assert.equal((await roomStore.getRoom("ROOMDR"))?.expiresAt, null);
+
+  await service.close();
+
+  assert.equal((await roomStore.getRoom("ROOMDR"))?.expiresAt, 1_000);
+  assert.deepEqual(closeEvents, []);
+});
+
+test("reports an orphan rollback still out when the service closes", async () => {
+  // An effect that outlived its request owes the shutdown boundary a report,
+  // like the delete chain and the runtime teardowns beside it (#277).
+  const roomStore = createInMemoryRoomStore({ now: () => 1_000 });
+  const closeEvents: Array<Record<string, unknown>> = [];
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: getDefaultPersistenceConfig(),
+    roomStore: {
+      ...roomStore,
+      async createRoom(input) {
+        await roomStore.createRoom(input);
+        throw new RedisStoreUnavailableError(
+          "room",
+          "create_room",
+          "timeout",
+          "Redis room store command went unanswered.",
+        );
+      },
+      updateRoom: () => new Promise(() => undefined),
+    },
+    activeRooms: createInMemoryRuntimeStore(() => 1_000),
+    generateToken: (() => {
+      let id = 0;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: (event, data) => {
+      if (event === "room_service_close_unfinished") {
+        closeEvents.push(data);
+      }
+    },
+    now: () => 1_000,
+    createRoomCode: () => "ROOMCL",
+    roomRollbackConfirmationTimeoutMs: 5,
+    closeBudgetMs: 5,
+  });
+
+  await assert.rejects(
+    service.createRoomForSession(createSession("owner"), "Alice"),
+  );
+  await service.close();
+
+  assert.equal(closeEvents.length, 1);
+  assert.equal(closeEvents[0]?.pendingRoomRollbacks, 1);
+});
+
+test("does not roll back a create that admission refused before issuing it", async () => {
+  // The one answer on this connection that cannot mean "it may have landed
+  // later": admission refuses BEFORE the command is issued. There is no room
+  // to expire, so a rollback here would only be a write nobody needs — and its
+  // own failure would be reported as a residue that never existed.
+  const roomStore = createInMemoryRoomStore({ now: () => 1_000 });
+  const runtime = createInMemoryRuntimeStore(() => 1_000);
+  const events: { name: string; reason?: unknown }[] = [];
+  let updateRoomCalls = 0;
+  let createRoomCalls = 0;
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: getDefaultPersistenceConfig(),
+    roomStore: {
+      ...roomStore,
+      async createRoom() {
+        createRoomCalls += 1;
+        throw new RedisStoreUnavailableError(
+          "room",
+          "create_room",
+          "admission",
+          "Redis room store refused create_room.",
+        );
+      },
+      async updateRoom(code, expected, patch, options) {
+        updateRoomCalls += 1;
+        return await roomStore.updateRoom(code, expected, patch, options);
+      },
+    },
+    activeRooms: runtime,
+    generateToken: (() => {
+      let id = 0;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: ((name, payload) => {
+      events.push({
+        name,
+        reason: (payload as { reason?: unknown } | undefined)?.reason,
+      });
+    }) satisfies LogEvent,
+    now: () => 1_000,
+    createRoomCode: (() => {
+      let id = 0;
+      return () => `ROOMA${++id}`;
+    })(),
+    resolveActiveRoom: async (code) => runtime.getRoom(code),
+  });
+
+  await assert.rejects(
+    service.createRoomForSession(createSession("owner"), "Alice"),
+    /internal server error/i,
+  );
+
+  assert.equal(updateRoomCalls, 0);
+  // And it stops on the first refusal, like the timeout above: a store that is
+  // refusing will refuse the next code too.
+  assert.equal(createRoomCalls, 1);
+  assert.equal(await roomStore.countRooms({ includeExpired: true }), 0);
+  assert.ok(
+    events.some(
+      (event) =>
+        event.name === "room_persist_failed" &&
+        event.reason === "room_create_unconfirmed",
+    ),
+  );
+});
+
 test("a failed generation stamp does not roll back a room that recycled the code", async () => {
   const roomStore = createInMemoryRoomStore({ now: () => 1_000 });
   const runtime = createInMemoryRuntimeStore(() => 1_000);
@@ -4356,20 +5988,21 @@ test("a failed generation stamp does not roll back a room that recycled the code
       markRoomGeneration: async () => {
         // Concurrently: our memberless room is expired and reaped, and another
         // request takes the freed code. Only then does our stamp fail.
-        await roomStore.deleteRoom("ROOMRC");
-        await roomStore.saveRoom({
+        const stale = await roomStore.getRoom("ROOMRC");
+        if (stale) {
+          await roomStore.deleteRoom(stale);
+        }
+        await roomStore.createRoom({
           code: "ROOMRC",
           joinToken: "replacement-token",
           ownerMemberId: "other-owner",
           ownerDisplayName: "Bob",
           createdAt: 2_000,
-          lastActiveAt: 2_000,
-          expiresAt: null,
-          version: 1,
-          sharedVideo: null,
-          playback: null,
         });
-        await roomStore.updateRoom("ROOMRC", 1, { lastActiveAt: 2_500 });
+        // Left at version 0, which is the case that matters: this test used to
+        // bump it first, and a version-only guard passes only because of that
+        // bump — every new room starts at 0, so a rollback holding version 0
+        // matches a replacement exactly (#277 review).
         throw new Error("redis unavailable");
       },
     },
@@ -4407,7 +6040,7 @@ test("an admin teardown works through the retry backlog", async () => {
     roomStore,
     activeRooms: {
       ...runtime,
-      deleteRoom: async (code: string, expectedGeneration?: string | null) => {
+      deleteRoom: async (code: string, expectedGeneration: string | null) => {
         if (failTeardown) {
           throw new Error("redis unavailable");
         }
@@ -4430,14 +6063,14 @@ test("an admin teardown works through the retry backlog", async () => {
 
   const first = createSession("first-owner");
   const owed = await service.createRoomForSession(first, "Alice");
-  await roomStore.deleteRoom(owed.room.code);
+  await roomStore.deleteRoom(owed.room);
   // An admin close whose teardown failed: the debt is queued.
   await service.teardownRoomRuntime(owed.room.code);
   assert.deepEqual(teardowns, []);
 
   const second = createSession("second-owner");
   const other = await service.createRoomForSession(second, "Bob");
-  await roomStore.deleteRoom(other.room.code);
+  await roomStore.deleteRoom(other.room);
 
   // The standalone global-admin process never runs the reaper, so
   // `deleteExpiredRooms` is not what drains this — every teardown has to.
@@ -4943,4 +6576,856 @@ test("an unconfirmed removal of the last member still empties the room", async (
     7_000,
     "the room the leaver just emptied must still be scheduled for expiry",
   );
+});
+
+test("room service meters a reaper sweep by rooms, not by sweeps", async () => {
+  let currentTime = 1_000;
+  const roomStore = createInMemoryRoomStore({ now: () => currentTime });
+  const reclaimed: number[] = [];
+  const codes = ["ROOM01", "ROOM02"];
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: {
+      ...getDefaultPersistenceConfig(),
+      emptyRoomTtlMs: 5_000,
+    },
+    roomStore,
+    activeRooms: createActiveRoomRegistry(),
+    generateToken: (() => {
+      let id = 0;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: (() => undefined) satisfies LogEvent,
+    metricsCollector: {
+      recordRoomsExpiredDeleted: (roomCount) => reclaimed.push(roomCount),
+    },
+    now: () => currentTime,
+    createRoomCode: () => codes.shift() ?? "ROOM99",
+  });
+
+  for (const id of ["owner-1", "owner-2"]) {
+    const owner = createSession(id);
+    await service.createRoomForSession(owner, "Alice");
+    await service.leaveRoomForSession(owner);
+  }
+
+  currentTime = 7_000;
+  assert.equal((await service.deleteExpiredRooms()).deletedRooms, 2);
+
+  // One sweep, two rooms. The reaper's log event fires once here, which is why
+  // counting it cannot be compared against room creations.
+  assert.deepEqual(reclaimed, [2]);
+});
+
+test("room service meters a room reclaimed by the lazy read path", async () => {
+  let currentTime = 1_000;
+  const roomStore = createInMemoryRoomStore({ now: () => currentTime });
+  const reclaimed: number[] = [];
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: {
+      ...getDefaultPersistenceConfig(),
+      emptyRoomTtlMs: 5_000,
+    },
+    roomStore,
+    activeRooms: createActiveRoomRegistry(),
+    generateToken: (() => {
+      let id = 0;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: (() => undefined) satisfies LogEvent,
+    metricsCollector: {
+      recordRoomsExpiredDeleted: (roomCount) => reclaimed.push(roomCount),
+    },
+    now: () => currentTime,
+    createRoomCode: () => "ROOM01",
+  });
+
+  const owner = createSession("owner");
+  const { room } = await service.createRoomForSession(owner, "Alice");
+  await service.leaveRoomForSession(owner);
+
+  // Someone comes back after the TTL but before the next sweep: the read
+  // deletes the room itself, and the reaper never sees that code again.
+  currentTime = 7_000;
+  await assert.rejects(
+    service.joinRoomForSession(
+      createSession("latecomer"),
+      room.code,
+      room.joinToken,
+      "Bob",
+    ),
+  );
+
+  assert.equal(await roomStore.getRoom(room.code), null);
+  assert.deepEqual(reclaimed, [1]);
+  // The sweep that follows must not count the same room a second time.
+  assert.equal((await service.deleteExpiredRooms()).deletedRooms, 0);
+  assert.deepEqual(reclaimed, [1, 0]);
+});
+
+test("a capped expiry collection still finishes what it started", async () => {
+  let currentTime = 1_000;
+  const baseRoomStore = createInMemoryRoomStore({ now: () => currentTime });
+  const runtime = createInMemoryRuntimeStore(() => currentTime);
+  const reclaimed: number[] = [];
+  const teardowns: string[] = [];
+  let releaseDelete!: () => void;
+  let markTeardownStarted!: () => void;
+  let releaseTeardown!: () => void;
+  const deleteLanded = new Promise<void>((resolve) => {
+    releaseDelete = resolve;
+  });
+  const teardownStarted = new Promise<void>((resolve) => {
+    markTeardownStarted = resolve;
+  });
+  const teardownLanded = new Promise<void>((resolve) => {
+    releaseTeardown = resolve;
+  });
+  const roomStore: RoomStore = {
+    ...baseRoomStore,
+    async deleteExpiredRoom(code, deleteTime) {
+      // Slower than the reader's deadline: the reader stops waiting, the
+      // command does not stop running.
+      await deleteLanded;
+      return await baseRoomStore.deleteExpiredRoom(code, deleteTime);
+    },
+  };
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: {
+      ...getDefaultPersistenceConfig(),
+      emptyRoomTtlMs: 5_000,
+    },
+    roomStore,
+    activeRooms: {
+      ...runtime,
+      async deleteRoom(code, expectedGeneration) {
+        teardowns.push(code);
+        markTeardownStarted();
+        await teardownLanded;
+        return runtime.deleteRoom(code, expectedGeneration);
+      },
+    },
+    generateToken: (() => {
+      let id = 0;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: (() => undefined) satisfies LogEvent,
+    metricsCollector: {
+      recordRoomsExpiredDeleted: (roomCount) => reclaimed.push(roomCount),
+    },
+    now: () => currentTime,
+    createRoomCode: () => "ROOMDB",
+    resolveActiveRoom: async (code) => runtime.getRoom(code),
+    roomDeleteConfirmationTimeoutMs: 20,
+    closeBudgetMs: 1_000,
+  });
+
+  const owner = createSession("owner");
+  const { room } = await service.createRoomForSession(owner, "Alice");
+  await service.leaveRoomForSession(owner);
+  currentTime += 5_001;
+
+  // The reader's wait ends, but the real outcome could still be `superseded`.
+  // Preserve that third state instead of claiming the room is absent.
+  await assert.rejects(
+    () => service.getRoomStateByCode(room.code),
+    (error: unknown) =>
+      error instanceof RoomServiceError &&
+      // `internal_error` on the wire, the unconfirmed diagnosis in the details:
+      // this state is deliberately not a protocol code (#277).
+      error.code === "internal_error" &&
+      error.reason === "room_resolution_unconfirmed" &&
+      error.details.reason === "room_expiry_resolution_unconfirmed" &&
+      error.details.trigger === "delete_timeout",
+  );
+  assert.deepEqual(teardowns, []);
+  assert.deepEqual(reclaimed, []);
+
+  // Shutdown drains the outer delete first, then takes a fresh snapshot of the
+  // runtime teardown it creates. Taking both snapshots at close entry would
+  // miss this nested effect and close Redis under it.
+  let serviceClosed = false;
+  const closingService = service.close().then(() => {
+    serviceClosed = true;
+  });
+  releaseDelete();
+  await teardownStarted;
+  assert.equal(serviceClosed, false);
+  assert.deepEqual(reclaimed, [1]);
+  assert.deepEqual(teardowns, [room.code]);
+  releaseTeardown();
+  await closingService;
+  assert.equal(serviceClosed, true);
+  assert.equal(await roomStore.getRoom(room.code), null);
+});
+
+test("an unconfirmed expiry delete preserves a joined session when its late outcome is superseded", async () => {
+  let currentTime = 1_000;
+  const baseRoomStore = createInMemoryRoomStore({ now: () => currentTime });
+  const runtime = createInMemoryRuntimeStore(() => currentTime);
+  let markDeleteStarted!: () => void;
+  let releaseDelete!: () => void;
+  let deleteCalls = 0;
+  const deleteStarted = new Promise<void>((resolve) => {
+    markDeleteStarted = resolve;
+  });
+  const deleteLanded = new Promise<void>((resolve) => {
+    releaseDelete = resolve;
+  });
+  const roomStore: RoomStore = {
+    ...baseRoomStore,
+    async deleteExpiredRoom(code, deleteTime) {
+      deleteCalls += 1;
+      markDeleteStarted();
+      await deleteLanded;
+      // Another node confirms the room is live before the guarded delete runs.
+      // The real outcome is therefore `superseded`, not absence.
+      const current = await baseRoomStore.getRoom(code);
+      assert.ok(current);
+      const revived = await baseRoomStore.updateRoom(code, current.version, {
+        expiresAt: null,
+        lastActiveAt: deleteTime,
+      });
+      assert.equal(revived.ok, true);
+      return await baseRoomStore.deleteExpiredRoom(code, deleteTime);
+    },
+  };
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: getDefaultPersistenceConfig(),
+    roomStore,
+    activeRooms: runtime,
+    generateToken: () => "token-1234567890",
+    logEvent: (() => undefined) satisfies LogEvent,
+    now: () => currentTime,
+    createRoomCode: () => "ROOMUS",
+    roomDeleteConfirmationTimeoutMs: 5,
+    closeBudgetMs: 1_000,
+  });
+
+  const owner = createSession("owner");
+  const created = await service.createRoomForSession(owner, "Alice");
+  const ownerMemberId = owner.memberId;
+  assert.ok(ownerMemberId);
+  const current = await baseRoomStore.getRoom(created.room.code);
+  assert.ok(current);
+  const expired = await baseRoomStore.updateRoom(
+    current.code,
+    current.version,
+    { expiresAt: currentTime },
+  );
+  assert.equal(expired.ok, true);
+  currentTime += 1;
+
+  const read = service.getRoomStateForSession(
+    owner,
+    created.memberToken,
+    "sync:request",
+  );
+  await deleteStarted;
+  await assert.rejects(
+    () => read,
+    (error: unknown) =>
+      error instanceof RoomServiceError &&
+      // `internal_error` on the wire, the unconfirmed diagnosis in the details:
+      // this state is deliberately not a protocol code (#277).
+      error.code === "internal_error" &&
+      error.reason === "room_resolution_unconfirmed" &&
+      error.details.reason === "room_expiry_resolution_unconfirmed" &&
+      error.details.trigger === "delete_timeout",
+  );
+
+  // A retryable resolution failure must not revoke the still-valid local and
+  // shared membership while the real delete is unresolved.
+  assert.equal(owner.roomCode, created.room.code);
+  assert.equal(owner.memberId, created.room.ownerMemberId);
+  assert.equal(owner.memberToken, created.memberToken);
+  assert.equal(
+    runtime.getRoom(created.room.code)?.members.get(ownerMemberId),
+    owner,
+  );
+
+  // Retrying the request waits on the exact same real effect. The request cap
+  // may repeat, but it cannot issue another guarded delete while the first is
+  // still unanswered.
+  const retry = service.getRoomStateForSession(
+    owner,
+    created.memberToken,
+    "room:join",
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(deleteCalls, 1);
+  releaseDelete();
+  assert.equal((await retry).roomCode, created.room.code);
+  await service.close();
+  const revived = await baseRoomStore.getRoom(created.room.code);
+  assert.equal(revived?.expiresAt, null);
+  assert.equal(owner.roomCode, created.room.code);
+  assert.equal(
+    runtime.getRoom(created.room.code)?.members.get(ownerMemberId),
+    owner,
+  );
+});
+
+test("getRoomStateForSession reuses the room snapshot that authenticated the session", async () => {
+  let countRequestReads = false;
+  let requestReads = 0;
+  const baseRoomStore = createInMemoryRoomStore();
+  const roomStore: RoomStore = {
+    ...baseRoomStore,
+    async getRoom(code, caller) {
+      if (countRequestReads) {
+        requestReads += 1;
+        // Model a confirmed deletion immediately after authentication. One
+        // request must use one room snapshot; the next request owns observing
+        // the deletion and clearing the session through the same auth entry.
+        if (requestReads > 1) {
+          return null;
+        }
+      }
+      return await baseRoomStore.getRoom(code, caller);
+    },
+  };
+  const runtime = createInMemoryRuntimeStore();
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: getDefaultPersistenceConfig(),
+    roomStore,
+    activeRooms: runtime,
+    generateToken: () => "token-1234567890",
+    logEvent: (() => undefined) satisfies LogEvent,
+    createRoomCode: () => "ROOMSN",
+  });
+  const owner = createSession("owner");
+  const created = await service.createRoomForSession(owner, "Alice");
+
+  countRequestReads = true;
+  const state = await service.getRoomStateForSession(
+    owner,
+    created.memberToken,
+    "sync:request",
+  );
+
+  assert.equal(requestReads, 1);
+  assert.equal(state.roomCode, created.room.code);
+  assert.equal(owner.roomCode, created.room.code);
+  assert.equal(owner.memberToken, created.memberToken);
+  await service.close();
+});
+
+test("repeated expiry wait caps keep one shutdown-tracked delete effect", async () => {
+  let currentTime = 1_000;
+  const baseRoomStore = createInMemoryRoomStore({ now: () => currentTime });
+  let releaseDelete!: () => void;
+  let markDeleteFinished!: () => void;
+  const deleteHeld = new Promise<void>((resolve) => {
+    releaseDelete = resolve;
+  });
+  const deleteFinished = new Promise<void>((resolve) => {
+    markDeleteFinished = resolve;
+  });
+  const roomStore: RoomStore = {
+    ...baseRoomStore,
+    async deleteExpiredRoom(code, deleteTime) {
+      await deleteHeld;
+      const outcome = await baseRoomStore.deleteExpiredRoom(code, deleteTime);
+      markDeleteFinished();
+      return outcome;
+    },
+  };
+  const closeEvents: Array<Record<string, unknown>> = [];
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: {
+      ...getDefaultPersistenceConfig(),
+      emptyRoomTtlMs: 5_000,
+    },
+    roomStore,
+    activeRooms: createInMemoryRuntimeStore(() => currentTime),
+    generateToken: () => "token-1234567890",
+    logEvent: (event, data) => {
+      if (event === "room_service_close_unfinished") {
+        closeEvents.push(data);
+      }
+    },
+    now: () => currentTime,
+    createRoomCode: () => "ROOMTW",
+    roomDeleteConfirmationTimeoutMs: 5,
+    closeBudgetMs: 5,
+  });
+
+  const owner = createSession("owner");
+  const { room } = await service.createRoomForSession(owner, "Alice");
+  await service.leaveRoomForSession(owner);
+  currentTime += 5_001;
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    await assert.rejects(
+      () => service.getRoomStateByCode(room.code),
+      (error: unknown) =>
+        error instanceof RoomServiceError &&
+        error.code === "internal_error" &&
+        error.reason === "room_resolution_unconfirmed",
+    );
+  }
+
+  await service.close();
+  assert.equal(closeEvents.length, 1);
+  assert.equal(closeEvents[0]?.pendingRoomDeletions, 1);
+
+  releaseDelete();
+  await deleteFinished;
+});
+
+test("room service reports runtime teardown left at shutdown", async () => {
+  const currentTime = 1_000;
+  const runtime = createInMemoryRuntimeStore(() => currentTime);
+  let markTeardownStarted!: () => void;
+  let releaseTeardown!: () => void;
+  const teardownStarted = new Promise<void>((resolve) => {
+    markTeardownStarted = resolve;
+  });
+  const teardownLanded = new Promise<void>((resolve) => {
+    releaseTeardown = resolve;
+  });
+  const events: string[] = [];
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: getDefaultPersistenceConfig(),
+    roomStore: createInMemoryRoomStore({ now: () => currentTime }),
+    activeRooms: {
+      ...runtime,
+      async deleteRoom(code, expectedGeneration) {
+        markTeardownStarted();
+        await teardownLanded;
+        return runtime.deleteRoom(code, expectedGeneration);
+      },
+    },
+    generateToken: () => "token-1234567890",
+    logEvent: (event) => events.push(event),
+    now: () => currentTime,
+    runtimeTeardownConfirmationTimeoutMs: 5,
+    closeBudgetMs: 5,
+  });
+
+  const teardown = service.teardownRoomRuntime("ROOMHU");
+  await teardownStarted;
+  await teardown;
+  await service.close();
+
+  assert.ok(events.includes("room_service_close_unfinished"));
+  releaseTeardown();
+  await new Promise((resolve) => setImmediate(resolve));
+});
+
+test("room service reports settled runtime teardown retry debt at shutdown", async () => {
+  const runtime = createInMemoryRuntimeStore(() => 1_000);
+  const closeEvents: Array<Record<string, unknown>> = [];
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: getDefaultPersistenceConfig(),
+    roomStore: createInMemoryRoomStore({ now: () => 1_000 }),
+    activeRooms: {
+      ...runtime,
+      deleteRoom: async () => false,
+    },
+    generateToken: () => "token-1234567890",
+    logEvent: (event, data) => {
+      if (event === "room_service_close_unfinished") {
+        closeEvents.push(data);
+      }
+    },
+    now: () => 1_000,
+  });
+
+  // The effect answers immediately, so no pacer entry remains. Its guarded
+  // skip still leaves one logical cleanup debt that only this process knows.
+  await service.teardownRoomRuntime("ROOMDR");
+  await Promise.resolve();
+  await service.close();
+
+  assert.equal(closeEvents.length, 1);
+  assert.equal(closeEvents[0]?.pendingRuntimeTeardowns, 1);
+});
+
+test("room service closes lazy-delete admission before its shutdown snapshot", async () => {
+  let currentTime = 1_000;
+  const baseRoomStore = createInMemoryRoomStore({ now: () => currentTime });
+  let holdRoomRead = false;
+  let markRoomReadStarted!: () => void;
+  let releaseRoomRead!: () => void;
+  const roomReadStarted = new Promise<void>((resolve) => {
+    markRoomReadStarted = resolve;
+  });
+  const roomReadLanded = new Promise<void>((resolve) => {
+    releaseRoomRead = resolve;
+  });
+  let deleteAttempts = 0;
+  const events: { name: string; trigger?: unknown }[] = [];
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: {
+      ...getDefaultPersistenceConfig(),
+      emptyRoomTtlMs: 5_000,
+    },
+    roomStore: {
+      ...baseRoomStore,
+      async getRoom(code, caller) {
+        if (holdRoomRead) {
+          markRoomReadStarted();
+          await roomReadLanded;
+        }
+        return baseRoomStore.getRoom(code, caller);
+      },
+      async deleteExpiredRoom(code, deleteTime) {
+        deleteAttempts += 1;
+        return baseRoomStore.deleteExpiredRoom(code, deleteTime);
+      },
+    },
+    activeRooms: createActiveRoomRegistry(),
+    generateToken: () => "token-1234567890",
+    logEvent: ((name, payload) => {
+      events.push({ name, trigger: payload.trigger });
+    }) satisfies LogEvent,
+    now: () => currentTime,
+    createRoomCode: () => "ROOMCL",
+  });
+
+  const owner = createSession("owner");
+  const { room } = await service.createRoomForSession(owner, "Alice");
+  await service.leaveRoomForSession(owner);
+  currentTime += 5_001;
+
+  holdRoomRead = true;
+  const read = service.getRoomStateByCode(room.code);
+  await roomReadStarted;
+  await service.close();
+  releaseRoomRead();
+
+  await assert.rejects(
+    () => read,
+    (error: unknown) =>
+      error instanceof RoomServiceError &&
+      error.details.reason === "room_expiry_resolution_unconfirmed" &&
+      error.details.trigger === "service_closing",
+  );
+  assert.equal(deleteAttempts, 0);
+  assert.ok(await baseRoomStore.getRoom(room.code));
+  // The wire answer is `internal_error` for every trigger, so this line is the
+  // only thing that tells an expected retryable timing from an ordinary
+  // internal failure. Logging per throw site left this trigger silent.
+  assert.ok(
+    events.some(
+      (event) =>
+        event.name === "room_expiry_delete_unconfirmed" &&
+        event.trigger === "service_closing",
+    ),
+  );
+});
+
+test("a room that stopped being expired is served, not collected", async () => {
+  let currentTime = 1_000;
+  const baseRoomStore = createInMemoryRoomStore({ now: () => currentTime });
+  const runtime = createInMemoryRuntimeStore(() => currentTime);
+  const reclaimed: number[] = [];
+  const teardowns: string[] = [];
+  let revived = false;
+  const roomStore: RoomStore = {
+    ...baseRoomStore,
+    async deleteExpiredRoom(code, deleteTime) {
+      if (!revived) {
+        revived = true;
+        // Another node still has members here and clears the expiry between
+        // this reader's snapshot and its delete — the case an expiry written by
+        // a leave is already known to produce (#235 review).
+        const current = await baseRoomStore.getRoom(code);
+        if (current) {
+          await baseRoomStore.updateRoom(code, current.version, {
+            expiresAt: null,
+            lastActiveAt: deleteTime,
+          });
+        }
+      }
+      return await baseRoomStore.deleteExpiredRoom(code, deleteTime);
+    },
+  };
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: {
+      ...getDefaultPersistenceConfig(),
+      emptyRoomTtlMs: 5_000,
+    },
+    roomStore,
+    activeRooms: {
+      ...runtime,
+      deleteRoom(code, expectedGeneration) {
+        teardowns.push(code);
+        return runtime.deleteRoom(code, expectedGeneration);
+      },
+    },
+    generateToken: (() => {
+      let id = 0;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: (() => undefined) satisfies LogEvent,
+    metricsCollector: {
+      recordRoomsExpiredDeleted: (roomCount) => reclaimed.push(roomCount),
+    },
+    now: () => currentTime,
+    createRoomCode: () => "ROOMRV",
+    resolveActiveRoom: async (code) => runtime.getRoom(code),
+  });
+
+  const owner = createSession("owner");
+  const { room } = await service.createRoomForSession(owner, "Alice");
+  await service.leaveRoomForSession(owner);
+  currentTime += 5_001;
+
+  // The snapshot said expired; the record says otherwise by the time the delete
+  // runs. Answering `null` here would hide a room other nodes are using, and
+  // tearing its runtime state down would take their members' identities with it.
+  const state = await service.getRoomStateByCode(room.code);
+  assert.equal(state?.roomCode, room.code);
+  assert.deepEqual(reclaimed, []);
+  assert.deepEqual(teardowns, []);
+  assert.ok(await roomStore.getRoom(room.code));
+});
+
+test("a superseded expiry that elapses before the fresh read remains unconfirmed", async () => {
+  let currentTime = 1_000;
+  const baseRoomStore = createInMemoryRoomStore({ now: () => currentTime });
+  const roomStore: RoomStore = {
+    ...baseRoomStore,
+    async deleteExpiredRoom(code, deleteTime) {
+      const current = await baseRoomStore.getRoom(code);
+      assert.ok(current);
+      const brieflyRevived = await baseRoomStore.updateRoom(
+        code,
+        current.version,
+        { expiresAt: deleteTime + 1, lastActiveAt: deleteTime },
+      );
+      assert.equal(brieflyRevived.ok, true);
+      const outcome = await baseRoomStore.deleteExpiredRoom(code, deleteTime);
+      assert.equal(outcome, "superseded");
+      currentTime = deleteTime + 2;
+      return outcome;
+    },
+  };
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: {
+      ...getDefaultPersistenceConfig(),
+      emptyRoomTtlMs: 5_000,
+    },
+    roomStore,
+    activeRooms: createActiveRoomRegistry(),
+    generateToken: () => "token-1234567890",
+    logEvent: (() => undefined) satisfies LogEvent,
+    now: () => currentTime,
+    createRoomCode: () => "ROOMRE",
+  });
+
+  const owner = createSession("owner");
+  const { room } = await service.createRoomForSession(owner, "Alice");
+  await service.leaveRoomForSession(owner);
+  currentTime += 5_001;
+
+  await assert.rejects(
+    () => service.getRoomStateByCode(room.code),
+    (error: unknown) =>
+      error instanceof RoomServiceError &&
+      error.details.reason === "room_expiry_resolution_unconfirmed" &&
+      error.details.trigger === "still_expired_after_superseded",
+  );
+  assert.ok(await baseRoomStore.getRoom(room.code));
+});
+
+test("room service shares one collection effect across concurrent expired-room readers", async () => {
+  let currentTime = 1_000;
+  const baseRoomStore = createInMemoryRoomStore({ now: () => currentTime });
+  const reclaimed: number[] = [];
+  let releaseDeletes!: () => void;
+  const deletesHeld = new Promise<void>((resolve) => {
+    releaseDeletes = resolve;
+  });
+  let heldDeletes = 0;
+  const roomStore = {
+    ...baseRoomStore,
+    // Both readers take their expired snapshot, but the service owns one real
+    // collection effect and both request-side waits join it.
+    async deleteExpiredRoom(code: string, currentTimeMs: number) {
+      heldDeletes += 1;
+      await deletesHeld;
+      return await baseRoomStore.deleteExpiredRoom(code, currentTimeMs);
+    },
+  };
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: {
+      ...getDefaultPersistenceConfig(),
+      emptyRoomTtlMs: 5_000,
+    },
+    roomStore,
+    activeRooms: createActiveRoomRegistry(),
+    generateToken: (() => {
+      let id = 0;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: (() => undefined) satisfies LogEvent,
+    metricsCollector: {
+      recordRoomsExpiredDeleted: (roomCount) => reclaimed.push(roomCount),
+    },
+    now: () => currentTime,
+    createRoomCode: () => "ROOM01",
+  });
+
+  const owner = createSession("owner");
+  const { room } = await service.createRoomForSession(owner, "Alice");
+  await service.leaveRoomForSession(owner);
+
+  // `getRoomStateByCode` reads through `resolveRoom` with no admission lock, so
+  // two of them genuinely overlap; concurrent joins would serialise instead.
+  currentTime = 7_000;
+  const reads = [
+    service.getRoomStateByCode(room.code),
+    service.getRoomStateByCode(room.code),
+  ];
+
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(heldDeletes, 1);
+  releaseDeletes();
+  assert.deepEqual(await Promise.all(reads), [null, null]);
+
+  // One room died through one guarded delete and is counted once.
+  assert.deepEqual(reclaimed, [1]);
+});
+
+test("room service tears down orphaned index codes without metering them as reclaimed rooms", async () => {
+  const currentTime = 1_000;
+  const baseRoomStore = createInMemoryRoomStore({ now: () => currentTime });
+  const reclaimed: number[] = [];
+  const tornDown: string[] = [];
+  const acknowledgedClaims: string[] = [];
+  const cleanupOrder: string[] = [];
+  const runtime = createInMemoryRuntimeStore(() => currentTime);
+  const roomStore = {
+    ...baseRoomStore,
+    // What the Redis sweep reports when one candidate had a live body and the
+    // other was an index entry whose body was already gone — manual cleanup, an
+    // older build, or corruption.
+    async deleteExpiredRooms() {
+      return {
+        deletedRoomCodes: ["REALRM"],
+        orphanedIndexCodes: ["ORPHAN"],
+        orphanedIndexClaims: [{ code: "ORPHAN", token: "claim-1" }],
+      };
+    },
+    async acknowledgeOrphanedIndexClaims(claims: readonly { code: string }[]) {
+      cleanupOrder.push("acknowledge");
+      acknowledgedClaims.push(...claims.map(({ code }) => code));
+    },
+  };
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: getDefaultPersistenceConfig(),
+    roomStore,
+    activeRooms: {
+      ...runtime,
+      deleteRoom: async (code: string, expectedGeneration: string | null) => {
+        cleanupOrder.push(`teardown:${code}`);
+        tornDown.push(code);
+        return runtime.deleteRoom(code, expectedGeneration);
+      },
+    },
+    generateToken: (() => {
+      let id = 0;
+      return () => `token-${++id}`.padEnd(16, "x");
+    })(),
+    logEvent: (() => undefined) satisfies LogEvent,
+    metricsCollector: {
+      recordRoomsExpiredDeleted: (roomCount) => reclaimed.push(roomCount),
+    },
+    now: () => currentTime,
+    resolveActiveRoom: async (code) => runtime.getRoom(code),
+  });
+
+  const swept = await service.deleteExpiredRooms();
+
+  // The orphan owes runtime teardown exactly like a real deletion — its code
+  // stays unallocatable until that state is gone (#237 review) …
+  assert.deepEqual(tornDown.sort(), ["ORPHAN", "REALRM"]);
+  assert.deepEqual(acknowledgedClaims, ["ORPHAN"]);
+  assert.ok(
+    cleanupOrder.indexOf("teardown:ORPHAN") <
+      cleanupOrder.indexOf("acknowledge"),
+  );
+  // … but no room died under it, so metering it would put this counter back
+  // out of step with room creations (#254 review).
+  assert.deepEqual(reclaimed, [1]);
+  assert.deepEqual(swept, { deletedRooms: 1, orphanedIndexEntries: 1 });
+});
+
+test("room service keeps an orphan claim until runtime teardown succeeds", async () => {
+  const currentTime = 1_000;
+  const baseRoomStore = createInMemoryRoomStore({ now: () => currentTime });
+  const claim = { code: "ORPHAN", token: "claim-1" };
+  const acknowledged: string[] = [];
+  let roomReadFails = true;
+  const roomStore = {
+    ...baseRoomStore,
+    async getRoom(code: string, caller?: RoomReadCaller) {
+      if (roomReadFails) {
+        throw new Error("invalid persisted room body");
+      }
+      return baseRoomStore.getRoom(code, caller);
+    },
+    async deleteExpiredRooms() {
+      return {
+        deletedRoomCodes: [],
+        orphanedIndexCodes: [claim.code],
+        orphanedIndexClaims: [claim],
+      };
+    },
+    async acknowledgeOrphanedIndexClaims(claims: readonly (typeof claim)[]) {
+      acknowledged.push(...claims.map(({ token }) => token));
+    },
+  };
+  const runtime = createInMemoryRuntimeStore(() => currentTime);
+  let teardownFails = true;
+  let teardownAttempts = 0;
+  const service = createRoomService({
+    config: getDefaultSecurityConfig(),
+    persistence: getDefaultPersistenceConfig(),
+    roomStore,
+    activeRooms: {
+      ...runtime,
+      deleteRoom: async (code: string, expectedGeneration: string | null) => {
+        teardownAttempts += 1;
+        if (teardownFails) {
+          throw new Error("redis unavailable");
+        }
+        return runtime.deleteRoom(code, expectedGeneration);
+      },
+    },
+    generateToken: () => "token-1234567890",
+    logEvent: (() => undefined) satisfies LogEvent,
+    now: () => currentTime,
+    resolveActiveRoom: async (code) => runtime.getRoom(code),
+  });
+
+  await service.deleteExpiredRooms();
+  assert.deepEqual(acknowledged, []);
+  assert.equal(teardownAttempts, 0);
+
+  roomReadFails = false;
+  await service.deleteExpiredRooms();
+  assert.deepEqual(acknowledged, []);
+  assert.equal(teardownAttempts, 1);
+
+  teardownFails = false;
+  await service.deleteExpiredRooms();
+  assert.deepEqual(acknowledged, [claim.token]);
+  assert.equal(teardownAttempts, 2);
 });

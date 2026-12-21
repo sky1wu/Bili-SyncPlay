@@ -1,11 +1,62 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Redis } from "ioredis";
-import { createRedisRoomStore, expiryScore } from "../src/redis-room-store.js";
+import { Redis, ReplyError } from "ioredis";
+import {
+  createRedisRoomStore,
+  expiryScore,
+  type RedisRoomStoreClient,
+} from "../src/redis-room-store.js";
 
 const REDIS_URL = process.env.REDIS_URL;
 
 type Store = Awaited<ReturnType<typeof createRedisRoomStore>>;
+type Sweep = Awaited<ReturnType<Store["deleteExpiredRooms"]>>;
+
+/**
+ * A setup barrier for tests that mutate the room index through a second Redis
+ * connection. The store starts its bootstrap reconcile in the background, so
+ * constructing drift before this resolves makes the fixture race that pass.
+ */
+async function settleRoomIndexBootstrap(store: Store): Promise<void> {
+  await store.reconcileRoomIndex();
+}
+
+async function acknowledgeOrphanClaims(
+  store: Store,
+  sweep: Sweep,
+): Promise<void> {
+  assert.ok(store.acknowledgeOrphanedIndexClaims);
+  assert.ok(sweep.orphanedIndexClaims);
+  await store.acknowledgeOrphanedIndexClaims(sweep.orphanedIndexClaims);
+}
+
+function orphanClaimKeys(namespace: string): {
+  hash: string;
+  queue: string;
+} {
+  return {
+    hash: `${namespace}:room-index-orphans`,
+    queue: `${namespace}:room-index-orphans-queue`,
+  };
+}
+
+async function seedOrphanClaims(
+  redis: Redis,
+  namespace: string,
+  claims: readonly { code: string; token: string }[],
+): Promise<void> {
+  const keys = orphanClaimKeys(namespace);
+  await redis.hset(
+    keys.hash,
+    ...claims.flatMap(({ code, token }) => [code, token]),
+  );
+  const pipeline = redis.pipeline();
+  claims.forEach(({ code }, index) => {
+    pipeline.zadd(keys.queue, index + 1, code);
+  });
+  pipeline.zadd(keys.queue, claims.length, "!sequence");
+  await pipeline.exec();
+}
 
 function uniqueNamespace(label: string): string {
   return `bsp-test-${label}-${Date.now().toString(36)}-${Math.random()
@@ -21,6 +72,54 @@ async function connect(): Promise<Redis> {
   await redis.connect();
   return redis;
 }
+
+function createFakeRoomStoreRedis(
+  quit: () => Promise<unknown>,
+  commands: Partial<Pick<RedisRoomStoreClient, "get" | "zrange">> = {},
+): {
+  client: RedisRoomStoreClient;
+  disconnectCalls: () => number;
+} {
+  let disconnectCalls = 0;
+  return {
+    client: {
+      connect: async () => undefined,
+      quit,
+      disconnect: () => {
+        disconnectCalls += 1;
+      },
+      get: commands.get ?? (async () => null),
+      scan: async () => ["0", []],
+      zscan: async () => ["0", []],
+      zscore: async () => null,
+      eval: async () => null,
+      zrange: commands.zrange ?? (async () => []),
+      zrangebyscore: async () => [],
+      zcard: async () => 0,
+      zcount: async () => 0,
+      ping: async () => "PONG",
+    },
+    disconnectCalls: () => disconnectCalls,
+  };
+}
+
+test("redis room store close gives up on a Redis that never answers QUIT, and says so", async () => {
+  const redis = createFakeRoomStoreRedis(() => new Promise(() => undefined));
+  const unfinished: Array<{ quitOutcome: string; budgetMs: number }> = [];
+  const store = await createRedisRoomStore("redis://unused", {
+    redisClient: redis.client,
+    closeQuitTimeoutMs: 20,
+    onCloseUnfinished: (info) => {
+      unfinished.push(info);
+    },
+  });
+
+  const startedAt = Date.now();
+  await store.close();
+  assert.ok(Date.now() - startedAt < 1_000);
+  assert.equal(redis.disconnectCalls(), 1);
+  assert.deepEqual(unfinished, [{ quitOutcome: "timed_out", budgetMs: 20 }]);
+});
 
 function legacyRoomBody(
   code: string,
@@ -88,10 +187,17 @@ test("redis room store scores non-expiring rooms at +inf and expiring ones at th
     assert.equal(revived.ok, true);
     assert.equal(await redis.zscore(roomsKey, room.code), "inf");
 
-    await store.saveRoom({ ...room, expiresAt: 1_500, lastActiveAt: 900 });
+    if (!revived.ok) {
+      throw new Error("Expected revive to succeed.");
+    }
+    const reexpired = await store.updateRoom(room.code, revived.room.version, {
+      expiresAt: 1_500,
+      lastActiveAt: 900,
+    });
+    assert.equal(reexpired.ok, true);
     assert.equal(await redis.zscore(roomsKey, room.code), "1500");
   } finally {
-    await store.deleteRoom("SCORE1");
+    await redis.del(`${namespace}:room:SCORE1`);
     await redis.del(roomsKey);
     await redis.quit();
     await store.close();
@@ -121,7 +227,10 @@ test("redis room reaper deletes expired rooms and drops their membership", async
     });
     assert.equal(expiring.ok, true);
 
-    assert.equal((await store.deleteExpiredRooms(10)).length, 1);
+    assert.equal(
+      (await store.deleteExpiredRooms(10)).deletedRoomCodes.length,
+      1,
+    );
     assert.equal(await store.getRoom(room.code), null);
     assert.equal(await redis.zscore(roomsKey, room.code), null);
     assert.equal(await store.countRooms({ includeExpired: true }), 0);
@@ -153,11 +262,14 @@ test("redis room reaper rescores rather than deletes a room whose expiry was cle
     // it up as a candidate and must repair it instead of deleting the room.
     await redis.zadd(roomsKey, "10", room.code);
 
-    assert.equal((await store.deleteExpiredRooms(10)).length, 0);
+    assert.equal(
+      (await store.deleteExpiredRooms(10)).deletedRoomCodes.length,
+      0,
+    );
     assert.ok(await store.getRoom(room.code));
     assert.equal(await redis.zscore(roomsKey, room.code), "inf");
   } finally {
-    await store.deleteRoom("REVIVE");
+    await redis.del(`${namespace}:room:REVIVE`);
     await redis.del(roomsKey);
     await redis.quit();
     await store.close();
@@ -197,7 +309,10 @@ test("redis room store migrates a database that predates the sorted set", async 
     assert.equal(await redis.zscore(roomsKey, "OLDTWO"), "70");
     assert.equal(await store.countRooms({ includeExpired: true }), 2);
     assert.equal(await store.countRooms({ includeExpired: false }), 1);
-    assert.equal((await store.deleteExpiredRooms(100)).length, 1);
+    assert.equal(
+      (await store.deleteExpiredRooms(100)).deletedRoomCodes.length,
+      1,
+    );
   } finally {
     await redis.del(
       `${namespace}:room:OLDONE`,
@@ -287,6 +402,7 @@ test("redis room listing prunes members whose room body is gone", async (t) => {
 
   const namespace = uniqueNamespace("orphan");
   const roomsKey = `${namespace}:rooms-by-expiry`;
+  const orphanKeys = orphanClaimKeys(namespace);
   const store = await createRedisRoomStore(REDIS_URL, { namespace });
   const redis = await connect();
 
@@ -306,9 +422,115 @@ test("redis room listing prunes members whose room body is gone", async (t) => {
       [room.code],
     );
     assert.equal(await redis.zscore(roomsKey, "GHOST1"), null);
+    // Removing the member keeps listing/counting accurate, but must not consume
+    // the runtime-cleanup debt that only the reaper's caller can settle.
+    const swept = await store.deleteExpiredRooms(0);
+    assert.deepEqual(swept.orphanedIndexCodes, ["GHOST1"]);
+    assert.deepEqual(swept.deletedRoomCodes, []);
+    assert.ok(await redis.hget(orphanKeys.hash, "GHOST1"));
+    assert.ok(await redis.zscore(orphanKeys.queue, "GHOST1"));
+    await acknowledgeOrphanClaims(store, swept);
+    assert.equal(await redis.hlen(orphanKeys.hash), 0);
+    assert.equal(await redis.zscore(orphanKeys.queue, "GHOST1"), null);
   } finally {
-    await store.deleteRoom("LIVE01");
-    await redis.del(roomsKey);
+    await redis.del(`${namespace}:room:LIVE01`);
+    await redis.del(roomsKey, orphanKeys.hash, orphanKeys.queue);
+    await redis.quit();
+    await store.close();
+  }
+});
+
+test("redis room orphan prune keeps the index member when its cleanup handoff fails", async (t) => {
+  if (!REDIS_URL) {
+    t.skip("REDIS_URL is not configured.");
+    return;
+  }
+
+  const namespace = uniqueNamespace("orphanhandoff");
+  const roomsKey = `${namespace}:rooms-by-expiry`;
+  const orphanKeys = orphanClaimKeys(namespace);
+  const store = await createRedisRoomStore(REDIS_URL, { namespace });
+  const redis = await connect();
+
+  try {
+    await settleRoomIndexBootstrap(store);
+    await redis.zadd(roomsKey, "+inf", "GHOST2");
+    // HGET now raises WRONGTYPE. The handoff must be attempted before the
+    // member is removed so a later pass still has a retry trail.
+    await redis.set(orphanKeys.hash, "wrong type");
+
+    assert.deepEqual(await store.listRooms(LIST_ALL), []);
+    assert.equal(await redis.zscore(roomsKey, "GHOST2"), "inf");
+
+    // The rotating queue is equally required. Its WRONGTYPE failure must also
+    // retain the index member instead of stranding a hash-only claim.
+    await redis.del(orphanKeys.hash);
+    await redis.set(orphanKeys.queue, "wrong type");
+    assert.deepEqual(await store.listRooms(LIST_ALL), []);
+    assert.equal(await redis.zscore(roomsKey, "GHOST2"), "inf");
+
+    // Once both handoff keys are writable, the same listing retries the prune
+    // and the next reaper sweep receives the code.
+    await redis.del(orphanKeys.queue);
+    assert.deepEqual(await store.listRooms(LIST_ALL), []);
+    assert.equal(await redis.zscore(roomsKey, "GHOST2"), null);
+    const swept = await store.deleteExpiredRooms(0);
+    assert.deepEqual(swept.orphanedIndexCodes, ["GHOST2"]);
+    await acknowledgeOrphanClaims(store, swept);
+  } finally {
+    await redis.del(roomsKey, orphanKeys.hash, orphanKeys.queue);
+    await redis.quit();
+    await store.close();
+  }
+});
+
+test("redis room reaper validates the orphan handoff before deleting any room", async (t) => {
+  if (!REDIS_URL) {
+    t.skip("REDIS_URL is not configured.");
+    return;
+  }
+
+  const namespace = uniqueNamespace("reaperhandoff");
+  const roomsKey = `${namespace}:rooms-by-expiry`;
+  const orphanKeys = orphanClaimKeys(namespace);
+  const store = await createRedisRoomStore(REDIS_URL, { namespace });
+  const redis = await connect();
+
+  try {
+    await settleRoomIndexBootstrap(store);
+    const room = await store.createRoom({
+      code: "EARLY1",
+      joinToken: "join-token-123456",
+      createdAt: 1,
+    });
+    const expiring = await store.updateRoom(room.code, room.version, {
+      expiresAt: 10,
+    });
+    assert.equal(expiring.ok, true);
+    await redis.zadd(roomsKey, 20, "ZZORPH");
+    await redis.zadd(orphanKeys.queue, 0, "!sequence");
+    await redis.set(orphanKeys.hash, "wrong type");
+
+    // EARLY1 sorts before the orphan. Without a sweep-wide preflight the Lua
+    // script deletes it, then hits WRONGTYPE while staging ZZORPH; the caller
+    // receives no deletedCodes and runtime teardown loses its only trail.
+    await assert.rejects(store.deleteExpiredRooms(100), /WRONGTYPE/);
+    assert.ok(await redis.get(`${namespace}:room:EARLY1`));
+    assert.equal(await redis.zscore(roomsKey, "EARLY1"), "10");
+    assert.equal(await redis.zscore(roomsKey, "ZZORPH"), "20");
+
+    await redis.del(orphanKeys.hash);
+    const swept = await store.deleteExpiredRooms(100);
+    assert.deepEqual(swept.deletedRoomCodes, ["EARLY1"]);
+    assert.deepEqual(swept.orphanedIndexCodes, ["ZZORPH"]);
+    await acknowledgeOrphanClaims(store, swept);
+  } finally {
+    await redis.del(
+      `${namespace}:room:EARLY1`,
+      roomsKey,
+      orphanKeys.hash,
+      orphanKeys.queue,
+    );
     await redis.quit();
     await store.close();
   }
@@ -322,6 +544,7 @@ test("redis room reconcile sweeps orphans again when the reconciler drives it", 
 
   const namespace = uniqueNamespace("resweep");
   const roomsKey = `${namespace}:rooms-by-expiry`;
+  const orphanKeys = orphanClaimKeys(namespace);
   let clock = 1_000_000;
   const store = await createRedisRoomStore(REDIS_URL, {
     namespace,
@@ -349,8 +572,11 @@ test("redis room reconcile sweeps orphans again when the reconciler drives it", 
     await store.reconcileRoomIndex();
     assert.equal(await store.countRooms({ includeExpired: true }), 0);
     assert.equal(await redis.zcard(roomsKey), 0);
+    const swept = await store.deleteExpiredRooms(clock);
+    assert.deepEqual(swept.orphanedIndexCodes, ["LATEGH"]);
+    await acknowledgeOrphanClaims(store, swept);
   } finally {
-    await redis.del(roomsKey);
+    await redis.del(roomsKey, orphanKeys.hash, orphanKeys.queue);
     await redis.quit();
     await store.close();
   }
@@ -383,6 +609,233 @@ test("redis room store still reconciles once before answering the first read", a
     await redis.del(`${namespace}:room:OLDBLD`, roomsKey);
     await redis.quit();
     await store?.close();
+  }
+});
+
+test("redis room bootstrap reconcile preserves orphan codes for the next reaper sweep", async (t) => {
+  if (!REDIS_URL) {
+    t.skip("REDIS_URL is not configured.");
+    return;
+  }
+
+  const namespace = uniqueNamespace("bootstraporphan");
+  const roomsKey = `${namespace}:rooms-by-expiry`;
+  const orphanKeys = orphanClaimKeys(namespace);
+  const redis = await connect();
+
+  let reconcilerStore: Store | null = null;
+  let reaperStore: Store | null = null;
+  try {
+    // A body removed by an older build before this process starts. The
+    // constructor's background reconcile wins the race in #258 and removes
+    // the member before the reaper can see it.
+    await redis.zadd(roomsKey, "+inf", "BOOTGH");
+    reconcilerStore = await createRedisRoomStore(REDIS_URL, { namespace });
+    await settleRoomIndexBootstrap(reconcilerStore);
+
+    assert.equal(await redis.zscore(roomsKey, "BOOTGH"), null);
+    // The standalone global-admin runs this reconcile but no reaper. Close that
+    // store and let a separate room-serving process claim the shared handoff.
+    await reconcilerStore.close();
+    reconcilerStore = null;
+    reaperStore = await createRedisRoomStore(REDIS_URL, { namespace });
+    const first = await reaperStore.deleteExpiredRooms(0);
+    assert.deepEqual(first.orphanedIndexCodes, ["BOOTGH"]);
+    // Simulate the room process exiting after it received the claim but before
+    // runtime teardown settled. The shared debt must survive for the next pass.
+    await reaperStore.close();
+    reaperStore = await createRedisRoomStore(REDIS_URL, { namespace });
+    const retried = await reaperStore.deleteExpiredRooms(0);
+    assert.deepEqual(retried.orphanedIndexCodes, ["BOOTGH"]);
+    assert.deepEqual(retried.orphanedIndexClaims, first.orphanedIndexClaims);
+    await acknowledgeOrphanClaims(reaperStore, retried);
+    assert.deepEqual(
+      (await reaperStore.deleteExpiredRooms(0)).orphanedIndexCodes,
+      [],
+    );
+  } finally {
+    await redis.del(roomsKey, orphanKeys.hash, orphanKeys.queue);
+    await redis.quit();
+    await reconcilerStore?.close();
+    await reaperStore?.close();
+  }
+});
+
+test("redis room reaper bounds the shared orphan handoff and skips a reused code", async (t) => {
+  if (!REDIS_URL) {
+    t.skip("REDIS_URL is not configured.");
+    return;
+  }
+
+  const namespace = uniqueNamespace("orphanbatch");
+  const roomsKey = `${namespace}:rooms-by-expiry`;
+  const orphanKeys = orphanClaimKeys(namespace);
+  const store = await createRedisRoomStore(REDIS_URL, { namespace });
+  const redis = await connect();
+
+  try {
+    await settleRoomIndexBootstrap(store);
+    const orphanedCodes = Array.from(
+      { length: 501 },
+      (_, index) => `OR${index.toString().padStart(4, "0")}`,
+    );
+    await seedOrphanClaims(redis, namespace, [
+      ...orphanedCodes.map((code) => ({ code, token: `claim-${code}` })),
+      { code: "REUSED", token: "claim-reused" },
+    ]);
+    await store.createRoom({
+      code: "REUSED",
+      joinToken: "join-token-123456",
+      createdAt: 1,
+    });
+
+    const deliveredCodes: string[] = [];
+    for (let pass = 0; pass < 4; pass += 1) {
+      const swept = await store.deleteExpiredRooms(0);
+      assert.ok(swept.orphanedIndexCodes.length <= 500);
+      deliveredCodes.push(...swept.orphanedIndexCodes);
+      await acknowledgeOrphanClaims(store, swept);
+      if ((await redis.hlen(orphanKeys.hash)) === 0) {
+        break;
+      }
+    }
+    assert.deepEqual(deliveredCodes.sort(), orphanedCodes);
+    assert.equal(await redis.hlen(orphanKeys.hash), 0);
+    assert.equal(await redis.zcard(orphanKeys.queue), 1);
+    assert.ok(await store.getRoom("REUSED"));
+  } finally {
+    await redis.del(`${namespace}:room:REUSED`);
+    await redis.del(roomsKey, orphanKeys.hash, orphanKeys.queue);
+    await redis.quit();
+    await store.close();
+  }
+});
+
+test("redis room reaper keeps orphan claims behind corrupt room bodies", async (t) => {
+  if (!REDIS_URL) {
+    t.skip("REDIS_URL is not configured.");
+    return;
+  }
+
+  const namespace = uniqueNamespace("orphanbadbody");
+  const orphanKeys = orphanClaimKeys(namespace);
+  const store = await createRedisRoomStore(REDIS_URL, { namespace });
+  const redis = await connect();
+
+  try {
+    await settleRoomIndexBootstrap(store);
+    await seedOrphanClaims(redis, namespace, [
+      { code: "BADTYP", token: "claim-wrong-type" },
+      { code: "BADJSN", token: "claim-invalid-json" },
+      { code: "BADSHAPE", token: "claim-invalid-shape" },
+      { code: "REUSED", token: "claim-reused" },
+    ]);
+    await redis.hset(`${namespace}:room:BADTYP`, "field", "value");
+    await redis.set(`${namespace}:room:BADJSN`, "{not valid json");
+    await redis.set(
+      `${namespace}:room:BADSHAPE`,
+      legacyRoomBody("BADSHAPE", { joinToken: 123 }),
+    );
+    await store.createRoom({
+      code: "REUSED",
+      joinToken: "join-token-123456",
+      createdAt: 1,
+    });
+
+    // Only a usable persisted room proves the code was recycled. Corruption
+    // must keep rotating the debt until the bad body is repaired or removed.
+    const blocked = await store.deleteExpiredRooms(0);
+    assert.deepEqual(blocked.orphanedIndexCodes, []);
+    assert.equal(
+      await redis.hget(orphanKeys.hash, "BADTYP"),
+      "claim-wrong-type",
+    );
+    assert.equal(
+      await redis.hget(orphanKeys.hash, "BADJSN"),
+      "claim-invalid-json",
+    );
+    assert.equal(
+      await redis.hget(orphanKeys.hash, "BADSHAPE"),
+      "claim-invalid-shape",
+    );
+    assert.equal(await redis.hget(orphanKeys.hash, "REUSED"), null);
+
+    await redis.del(
+      `${namespace}:room:BADTYP`,
+      `${namespace}:room:BADJSN`,
+      `${namespace}:room:BADSHAPE`,
+    );
+    const released = await store.deleteExpiredRooms(0);
+    assert.deepEqual(released.orphanedIndexCodes.sort(), [
+      "BADJSN",
+      "BADSHAPE",
+      "BADTYP",
+    ]);
+    await acknowledgeOrphanClaims(store, released);
+    assert.equal(await redis.hlen(orphanKeys.hash), 0);
+  } finally {
+    await redis.del(`${namespace}:room:REUSED`);
+    await redis.del(
+      `${namespace}:room:BADTYP`,
+      `${namespace}:room:BADJSN`,
+      `${namespace}:room:BADSHAPE`,
+      orphanKeys.hash,
+      orphanKeys.queue,
+    );
+    await redis.quit();
+    await store.close();
+  }
+});
+
+test("redis room orphan acknowledgement cannot consume a newer claim", async (t) => {
+  if (!REDIS_URL) {
+    t.skip("REDIS_URL is not configured.");
+    return;
+  }
+
+  const namespace = uniqueNamespace("orphanack");
+  const orphanKeys = orphanClaimKeys(namespace);
+  const store = await createRedisRoomStore(REDIS_URL, { namespace });
+  const acknowledgeOrphanedIndexClaims = store.acknowledgeOrphanedIndexClaims;
+  assert.ok(acknowledgeOrphanedIndexClaims);
+  const redis = await connect();
+
+  try {
+    await settleRoomIndexBootstrap(store);
+    await seedOrphanClaims(redis, namespace, [
+      { code: "RECYC1", token: "new-claim" },
+    ]);
+
+    // A previous process can finish late after the code was reused and became
+    // orphaned again. Its old token must not erase the new occurrence's debt.
+    await acknowledgeOrphanedIndexClaims([
+      { code: "RECYC1", token: "old-claim" },
+    ]);
+    assert.equal(await redis.hget(orphanKeys.hash, "RECYC1"), "new-claim");
+    assert.ok(await redis.zscore(orphanKeys.queue, "RECYC1"));
+
+    // A bad queue must be rejected before HDEL. Lua errors do not roll writes
+    // back, so checking it after removing the hash entry would consume the
+    // claim even though acknowledgement itself failed.
+    await redis.del(orphanKeys.queue);
+    await redis.set(orphanKeys.queue, "wrong type");
+    await assert.rejects(
+      acknowledgeOrphanedIndexClaims([{ code: "RECYC1", token: "new-claim" }]),
+      /WRONGTYPE/,
+    );
+    assert.equal(await redis.hget(orphanKeys.hash, "RECYC1"), "new-claim");
+
+    await redis.del(orphanKeys.queue);
+    await redis.zadd(orphanKeys.queue, 1, "RECYC1");
+    await acknowledgeOrphanedIndexClaims([
+      { code: "RECYC1", token: "new-claim" },
+    ]);
+    assert.equal(await redis.hget(orphanKeys.hash, "RECYC1"), null);
+    assert.equal(await redis.zscore(orphanKeys.queue, "RECYC1"), null);
+  } finally {
+    await redis.del(orphanKeys.hash, orphanKeys.queue);
+    await redis.quit();
+    await store.close();
   }
 });
 
@@ -428,8 +881,8 @@ test("redis room listing sorts by createdAt without a keyspace scan", async (t) 
       ["OLDER1", "NEWER1"],
     );
   } finally {
-    await store.deleteRoom("OLDER1");
-    await store.deleteRoom("NEWER1");
+    await redis.del(`${namespace}:room:OLDER1`);
+    await redis.del(`${namespace}:room:NEWER1`);
     await redis.del(`${namespace}:rooms-by-expiry`);
     await redis.quit();
     await store.close();
@@ -481,8 +934,47 @@ test("redis room update applies the patch, bumps version, and rejects stale writ
       throw new Error("Expected update of a missing room to be rejected.");
     }
     assert.equal(missing.reason, "not_found");
+
+    // Pinned to the instance: a code that changed hands is reported as absent,
+    // and the version cannot say so on its own because a replacement starts at
+    // 0 (#277 review). Checked in the same read the CAS guards on.
+    assert.equal(await store.deleteRoom(updated.room), "deleted");
+    const replacement = await store.createRoom({
+      code: "CASRM1",
+      joinToken: "join-token-other0",
+      createdAt: 2,
+    });
+    assert.deepEqual(
+      await store.updateRoom(
+        room.code,
+        { joinToken: room.joinToken },
+        { expiresAt: 900 },
+      ),
+      { ok: false, reason: "not_found" },
+    );
+    assert.equal((await store.getRoom("CASRM1"))?.expiresAt, null);
+    const pinned = await store.updateRoom(
+      replacement.code,
+      { joinToken: replacement.joinToken },
+      { expiresAt: 900 },
+    );
+    assert.equal(pinned.ok, true);
+
+    // Pinned to BOTH, for a caller whose write may reach Redis long after it
+    // read: the same instance, but moved on since (#277 review).
+    assert.deepEqual(
+      await store.updateRoom(
+        replacement.code,
+        {
+          joinToken: replacement.joinToken,
+          version: replacement.version,
+        },
+        { expiresAt: 901 },
+      ),
+      { ok: false, reason: "version_conflict" },
+    );
   } finally {
-    await store.deleteRoom("CASRM1");
+    await redis.del(`${namespace}:room:CASRM1`);
     await redis.del(`${namespace}:rooms-by-expiry`);
     await redis.quit();
     await store.close();
@@ -526,7 +1018,7 @@ test("redis room update preserves playback number precision", async (t) => {
 
     assert.deepEqual((await store.getRoom(room.code))?.playback, playback);
   } finally {
-    await store.deleteRoom("PRECIS");
+    await redis.del(`${namespace}:room:PRECIS`);
     await redis.del(`${namespace}:rooms-by-expiry`);
     await redis.quit();
     await store.close();
@@ -571,7 +1063,7 @@ test("redis room create leaves the winner untouched when a code collides", async
     );
     assert.equal(await redis.zscore(roomsKey, "COLLID"), "5000");
   } finally {
-    await store.deleteRoom("COLLID");
+    await redis.del(`${namespace}:room:COLLID`);
     await redis.del(roomsKey);
     await redis.quit();
     await store.close();
@@ -640,58 +1132,10 @@ test("redis room count answers every filter from the sorted set alone", async (t
     });
     assert.equal(listed.length, 2);
   } finally {
-    await store.deleteRoom("LIVEAA");
-    await store.deleteRoom("GONEBB");
-    await store.deleteRoom("LATERC");
+    await redis.del(`${namespace}:room:LIVEAA`);
+    await redis.del(`${namespace}:room:GONEBB`);
+    await redis.del(`${namespace}:room:LATERC`);
     await redis.del(`${namespace}:rooms-by-expiry`);
-    await redis.quit();
-    await store.close();
-  }
-});
-
-test("redis room save rolls the room body back when indexing fails", async (t) => {
-  if (!REDIS_URL) {
-    t.skip("REDIS_URL is not configured.");
-    return;
-  }
-
-  const namespace = uniqueNamespace("saveroll");
-  const roomsKey = `${namespace}:rooms-by-expiry`;
-  const store = await createRedisRoomStore(REDIS_URL, { namespace });
-  const redis = await connect();
-
-  try {
-    const room = await store.createRoom({
-      code: "SAVERB",
-      joinToken: "join-token-123456",
-      createdAt: 1,
-    });
-    const before = await store.getRoom(room.code);
-    assert.ok(before);
-
-    // Wrong type for the set key: the body is written first and the ZADD then
-    // fails. Reporting the failure is not enough — the caller believes nothing
-    // was saved, so the body must still hold its previous state, or the index
-    // would carry a score for a room state that never took effect.
-    await redis.del(roomsKey);
-    await redis.set(roomsKey, "not-a-sorted-set");
-
-    await assert.rejects(() =>
-      store.saveRoom({ ...before, expiresAt: 500, lastActiveAt: 400 }),
-    );
-    assert.deepEqual(await store.getRoom(room.code), before);
-
-    // A save that would have created the body must leave none behind.
-    await assert.rejects(() =>
-      store.saveRoom({ ...before, code: "SAVENW", expiresAt: 600 }),
-    );
-    assert.equal(await redis.exists(`${namespace}:room:SAVENW`), 0);
-  } finally {
-    await redis.del(
-      `${namespace}:room:SAVERB`,
-      `${namespace}:room:SAVENW`,
-      roomsKey,
-    );
     await redis.quit();
     await store.close();
   }
@@ -719,7 +1163,10 @@ test("redis room reaper waits for the migration pass before its first sweep", as
     );
 
     store = await createRedisRoomStore(REDIS_URL, { namespace });
-    assert.equal((await store.deleteExpiredRooms(100)).length, 1);
+    assert.equal(
+      (await store.deleteExpiredRooms(100)).deletedRoomCodes.length,
+      1,
+    );
     assert.equal(await redis.exists(`${namespace}:room:NOREAD`), 0);
     assert.equal(await redis.zscore(roomsKey, "NOREAD"), null);
   } finally {
@@ -747,7 +1194,10 @@ test("redis room reaper does not reconcile again after the migration pass", asyn
       now: () => clock,
     });
     // Settle the migration pass first, so what follows can only be a later one.
-    assert.equal((await store.deleteExpiredRooms(100)).length, 0);
+    assert.equal(
+      (await store.deleteExpiredRooms(100)).deletedRoomCodes.length,
+      0,
+    );
 
     // Written straight to Redis afterwards, exactly as a node on an older
     // build would: expired, but with no membership for the reaper's range
@@ -762,12 +1212,18 @@ test("redis room reaper does not reconcile again after the migration pass", asyn
     // Well past the interval the pass used to be re-triggered on, so a tick
     // that still reconciled would be free to do so here.
     clock += 900_000 * 4;
-    assert.equal((await store.deleteExpiredRooms(100)).length, 0);
+    assert.equal(
+      (await store.deleteExpiredRooms(100)).deletedRoomCodes.length,
+      0,
+    );
     assert.equal(await redis.exists(`${namespace}:room:LATEBD`), 1);
 
     // The reconciler's timer is what collects it, one tick later.
     await store.reconcileRoomIndex();
-    assert.equal((await store.deleteExpiredRooms(100)).length, 1);
+    assert.equal(
+      (await store.deleteExpiredRooms(100)).deletedRoomCodes.length,
+      1,
+    );
     assert.equal(await redis.exists(`${namespace}:room:LATEBD`), 0);
   } finally {
     await redis.del(`${namespace}:room:LATEBD`, roomsKey);
@@ -815,7 +1271,7 @@ test("redis room expiry score matches exactly what ZSCORE reads back", async (t)
       expiryScore(expiring.room),
     );
   } finally {
-    await store.deleteRoom("FMTCHK");
+    await redis.del(`${namespace}:room:FMTCHK`);
     await redis.del(roomsKey);
     await redis.quit();
     await store.close();
@@ -849,7 +1305,10 @@ test("redis room store keeps working when one room body is corrupt", async (t) =
       rooms.map((listed) => listed.code),
       ["GOODEX"],
     );
-    assert.equal((await store.deleteExpiredRooms(100)).length, 1);
+    assert.equal(
+      (await store.deleteExpiredRooms(100)).deletedRoomCodes.length,
+      1,
+    );
     assert.equal(await redis.exists(`${namespace}:room:GOODEX`), 0);
 
     // The corrupt body is left alone rather than silently dropped.
@@ -934,7 +1393,10 @@ test("redis room store skips bodies whose fields are the wrong shape", async (t)
       rooms.map((listed) => listed.code),
       ["GOODEX"],
     );
-    assert.equal((await store.deleteExpiredRooms(100)).length, 1);
+    assert.equal(
+      (await store.deleteExpiredRooms(100)).deletedRoomCodes.length,
+      1,
+    );
     assert.equal(await redis.exists(`${namespace}:room:GOODEX`), 0);
 
     // The unusable bodies are left alone, not silently destroyed.
@@ -949,6 +1411,43 @@ test("redis room store skips bodies whose fields are the wrong shape", async (t)
     );
     await redis.quit();
     await store?.close();
+  }
+});
+
+test("redis room point reads reject parseable bodies that are not this room", async (t) => {
+  if (!REDIS_URL) {
+    t.skip("REDIS_URL is not configured.");
+    return;
+  }
+
+  const namespace = uniqueNamespace("pointvalidation");
+  const store = await createRedisRoomStore(REDIS_URL, { namespace });
+  const redis = await connect();
+  const key = `${namespace}:room:BADONE`;
+
+  try {
+    await settleRoomIndexBootstrap(store);
+    await redis.set(key, "{}");
+    await assert.rejects(
+      store.getRoom("BADONE"),
+      /Room BADONE contains an invalid room body/,
+    );
+
+    await redis.set(key, legacyRoomBody("BADONE", { joinToken: 123 }));
+    await assert.rejects(
+      store.getRoom("BADONE"),
+      /Room BADONE contains an invalid room body/,
+    );
+
+    await redis.set(key, legacyRoomBody("OTHER1"));
+    await assert.rejects(
+      store.getRoom("BADONE"),
+      /Room BADONE contains an invalid room body/,
+    );
+  } finally {
+    await redis.del(key);
+    await redis.quit();
+    await store.close();
   }
 });
 
@@ -987,7 +1486,10 @@ test("redis room reaper survives a body corrupted into a JSON scalar", async (t)
     );
     await redis.zadd(roomsKey, "20", "VICTIM");
 
-    assert.equal((await store.deleteExpiredRooms(100)).length, 1);
+    assert.equal(
+      (await store.deleteExpiredRooms(100)).deletedRoomCodes.length,
+      1,
+    );
     assert.equal(await redis.exists(`${namespace}:room:VICTIM`), 0);
     // The scalar body is left alone rather than deleted on a guess.
     assert.equal(await redis.exists(`${namespace}:room:SCALAR`), 1);
@@ -1010,6 +1512,7 @@ test("redis room count and listing agree about an unreadable room body", async (
 
   const namespace = uniqueNamespace("quarantine");
   const roomsKey = `${namespace}:rooms-by-expiry`;
+  const orphanKeys = orphanClaimKeys(namespace);
   let clock = 1_000_000;
   const store = await createRedisRoomStore(REDIS_URL, {
     namespace,
@@ -1042,17 +1545,32 @@ test("redis room count and listing agree about an unreadable room body", async (
     );
     assert.equal(await store.countRooms({ includeExpired: true }), 1);
     assert.equal(await redis.zscore(roomsKey, "ROTTEN"), null);
+    assert.ok(await redis.hget(orphanKeys.hash, "ROTTEN"));
+    assert.ok(await redis.zscore(orphanKeys.queue, "ROTTEN"));
 
     // The body is kept: it cannot be interpreted, so deleting it would be a
-    // guess. It also must not creep back into the set on the next reconcile.
+    // guess. Its deferred claim must not run while that bad body still exists.
     assert.equal(await redis.exists(`${namespace}:room:ROTTEN`), 1);
+    assert.deepEqual(
+      (await store.deleteExpiredRooms(clock)).orphanedIndexCodes,
+      [],
+    );
     clock += 900_000;
     assert.equal(await store.countRooms({ includeExpired: true }), 1);
+
+    // Once an operator removes the corrupt body, the deferred claim becomes
+    // deliverable even though quarantine already removed the main index.
+    await redis.del(`${namespace}:room:ROTTEN`);
+    const released = await store.deleteExpiredRooms(clock);
+    assert.deepEqual(released.orphanedIndexCodes, ["ROTTEN"]);
+    await acknowledgeOrphanClaims(store, released);
   } finally {
     await redis.del(
       `${namespace}:room:STAYOK`,
       `${namespace}:room:ROTTEN`,
       roomsKey,
+      orphanKeys.hash,
+      orphanKeys.queue,
     );
     await redis.quit();
     await store.close();
@@ -1067,6 +1585,7 @@ test("redis room store isolates a room key of the wrong type", async (t) => {
 
   const namespace = uniqueNamespace("wrongtype");
   const roomsKey = `${namespace}:rooms-by-expiry`;
+  const orphanKeys = orphanClaimKeys(namespace);
   const store = await createRedisRoomStore(REDIS_URL, { namespace });
   const redis = await connect();
 
@@ -1108,18 +1627,28 @@ test("redis room store isolates a room key of the wrong type", async (t) => {
     ]);
     assert.equal(await store.countRooms({ includeExpired: true }), 2);
     assert.equal(await redis.zscore(roomsKey, doomed.code), null);
+    assert.ok(await redis.hget(orphanKeys.hash, doomed.code));
 
     // The genuinely expired room is still collected.
-    assert.equal((await store.deleteExpiredRooms(100)).length, 1);
+    const blocked = await store.deleteExpiredRooms(100);
+    assert.equal(blocked.deletedRoomCodes.length, 1);
+    assert.deepEqual(blocked.orphanedIndexCodes, []);
     assert.equal(await redis.exists(`${namespace}:room:EXPIRE`), 0);
     // The wrong-type key itself is left alone rather than destroyed.
     assert.equal(await redis.exists(`${namespace}:room:WRONGT`), 1);
+
+    await redis.del(`${namespace}:room:WRONGT`);
+    const released = await store.deleteExpiredRooms(100);
+    assert.deepEqual(released.orphanedIndexCodes, ["WRONGT"]);
+    await acknowledgeOrphanClaims(store, released);
   } finally {
     await redis.del(
       `${namespace}:room:OKROOM`,
       `${namespace}:room:WRONGT`,
       `${namespace}:room:EXPIRE`,
       roomsKey,
+      orphanKeys.hash,
+      orphanKeys.queue,
     );
     await redis.quit();
     await store.close();
@@ -1134,6 +1663,7 @@ test("redis room reaper survives a candidate whose key turns the wrong type", as
 
   const namespace = uniqueNamespace("reapwrong");
   const roomsKey = `${namespace}:rooms-by-expiry`;
+  const orphanKeys = orphanClaimKeys(namespace);
   const store = await createRedisRoomStore(REDIS_URL, { namespace });
   const redis = await connect();
 
@@ -1162,22 +1692,32 @@ test("redis room reaper survives a candidate whose key turns the wrong type", as
     // Settle the reconcile first, then corrupt the key inside the cooldown
     // window: the member is still a reaper candidate, so the Lua script is
     // what has to survive the WRONGTYPE — nothing quarantined it beforehand.
-    await store.countRooms({ includeExpired: true });
+    await settleRoomIndexBootstrap(store);
     await redis.del(`${namespace}:room:${doomed.code}`);
     await redis.hset(`${namespace}:room:${doomed.code}`, "field", "value");
     assert.notEqual(await redis.zscore(roomsKey, doomed.code), null);
 
     // Without the guard the script raises on the first candidate and the room
     // ordered after it is never collected.
-    assert.equal((await store.deleteExpiredRooms(100)).length, 1);
+    const blocked = await store.deleteExpiredRooms(100);
+    assert.equal(blocked.deletedRoomCodes.length, 1);
+    assert.deepEqual(blocked.orphanedIndexCodes, []);
     assert.equal(await redis.exists(`${namespace}:room:REAPME`), 0);
     assert.equal(await redis.zscore(roomsKey, doomed.code), null);
     assert.equal(await redis.exists(`${namespace}:room:BADKEY`), 1);
+    assert.ok(await redis.hget(orphanKeys.hash, doomed.code));
+
+    await redis.del(`${namespace}:room:BADKEY`);
+    const released = await store.deleteExpiredRooms(100);
+    assert.deepEqual(released.orphanedIndexCodes, ["BADKEY"]);
+    await acknowledgeOrphanClaims(store, released);
   } finally {
     await redis.del(
       `${namespace}:room:BADKEY`,
       `${namespace}:room:REAPME`,
       roomsKey,
+      orphanKeys.hash,
+      orphanKeys.queue,
     );
     await redis.quit();
     await store.close();
@@ -1192,10 +1732,12 @@ test("redis room store reports codes whose index entry outlived the room body", 
 
   const namespace = uniqueNamespace("nobody");
   const roomsKey = `${namespace}:rooms-by-expiry`;
+  const orphanKeys = orphanClaimKeys(namespace);
   const store = await createRedisRoomStore(REDIS_URL, { namespace });
   const redis = await connect();
 
   try {
+    await settleRoomIndexBootstrap(store);
     const room = await store.createRoom({
       code: "NOBODY",
       joinToken: "join-token-123456",
@@ -1213,10 +1755,418 @@ test("redis room store reports codes whose index entry outlived the room body", 
     // Reporting it is what gets its runtime state collected. Staying silent
     // stranded that state, and since a code is only handed out once nothing
     // remains under it, the code stopped being allocatable altogether.
-    assert.deepEqual(await store.deleteExpiredRooms(10), ["NOBODY"]);
+    const swept = await store.deleteExpiredRooms(10);
+    // Reported, so its runtime state still gets collected — but apart from the
+    // real deletions: no room died here, and metering it as one would inflate
+    // reclamations with manual cleanups and corruption (#254 review).
+    assert.deepEqual(swept.orphanedIndexCodes, ["NOBODY"]);
+    assert.deepEqual(swept.deletedRoomCodes, []);
     assert.equal(await redis.zscore(roomsKey, "NOBODY"), null);
+    await acknowledgeOrphanClaims(store, swept);
+  } finally {
+    await redis.del(roomsKey, orphanKeys.hash, orphanKeys.queue);
+    await redis.quit();
+    await store.close();
+  }
+});
+
+test("redis room store reports which delete removed the room and still drops the index entry", async (t) => {
+  if (!REDIS_URL) {
+    t.skip("REDIS_URL is not configured.");
+    return;
+  }
+
+  const namespace = uniqueNamespace("delone");
+  const roomsKey = `${namespace}:rooms-by-expiry`;
+  const store = await createRedisRoomStore(REDIS_URL, { namespace });
+  const redis = await connect();
+
+  try {
+    const room = await store.createRoom({
+      code: "DELONE",
+      joinToken: "join-token-123456",
+      createdAt: 1,
+    });
+    assert.equal(await redis.zscore(roomsKey, room.code), "inf");
+
+    // The delete is idempotent, so both a losing concurrent reader and the
+    // reaper can arrive after the room is already gone. Only the call that
+    // actually removed the body may be counted as reclaiming a room.
+    assert.equal(await store.deleteRoom(room), "deleted");
+    assert.equal(await store.deleteRoom(room), "already_deleted");
+    assert.equal(await store.getRoom(room.code), null);
+    assert.equal(await redis.zscore(roomsKey, room.code), null);
+
+    // An index entry whose body is already gone must still be dropped, and must
+    // not be reported as a room this call reclaimed.
+    await redis.zadd(roomsKey, "inf", "DELTWO");
+    assert.equal(
+      await store.deleteRoom({ ...room, code: "DELTWO" }),
+      "already_deleted",
+    );
+    assert.equal(await redis.zscore(roomsKey, "DELTWO"), null);
   } finally {
     await redis.del(roomsKey);
+    await redis.quit();
+    await store.close();
+  }
+});
+
+test("a room delete decided against one instance leaves its successor alone", async (t) => {
+  if (!REDIS_URL) {
+    t.skip("REDIS_URL is not configured.");
+    return;
+  }
+
+  const namespace = uniqueNamespace("delrecycle");
+  const roomsKey = `${namespace}:rooms-by-expiry`;
+  const store = await createRedisRoomStore(REDIS_URL, { namespace });
+  const redis = await connect();
+
+  try {
+    const first = await store.createRoom({
+      code: "DELREC",
+      joinToken: "join-token-first0",
+      createdAt: 1,
+    });
+    // The caller stops waiting for its delete. Before that command reaches
+    // Redis the room is gone anyway and the code is handed to a new room whose
+    // owner has already been told their creation succeeded.
+    assert.equal(await store.deleteRoom(first), "deleted");
+    const second = await store.createRoom({
+      code: "DELREC",
+      joinToken: "join-token-second",
+      createdAt: 2,
+    });
+
+    // Now the abandoned delete lands. Unguarded, it took whichever room held
+    // the code (#277).
+    assert.equal(await store.deleteRoom(first), "superseded");
+    assert.equal((await store.getRoom("DELREC"))?.joinToken, second.joinToken);
+    assert.equal(await redis.zscore(roomsKey, "DELREC"), "inf");
+  } finally {
+    await redis.del(`${namespace}:room:DELREC`);
+    await redis.del(roomsKey);
+    await redis.quit();
+    await store.close();
+  }
+});
+
+test("a room delete survives the changes an admin close itself causes", async (t) => {
+  if (!REDIS_URL) {
+    t.skip("REDIS_URL is not configured.");
+    return;
+  }
+
+  // The guard names the INSTANCE, not the bytes. An admin close disconnects
+  // every member first and their leaves rewrite the record, so a guard that
+  // compared the whole body would decline the action that caused the change —
+  // and the caller would then skip the runtime teardown and the `room_deleted`
+  // broadcast while reporting success (#277 review).
+  const namespace = uniqueNamespace("delchange");
+  const roomsKey = `${namespace}:rooms-by-expiry`;
+  const store = await createRedisRoomStore(REDIS_URL, { namespace });
+  const redis = await connect();
+
+  try {
+    const target = await store.createRoom({
+      code: "DELCHG",
+      joinToken: "join-token-123456",
+      createdAt: 1,
+    });
+    const leaveWrite = await store.updateRoom(target.code, target.version, {
+      lastActiveAt: 2_000,
+      expiresAt: 9_000,
+    });
+    assert.equal(leaveWrite.ok, true);
+
+    assert.equal(await store.deleteRoom(target), "deleted");
+    assert.equal(await store.getRoom("DELCHG"), null);
+    assert.equal(await redis.zscore(roomsKey, "DELCHG"), null);
+  } finally {
+    await redis.del(`${namespace}:room:DELCHG`, roomsKey);
+    await redis.quit();
+    await store.close();
+  }
+});
+
+test("a room delete leaves a body it cannot read to the quarantine", async (t) => {
+  if (!REDIS_URL) {
+    t.skip("REDIS_URL is not configured.");
+    return;
+  }
+
+  const namespace = uniqueNamespace("delunreadable");
+  const roomKey = `${namespace}:room:DELBAD`;
+  const roomsKey = `${namespace}:rooms-by-expiry`;
+  const store = await createRedisRoomStore(REDIS_URL, { namespace });
+  const redis = await connect();
+
+  try {
+    const target = await store.createRoom({
+      code: "DELBAD",
+      joinToken: "join-token-123456",
+      createdAt: 1,
+    });
+    await redis.set(roomKey, "{not json");
+
+    // Judging is impossible, so deleting would be a guess made on a request
+    // path. The sweep's quarantine owns this case.
+    assert.equal(await store.deleteRoom(target), "superseded");
+    assert.equal(await store.deleteExpiredRoom("DELBAD", 9_000), "superseded");
+    assert.equal(await redis.get(roomKey), "{not json");
+  } finally {
+    await redis.del(roomKey, roomsKey);
+    await redis.quit();
+    await store.close();
+  }
+});
+
+test("an expired-room delete declines once the room stops being expired", async (t) => {
+  if (!REDIS_URL) {
+    t.skip("REDIS_URL is not configured.");
+    return;
+  }
+
+  const namespace = uniqueNamespace("delrevive");
+  const roomsKey = `${namespace}:rooms-by-expiry`;
+  const store = await createRedisRoomStore(REDIS_URL, { namespace });
+  const redis = await connect();
+
+  try {
+    const room = await store.createRoom({
+      code: "DELREV",
+      joinToken: "join-token-123456",
+      createdAt: 1,
+    });
+    const expired = await store.updateRoom(room.code, room.version, {
+      expiresAt: 500,
+      lastActiveAt: 400,
+    });
+    assert.equal(expired.ok, true);
+    if (!expired.ok) {
+      throw new Error("Expected the expiry write to succeed.");
+    }
+
+    // A reader takes that expired snapshot. Before its delete runs, a node that
+    // still has members there clears the expiry — the case the leave path is
+    // already known to produce (#235 review).
+    const revived = await store.updateRoom(room.code, expired.room.version, {
+      expiresAt: null,
+      lastActiveAt: 900,
+    });
+    assert.equal(revived.ok, true);
+
+    // Judged from a fresh read inside the guarded write, so the snapshot that
+    // said "expired" cannot collect a room that came back to life.
+    assert.equal(await store.deleteExpiredRoom("DELREV", 1_000), "superseded");
+    assert.ok(await store.getRoom("DELREV"));
+    assert.equal(await redis.zscore(roomsKey, "DELREV"), "inf");
+
+    // Still expired, so it is still collectable.
+    const reexpired = await store.updateRoom(
+      "DELREV",
+      revived.ok ? revived.room.version : 0,
+      {
+        expiresAt: 900,
+        lastActiveAt: 900,
+      },
+    );
+    assert.equal(reexpired.ok, true);
+    assert.equal(await store.deleteExpiredRoom("DELREV", 1_000), "deleted");
+    assert.equal(await store.getRoom("DELREV"), null);
+    assert.equal(await redis.zscore(roomsKey, "DELREV"), null);
+  } finally {
+    await redis.del(`${namespace}:room:DELREV`);
+    await redis.del(roomsKey);
+    await redis.quit();
+    await store.close();
+  }
+});
+
+test("a stalled GET is an unknown room body, not an absent one", async () => {
+  // The listing reads every indexed room's body, and `readRoomBody` used to
+  // answer null for ANY failure. That is right for a WRONGTYPE reply — it is a
+  // fact about one key, and one bad key must not reject a whole batch — and
+  // wrong for everything else, because a connection that stopped answering
+  // fails every key in the batch at once. Answering "no body" there empties the
+  // admin room list of live rooms and points the orphan prune at their index
+  // members, which is the unknown-as-absent mistake `room-service` refuses to
+  // make on this very store. Reachable since #271 gave this client a
+  // `commandTimeout`; before that the batch hung instead (#271 review).
+  const evals: string[] = [];
+  const redis = createFakeRoomStoreRedis(async () => "OK", {
+    zrange: async () => ["ABC123"],
+    get: async () => {
+      throw new Error("Command timed out");
+    },
+  });
+  redis.client.eval = async (script: string) => {
+    evals.push(script);
+    return 0;
+  };
+  const store = await createRedisRoomStore("redis://unused", {
+    redisClient: redis.client,
+  });
+
+  try {
+    await assert.rejects(
+      store.listRooms({
+        page: 1,
+        pageSize: 10,
+        sortBy: "createdAt",
+        sortOrder: "desc",
+      }),
+    );
+    // And nothing was pruned or quarantined on the strength of an answer the
+    // store never got.
+    assert.deepEqual(evals, []);
+  } finally {
+    await store.close();
+  }
+});
+
+test("a non-WRONGTYPE Redis reply is a dependency failure, not an unreadable key", async () => {
+  const evals: string[] = [];
+  const redis = createFakeRoomStoreRedis(async () => "OK", {
+    zrange: async () => ["ABC123"],
+    get: async () => {
+      throw new ReplyError(
+        "NOPERM this user has no permissions to run the 'get' command",
+      );
+    },
+  });
+  redis.client.eval = async (script: string) => {
+    evals.push(script);
+    return 0;
+  };
+  const store = await createRedisRoomStore("redis://unused", {
+    redisClient: redis.client,
+  });
+
+  try {
+    await assert.rejects(
+      store.listRooms({
+        page: 1,
+        pageSize: 10,
+        sortBy: "createdAt",
+        sortOrder: "desc",
+      }),
+      /NOPERM/,
+    );
+    assert.deepEqual(evals, []);
+  } finally {
+    await store.close();
+  }
+});
+
+test("a WRONGTYPE reply is still one unreadable key, not a dependency outage", async () => {
+  // The discriminating half. A reply IS evidence about the key, so the batch
+  // survives it and the index repair still runs — which is the behaviour the
+  // fix above must not have taken away.
+  const evals: string[] = [];
+  const redis = createFakeRoomStoreRedis(async () => "OK", {
+    zrange: async () => ["ABC123"],
+    get: async () => {
+      throw new ReplyError(
+        "WRONGTYPE Operation against a key holding the wrong kind of value",
+      );
+    },
+  });
+  redis.client.eval = async (script: string) => {
+    evals.push(script);
+    return 0;
+  };
+  const store = await createRedisRoomStore("redis://unused", {
+    redisClient: redis.client,
+  });
+
+  try {
+    assert.deepEqual(
+      await store.listRooms({
+        page: 1,
+        pageSize: 10,
+        sortBy: "createdAt",
+        sortOrder: "desc",
+      }),
+      [],
+    );
+    // Whether that is the orphan prune, the quarantine, or both is the repair
+    // path's business; what this pins is that the batch reached it at all.
+    assert.ok(evals.length > 0);
+  } finally {
+    await store.close();
+  }
+});
+
+test("redis room store keeps the announcement with a Redis-side lifetime (#325)", async (t) => {
+  if (!REDIS_URL) {
+    t.skip("REDIS_URL is not configured.");
+    return;
+  }
+
+  const namespace = uniqueNamespace("announcement");
+  const key = `${namespace}:announcement`;
+  const store = await createRedisRoomStore(REDIS_URL, { namespace });
+  const redis = await connect();
+  const announcement = {
+    id: "announcement-1",
+    level: "warning" as const,
+    message: "今晚 04:30 维护",
+    scheduledAt: 1_792_900_000_000,
+    publishedAt: 1_792_800_000_000,
+  };
+
+  try {
+    assert.equal(await store.getAnnouncement(), null);
+
+    await store.setAnnouncement(announcement, 60_000);
+    // The lifetime is a TTL on the key: Redis expires it on its own clock, and
+    // nothing compares a stored timestamp with another machine's.
+    const ttl = await redis.pttl(key);
+    assert.ok(ttl > 55_000 && ttl <= 60_000, `pttl ${ttl}`);
+
+    for (const caller of ["request", "maintenance_pass"] as const) {
+      const snapshot = await store.getAnnouncement(caller);
+      assert.deepEqual(snapshot?.announcement, announcement);
+      assert.ok(
+        snapshot !== null &&
+          snapshot.remainingMs > 55_000 &&
+          snapshot.remainingMs <= 60_000,
+      );
+    }
+
+    // A replacement takes the new lifetime, not the old one's remainder.
+    await store.setAnnouncement(
+      { ...announcement, id: "announcement-2" },
+      5_000,
+    );
+    const replaced = await store.getAnnouncement();
+    assert.equal(replaced?.announcement.id, "announcement-2");
+    assert.ok(replaced !== null && replaced.remainingMs <= 5_000);
+
+    await store.clearAnnouncement();
+    assert.equal(await redis.exists(key), 0);
+    assert.equal(await store.getAnnouncement(), null);
+
+    // Neither a body without a lifetime nor one no receiver would accept is
+    // read back as an announcement.
+    await redis.set(key, JSON.stringify(announcement));
+    assert.equal(await store.getAnnouncement(), null);
+    await redis.set(
+      key,
+      JSON.stringify({ ...announcement, level: "critical" }),
+      "PX",
+      60_000,
+    );
+    assert.equal(await store.getAnnouncement(), null);
+
+    // A lapsed announcement is gone.
+    await store.setAnnouncement(announcement, 20);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(await store.getAnnouncement(), null);
+  } finally {
+    await redis.del(key);
     await redis.quit();
     await store.close();
   }

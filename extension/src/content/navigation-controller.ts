@@ -7,6 +7,7 @@ import {
   isAddressBarOpaqueVideoUrl,
   isUnstableSharedVideoUrl,
 } from "./video-identity";
+import { forcePauseVideo } from "./player-binding";
 
 export interface NavigationController {
   start(): void;
@@ -37,6 +38,12 @@ export function createNavigationController(args: {
   sharedVideoNaturalEndWindowMs: number;
   getCurrentPageUrl: () => string;
   normalizeVideoPageUrl: (url: string) => string | null;
+  /**
+   * An immutable natural-end identity currently being confirmed. The SPA
+   * navigation it caused must join this before resetting playback generations;
+   * otherwise the reset invalidates the evidence needed to classify itself.
+   */
+  getPendingNaturalEndResolution?: () => Promise<unknown> | null;
   /**
    * Resolves the in-player video URL for pages whose address bar does not reflect
    * the currently playing video. Festival pages keep a fixed `/festival/<id>`
@@ -99,6 +106,8 @@ export function createNavigationController(args: {
   const readObservedPageUrl = (): string =>
     args.getResolvedVideoUrl?.() ?? args.getCurrentPageUrl();
   let navigationWatchTimer: number | null = null;
+  let pendingNaturalEndNavigationWait: Promise<unknown> | null = null;
+  let destroyed = false;
   let lastObservedPageUrl = readObservedPageUrl();
   let lastObservedNormalizedPageUrl =
     args.normalizeVideoPageUrl(lastObservedPageUrl);
@@ -169,6 +178,29 @@ export function createNavigationController(args: {
         args.runtimeState.resolvedSharedVideoUrl = nextNormalizedPageUrl;
       }
       lastObservedPageUrl = nextPageUrl;
+      return;
+    }
+
+    const pendingNaturalEndResolution =
+      args.getPendingNaturalEndResolution?.() ?? null;
+    if (pendingNaturalEndResolution) {
+      if (pendingNaturalEndNavigationWait !== pendingNaturalEndResolution) {
+        pendingNaturalEndNavigationWait = pendingNaturalEndResolution;
+        const retryAfterNaturalEnd = () => {
+          if (
+            destroyed ||
+            pendingNaturalEndNavigationWait !== pendingNaturalEndResolution
+          ) {
+            return;
+          }
+          pendingNaturalEndNavigationWait = null;
+          handlePotentialNavigation();
+        };
+        void pendingNaturalEndResolution.then(
+          retryAfterNaturalEnd,
+          retryAfterNaturalEnd,
+        );
+      }
       return;
     }
 
@@ -597,11 +629,15 @@ export function createNavigationController(args: {
         args.activatePauseHold(args.initialRoomStatePauseHoldMs);
         const video = args.getVideoElement();
         if (video && !video.paused) {
-          args.runtimeState.lastForcedPauseAt = now;
           args.debugLog(
             `Suppressed autoplay to non-shared video ${nextPageUrl}`,
           );
-          args.pauseVideo(video);
+          forcePauseVideo({
+            runtimeState: args.runtimeState,
+            video,
+            getMonotonicNow: monotonicNow,
+            pause: args.pauseVideo,
+          });
         }
       }
       // For the local-sharer auto-share and the unclassified case, clear any pause
@@ -651,7 +687,12 @@ export function createNavigationController(args: {
       args.debugLog(
         `Suppressed autoplay immediately after in-room navigation to ${nextPageUrl}`,
       );
-      args.pauseVideo(video);
+      forcePauseVideo({
+        runtimeState: args.runtimeState,
+        video,
+        getMonotonicNow: monotonicNow,
+        pause: args.pauseVideo,
+      });
     }
     void args.hydrateRoomState();
   }
@@ -670,6 +711,8 @@ export function createNavigationController(args: {
       handlePotentialNavigation();
     },
     destroy() {
+      destroyed = true;
+      pendingNaturalEndNavigationWait = null;
       if (navigationWatchTimer !== null) {
         window.clearInterval(navigationWatchTimer);
         navigationWatchTimer = null;

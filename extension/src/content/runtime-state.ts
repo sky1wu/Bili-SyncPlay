@@ -1,4 +1,5 @@
 import type { PlaybackState, RoomState } from "@bili-syncplay/protocol";
+import type { PendingPlaybackDrift } from "./playback-drift-filter";
 
 /**
  * "This never happened" for a gesture timestamp measured on the content
@@ -200,6 +201,7 @@ export interface ContentRuntimeState {
   lastForcedPauseAt: number;
   pauseHoldUntil: number;
   pendingPlaybackApplication: PlaybackState | null;
+  pendingPlaybackDrift: PendingPlaybackDrift | null;
   programmaticApplyUntil: number;
   /**
    * When the current programmatic-apply window opened. Applying a remote state
@@ -283,11 +285,12 @@ export interface ContentRuntimeState {
   sharerEndedSuppressionUrl: string | null;
   sharerEndedSuppressionUntil: number;
   /**
-   * Timestamp at which [[sharerEndedSuppressionUrl]] was armed. A user replay
-   * gesture only releases the suppression when it postdates this; an older
-   * gesture (e.g. the sharer dragging to the end or pressing play moments
-   * before the natural end) must not be mistaken for a fresh replay, otherwise
-   * the next-episode seek-to-0 it precedes would leak out as the very
+   * Logical arming timestamp for [[sharerEndedSuppressionUrl]], anchored on the
+   * natural-end media event. An async identity read may assign the marker later,
+   * but moving this timestamp to the bridge reply would hide a replay gesture
+   * made while that read was pending. A gesture releases suppression only when
+   * it postdates this; an older gesture (e.g. dragging to the end or pressing
+   * play just before it) must not leak the next-episode seek-to-0 as the very
    * "jumped to 0:00" noise this suppression exists to hide.
    */
   sharerEndedSuppressionArmedAt: number;
@@ -321,18 +324,20 @@ export interface ContentRuntimeState {
    */
   lastVideoElementBoundAt: number;
   /**
-   * Timestamp when the local video most recently transitioned to `paused`.
+   * Timestamp when the current local pause began. A DOM `pause` event normally
+   * records it; an extension-owned pause records it with the `pause()` command
+   * so the active pause remains identified even if the player drops that event.
    * Reset to 0 once playback resumes. Together with
    * [[pauseClassifiedAsBuffer]] this powers the "buffer-pause → buffering"
    * remote broadcast classification and its upgrade-to-`paused` timeout.
    */
   pauseStartedAt: number;
   /**
-   * Whether the active pause is currently classified as buffer-induced. Set
-   * on the `pause` event when a `waiting`/`stalled` signal occurred very
-   * recently and no fresh user gesture preceded the pause; cleared on
-   * resume. The broadcast layer reports `buffering` instead of `paused`
-   * while this flag is on and within the upgrade threshold.
+   * Whether the active pause is currently classified as buffer-induced. A pause
+   * observer sets it when recent buffer evidence is newer than any extension
+   * pause command; that command instead establishes the active record with this
+   * flag false. Cleared on resume. The broadcast layer reports `buffering`
+   * instead of `paused` while this flag is on and within the upgrade threshold.
    */
   pauseClassifiedAsBuffer: boolean;
   /**
@@ -374,6 +379,7 @@ export function resetUserGestureState(state: ContentRuntimeState): void {
 
 export function invalidatePlaybackContext(state: ContentRuntimeState): void {
   state.playbackContextGeneration += 1;
+  state.pendingPlaybackDrift = null;
 }
 
 /**
@@ -397,6 +403,23 @@ export function invalidatePlayerSession(state: ContentRuntimeState): void {
   state.lastBufferSignalAt = 0;
   state.pauseStartedAt = 0;
   state.pauseClassifiedAsBuffer = false;
+}
+
+/** Update the membership identity and end element-local work on every change. */
+export function setRoomMembership(
+  state: ContentRuntimeState,
+  roomCode: string | null,
+  memberId: string | null,
+): void {
+  const roomChanged = state.activeRoomCode !== roomCode;
+  if (roomChanged || state.localMemberId !== memberId) {
+    state.pendingPlaybackDrift = null;
+  }
+  state.activeRoomCode = roomCode;
+  state.localMemberId = memberId;
+  if (roomChanged) {
+    invalidatePlayerSession(state);
+  }
 }
 
 export function createContentRuntimeState(): ContentRuntimeState {
@@ -430,6 +453,7 @@ export function createContentRuntimeState(): ContentRuntimeState {
     lastForcedPauseAt: 0,
     pauseHoldUntil: 0,
     pendingPlaybackApplication: null,
+    pendingPlaybackDrift: null,
     programmaticApplyUntil: 0,
     programmaticApplyAt: 0,
     programmaticApplyScope: "all",

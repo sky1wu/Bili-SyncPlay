@@ -8,8 +8,8 @@
 
 | Constant                   | Location                                | Value | Meaning                                                      |
 | -------------------------- | --------------------------------------- | ----- | ------------------------------------------------------------ |
-| `PROTOCOL_VERSION`         | `packages/protocol/src/types/common.ts` | `4`   | Version sent by the extension in `room:create` / `room:join` |
-| `CURRENT_PROTOCOL_VERSION` | `server/src/messages.ts`                | `4`   | Version the server currently speaks                          |
+| `PROTOCOL_VERSION`         | `packages/protocol/src/types/common.ts` | `6`   | Version sent by the extension in `room:create` / `room:join` |
+| `CURRENT_PROTOCOL_VERSION` | `server/src/messages.ts`                | `6`   | Version the server currently speaks                          |
 | `MIN_PROTOCOL_VERSION`     | `server/src/messages.ts`                | `1`   | Oldest client version the server still accepts               |
 
 Clients send `protocolVersion` inside the `room:create` / `room:join` payload; the server rejects clients below `MIN_PROTOCOL_VERSION` with the `unsupported_protocol_version` error code. Legacy clients that omit `protocolVersion` are treated according to the server's compatibility policy in `server/src/messages.ts`.
@@ -74,15 +74,16 @@ and leave its cached `sharedVideo` untouched.
 
 ## Server Messages (`ServerMessage`)
 
-| Type                 | Payload                                                                  | Purpose                                                                                                                                 |
-| -------------------- | ------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `room:created`       | `{ roomCode, memberId, joinToken, memberToken, serverProtocolVersion? }` | Room created; carries the invite and session tokens                                                                                     |
-| `room:joined`        | `{ roomCode, memberId, memberToken, serverProtocolVersion? }`            | Join succeeded; returns the session `memberToken` (a rejoin with a still-valid previous token reuses it, otherwise a new one is issued) |
-| `room:state`         | `RoomState & { playbackAgeMs? }`                                         | Full room snapshot (after join, on request, on shared-video / playback changes)                                                         |
-| `room:member-joined` | `{ roomCode, member: RoomMember }`                                       | Member joined (delta, sent to `protocolVersion >= 2` clients)                                                                           |
-| `room:member-left`   | `{ roomCode, member: RoomMember }`                                       | Member left (delta, sent to `protocolVersion >= 2` clients)                                                                             |
-| `error`              | `{ code: ErrorCode, message }`                                           | Request failed                                                                                                                          |
-| `sync:pong`          | `{ clientSendTime, serverReceiveTime, serverSendTime }`                  | Clock-offset probe response                                                                                                             |
+| Type                  | Payload                                                                  | Purpose                                                                                                                                 |
+| --------------------- | ------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `room:created`        | `{ roomCode, memberId, joinToken, memberToken, serverProtocolVersion? }` | Room created; carries the invite and session tokens                                                                                     |
+| `room:joined`         | `{ roomCode, memberId, memberToken, serverProtocolVersion? }`            | Join succeeded; returns the session `memberToken` (a rejoin with a still-valid previous token reuses it, otherwise a new one is issued) |
+| `room:state`          | `RoomState & { playbackAgeMs?, relayElapsedMs? }`                        | Full room snapshot (after join, on request, on shared-video / playback changes)                                                         |
+| `room:member-joined`  | `{ roomCode, member: RoomMember }`                                       | Member joined (delta, sent to `protocolVersion >= 2` clients)                                                                           |
+| `room:member-left`    | `{ roomCode, member: RoomMember }`                                       | Member left (delta, sent to `protocolVersion >= 2` clients)                                                                             |
+| `error`               | `{ code: ErrorCode, message }`                                           | Request failed                                                                                                                          |
+| `sync:pong`           | `{ clientSendTime, serverReceiveTime, serverSendTime }`                  | Clock-offset probe response                                                                                                             |
+| `server:announcement` | `{ announcement: Announcement \| null }`                                 | The operator announcement currently in effect, or `null` for none (sent to `protocolVersion >= 5` clients)                              |
 
 ### Membership deltas
 
@@ -99,13 +100,48 @@ Two rules keep it sound, neither of which the type system enforces:
 
 Receivers subtract it from the message's local arrival time to get the anchor the position is extrapolated from (`extension/src/background/clock-sync.ts`), ignoring values that are absent (legacy server), negative, or implausibly large. Absent means "assume current", the pre-#212 behaviour.
 
+### Relay timing (v6)
+
+Only connections advertising `protocolVersion >= 6` receive `relayElapsedMs`. It counts monotonic milliseconds since the first `room:state` with playback sent on this socket, starting at zero. Within one socket and room the receiver subtracts each snapshot’s age before differencing the readings. It compares that interval with media progression and local arrival spacing. Server wall-clock adjustments leave the monotonic interval intact. Both delivery fields are stripped before storage.
+
+This additive change keeps the minimum version at 1. Deploy the server first when possible. New extensions on older servers fall back to differences between consecutive `serverTime` values, which can be unreliable when the wall clock steps as network delay changes. Older extensions still receive the previous format.
+
+### Announcements
+
+`server:announcement` (protocol version 5, #325) carries an operator notice such as "maintenance tonight at 04:30, about 5 minutes":
+
+```ts
+type Announcement = {
+  id: string; // per publication, [A-Za-z0-9_-]{1,64}; receivers remember dismissals by it
+  level: "info" | "warning";
+  message: string; // non-blank, at most 500 characters
+  scheduledAt?: number; // epoch ms of the announced event, display only
+  expiresInMs: number; // > 0: remaining lifetime at the moment of sending
+};
+```
+
+- **State, not an event.** The payload is the announcement in effect _now_; `null` means there is none (withdrawn or expired). Sending it twice is harmless, so the server needs no delivery trail: it sends the current state to every capable session right after `room:created` / `room:joined` — the first point at which the client's protocol version is known — and broadcasts it whenever it changes.
+- **Delivery.** Operators publish and withdraw through the admin API (`/api/admin/announcement`). Each node re-reads the stored announcement every 15 seconds (`server/src/announcement-broadcaster.ts`) and broadcasts on a change of `id`, so a publication or withdrawal reaches clients within one interval, and a node that missed a change (restart, Redis blip) repairs it on its next read. A failed read keeps the last known announcement rather than withdrawing it.
+- **Lifetime as a duration.** `expiresInMs`, like `playbackAgeMs`, is safe across disagreeing clocks; the store keeps it as a Redis TTL and reports it with `PTTL`, so no process compares a stored timestamp with its own clock. `scheduledAt` is for a person to read and is never compared with a local clock.
+- **Version gate.** Only sessions that sent `protocolVersion >= 5` (`ANNOUNCEMENT_PROTOCOL_VERSION`) receive it. Older clients would drop the unknown type anyway; the gate keeps it off their logs.
+- **How the extension shows it** (`extension/src/background/announcement-controller.ts`). The background keeps the latest payload and derives on every read whether to show it: in a room, on the server that sent it, not past `expiresInMs` measured on a local monotonic clock, and not dismissed. A shown announcement appears as a banner at the top of the popup and a `!` on the toolbar icon (blue for `info`, orange for `warning`); a `warning` also appears as a bar at the top of Bilibili pages, fullscreen included, until dismissed. Dismissing it anywhere hides it everywhere; the last 20 dismissed ids are kept in `chrome.storage.local`, so a new publication (a new `id`) shows again.
+
 ### Clock synchronization
 
-`sync:ping` / `sync:pong` implement an NTP-style exchange: the client compares `clientSendTime`, `serverReceiveTime`, `serverSendTime`, and its own receive time to estimate the clock offset, which the extension's `clock-controller.ts` maintains. As of #210 that offset is a diagnostic shown in the popup, not an input to playback: positions are extrapolated from a local monotonic anchor instead, and `PlaybackState.serverTime` is used only as the server's version tag for a snapshot.
+`sync:ping` / `sync:pong` implement an NTP-style exchange: the client compares `clientSendTime`, `serverReceiveTime`, `serverSendTime`, and its own receive time to estimate the clock offset, which the extension's `clock-controller.ts` maintains. As of #210 that offset is a diagnostic shown in the popup, not an input to playback: positions are extrapolated from a local monotonic anchor instead, and `PlaybackState.serverTime` provides a version tag and a fallback interval when relay timing is unavailable.
 
 ## Error Codes (`ErrorCode`)
 
 `origin_not_allowed`, `room_not_found`, `join_token_invalid`, `member_token_invalid`, `not_in_room`, `rate_limited`, `invalid_message`, `payload_too_large`, `room_full`, `unsupported_protocol_version`, `internal_error`
+
+A request that finds an expired room whose guarded collection has not confirmed
+whether the room was deleted or revived receives `internal_error`, like every
+other bounded store command that cannot answer. That state is deliberately NOT
+its own code: it would cost a protocol version and a compatibility gate for
+every older client, for a window the next attempt resolves by itself. It must
+never be reported as `room_not_found` — the released controller treats that as
+terminal for both a pending join and a stored room context, so an outcome that
+cannot prove the room absent would clear the user's session on its way past.
 
 The developer-facing symptoms for the common codes are listed in the [troubleshooting section](../development.md#troubleshooting).
 
@@ -116,7 +152,7 @@ The developer-facing symptoms for the common codes are listed in the [troublesho
 - `/video/<id>` (multi-part via `?p=`)
 - `/bangumi/play/<id>`
 - `/festival/<id>` (identity from `bvid` + `cid` query parameters)
-- `/list/watchlater` and `/medialist/play/watchlater` (require `bvid` in the query)
+- list playback routes `/list/<segment>` and `/medialist/play/<segment>`, where `<segment>` is `watchlater`, a favourites folder `ml<mlid>`, or a creator's numeric mid (all require `bvid` in the query)
 
 All video-identity comparisons in the extension and server must go through these helpers instead of ad-hoc URL string handling.
 

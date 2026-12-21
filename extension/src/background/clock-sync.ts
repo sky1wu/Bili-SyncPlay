@@ -1,4 +1,4 @@
-import type { RoomState } from "@bili-syncplay/protocol";
+import type { PlaybackState, RoomState } from "@bili-syncplay/protocol";
 
 export const CLOCK_SYNC_INTERVAL_MS = 15000;
 
@@ -239,6 +239,74 @@ export function resolvePlaybackAnchorAtMs(
     return receivedAtMs;
   }
   return receivedAtMs - playbackAgeMs;
+}
+
+// Two ordinary heartbeat intervals, with some scheduling slack. Beyond that
+// there may have been an unobserved pause, suspension or change of timeline.
+const MAX_CONTINUOUS_INTERVAL_MS = 5_000;
+const MAX_MEDIA_INTERVAL_ERROR_MS = 200;
+const MAX_ADDED_DOWNLINK_MS = 2_500;
+
+/**
+ * A delay step stretches the gap between arrivals but leaves both the server
+ * interval and the media advance intact. Compare durations only. The incoming
+ * anchor already excludes playbackAgeMs. Using the previous corrected anchor
+ * carries the same extra delay through steady ticks without adding it twice.
+ */
+export function resolveContinuousPlaybackAnchorAtMs(
+  previous: {
+    playback: PlaybackState;
+    observedMs: number;
+    anchorMs: number;
+    relayAnchorMs?: number;
+  },
+  next: PlaybackState,
+  anchorMs: number,
+  relayAnchorMs?: number,
+): number {
+  const last = previous.playback;
+  if (
+    last.url !== next.url ||
+    last.playbackRate !== next.playbackRate ||
+    (last.actorId === next.actorId && next.seq <= last.seq) ||
+    next.syncIntent ||
+    next.playbackRate <= 0
+  ) {
+    return anchorMs;
+  }
+  // Use two readings from the same relay clock. Older servers only supply
+  // wall timestamps, which can jump at the exact moment the link slows down.
+  const serverInterval =
+    relayAnchorMs !== undefined && previous.relayAnchorMs !== undefined
+      ? relayAnchorMs - previous.relayAnchorMs
+      : next.serverTime - last.serverTime;
+  const mediaInterval =
+    ((next.currentTime - last.currentTime) * 1000) / next.playbackRate;
+  if (mediaInterval <= 0 || mediaInterval > MAX_CONTINUOUS_INTERVAL_MS) {
+    return anchorMs;
+  }
+  const arrivalInterval = anchorMs - previous.observedMs;
+  const previousDelay = previous.observedMs - previous.anchorMs;
+  // If only the server clock stepped, the local cadence still agrees with
+  // the media. Preserve the existing estimate without learning a new delay.
+  if (
+    serverInterval <= 0 ||
+    Math.abs(mediaInterval - serverInterval) > MAX_MEDIA_INTERVAL_ERROR_MS
+  ) {
+    return Math.abs(mediaInterval - arrivalInterval) <=
+      MAX_MEDIA_INTERVAL_ERROR_MS
+      ? anchorMs - previousDelay
+      : anchorMs;
+  }
+  // Only change the estimate by the part both intervals support. This also
+  // keeps small server clock adjustments from accumulating on a stable link.
+  const earliest = Math.min(serverInterval, mediaInterval);
+  const latest = Math.max(serverInterval, mediaInterval);
+  const expected = Math.min(latest, Math.max(earliest, arrivalInterval));
+  const extraDelay = previousDelay + (arrivalInterval - expected);
+  return extraDelay > 0 && extraDelay <= MAX_ADDED_DOWNLINK_MS
+    ? anchorMs - extraDelay
+    : anchorMs;
 }
 
 /**

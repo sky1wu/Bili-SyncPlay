@@ -33,7 +33,8 @@ export type AuditLogRecord = {
     role: AdminRole;
   };
   action: string;
-  targetType: "room" | "session" | "member" | "config" | "block";
+  targetType:
+    "room" | "session" | "member" | "config" | "block" | "announcement";
   targetId: string;
   request: Record<string, unknown>;
   result: "ok" | "rejected" | "error";
@@ -43,6 +44,7 @@ export type AuditLogRecord = {
   executorInstanceId?: string;
   commandRequestId?: string;
   commandStatus?: "ok" | "not_found" | "stale_target" | "error";
+  commandConfirmation?: "unconfirmed";
   commandCode?: string;
 };
 
@@ -61,7 +63,7 @@ export type AdminErrorResponse = {
 };
 
 export type RoomListStatus = "active" | "idle" | "all";
-export type RoomSortBy = "createdAt" | "lastActiveAt";
+export type RoomSortBy = "createdAt" | "lastActiveAt" | "memberCount";
 export type SortOrder = "asc" | "desc";
 
 export type RoomListQuery = {

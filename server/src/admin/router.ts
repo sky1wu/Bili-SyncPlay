@@ -1,5 +1,9 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { AdminActionError } from "./action-service.js";
+import { AdminSessionStoreUnavailableError } from "../redis-admin-session-store.js";
+import { AuditStoreUnavailableError } from "./redis-audit-store.js";
+import { EventStoreUnavailableError } from "./redis-event-store.js";
+import { toRedisStoreUnavailableHttpError } from "../redis-store-unavailable.js";
 import {
   requireAdminWriteOrigin,
   setAdminCorsResponseHeaders,
@@ -16,6 +20,7 @@ import {
   UNAUTHORIZED_MESSAGE,
 } from "../messages.js";
 import { handleActionRoutes } from "./routes/action-routes.js";
+import { handleAnnouncementRoutes } from "./routes/announcement-routes.js";
 import { handleAuthRoutes } from "./routes/auth-routes.js";
 import { handleReadRoutes } from "./routes/read-routes.js";
 import { handleSystemRoutes } from "./routes/system-routes.js";
@@ -51,6 +56,7 @@ export function createAdminRouter(options: AdminRouterOptions) {
     handleAuthRoutes,
     handleReadRoutes,
     handleActionRoutes,
+    handleAnnouncementRoutes,
   ];
 
   async function requireAdmin(
@@ -157,6 +163,54 @@ export function createAdminRouter(options: AdminRouterOptions) {
       } catch (error) {
         if (error instanceof JsonBodyParseError) {
           sendError(response, 400, "invalid_json", error.message);
+          return true;
+        }
+        if (error instanceof EventStoreUnavailableError) {
+          // 503, not 500: the store refused to issue the read because its Redis
+          // connection is not answering, and a retry once Redis recovers is
+          // exactly the right thing for the caller to do. Refusing is the
+          // point — issuing it would queue a command that never returns behind
+          // the one already stuck (#266 review).
+          sendError(response, 503, "event_store_unavailable", error.message);
+          return true;
+        }
+        if (error instanceof AdminSessionStoreUnavailableError) {
+          // 503 for the same reason as the two stores below, on the path that
+          // runs BEFORE any of them: `authenticate` is the first Redis command
+          // of every admin request, and until #271 a stalled session store hung
+          // it with no bound at all. A 401 would be worse than a 500 here — it
+          // would log an operator out over a Redis blip — so the store answers
+          // with its own type rather than an absent session.
+          sendError(
+            response,
+            503,
+            "admin_session_store_unavailable",
+            error.message,
+          );
+          return true;
+        }
+        if (error instanceof AuditStoreUnavailableError) {
+          // Same 503 for the same reason as the event store's, on the sibling
+          // path: the audit list refused to issue its read because the write
+          // path on that connection is not answering, and retrying once Redis
+          // recovers is exactly right (#267).
+          sendError(response, 503, "audit_store_unavailable", error.message);
+          return true;
+        }
+        const redisStoreUnavailable = toRedisStoreUnavailableHttpError(error);
+        if (redisStoreUnavailable) {
+          // The room and shared-runtime stores use caller-side caps and refuse
+          // new commands once their non-cancelling caps fill the admission
+          // budget. Both outcomes are transient dependency failures, not
+          // application bugs. The shared translation is also used by the
+          // dedicated metrics server, so every HTTP boundary names the same
+          // retryable failure without exposing operation details.
+          sendError(
+            response,
+            redisStoreUnavailable.statusCode,
+            redisStoreUnavailable.code,
+            redisStoreUnavailable.message,
+          );
           return true;
         }
         if (error instanceof AdminActionError) {

@@ -18,6 +18,23 @@ type TimedEvent = {
 
 const COUNTER_WINDOW_MS = 60_000;
 
+/**
+ * Who is waiting on a cluster read, and therefore what bounds its commands.
+ *
+ * Two of these reads serve both an HTTP request and a `maintenance-pass` tick,
+ * and the two want opposite treatment: the pass derives `stalled` from its call
+ * not coming back, so capping it lets the next tick run a second pass on top of
+ * the first (#261, #263) — while an HTTP handler has nothing behind it at all.
+ * Node's `requestTimeout` is NOT a backstop for the second case: it bounds
+ * RECEIVING a request, not producing its response, so a handler awaiting a
+ * stalled Redis is never answered (measured, #277 review).
+ *
+ * So the bound is chosen per CALL, exactly as it is for `loadSession` inside
+ * the Redis store, and this parameter is how the call says which. Required, so
+ * a new call site cannot inherit the wrong one by saying nothing.
+ */
+export type RuntimeReadCaller = "request" | "maintenance_pass";
+
 export type RuntimeStore = {
   /**
    * Record the full session snapshot. The returned promise, where the store has
@@ -53,6 +70,12 @@ export type RuntimeStore = {
    * report their real outcome.
    */
   confirmWrites?: () => Promise<void>;
+  /**
+   * Startup only: clears what the previous run under this instance id left in
+   * the shared store — its sessions (the count returned) and its node
+   * heartbeat record, which would otherwise outlive it and be read as the
+   * state of the run now starting.
+   */
   purgeSessionsByInstance?: (instanceId: string) => Promise<number>;
   unregisterSession: (sessionId: string) => void;
   /**
@@ -103,16 +126,6 @@ export type RuntimeStore = {
     memberToken: string,
   ) => ActiveRoom;
   findMemberIdByToken: (code: string, memberToken: string) => string | null;
-  /**
-   * Block a token until `expiresAt`. Like {@link RuntimeStore.revokeMemberToken},
-   * the returned promise settles once the block is durable and rejects if the
-   * write failed — the kick acts on it immediately.
-   */
-  blockMemberToken: (
-    code: string,
-    memberToken: string,
-    expiresAt: number,
-  ) => void | Promise<void>;
   /**
    * Evict a member: block their token AND end their identity, as ONE commit.
    *
@@ -167,19 +180,26 @@ export type RuntimeStore = {
    * their `memberId`. Only for deliberate departures: an explicit `room:leave`
    * or an admin kick.
    *
-   * Pass `session` to make it conditional on that session still owning the
-   * memberId (see `revokeMemberTokenInRoom`); omit it only where the caller
-   * means "this identity is over regardless of who holds it now" — the kick.
+   * `session` is REQUIRED, and that is what bounds this write. The revocation
+   * only applies while that session still owns the memberId, so a write landing
+   * after its caller stopped waiting can no longer end the identity its
+   * successor is using — the hazard #237 weighed when it left this write
+   * uncapped. "This identity is over regardless of who holds it now" is the
+   * KICK, and the kick has its own atomic write ({@link
+   * RuntimeStore.evictMemberToken}); leaving a session-less path here would
+   * only be an unguarded write with no production caller (#277).
    *
-   * The returned promise settles once the revocation is durable and REJECTS if
-   * the write failed. A caller that acts on the revocation (the kick disconnects
-   * the socket right after) must await it: resolving early would report success
-   * while the old token still resolved (#237 review).
+   * The returned promise settles once the revocation is durable, and REJECTS
+   * if the write failed OR went unanswered past the store's request cap. Its
+   * local mirror is applied only on the settled path: a caller told the
+   * revocation did not happen compensates by restoring the identity, and a
+   * mirror update arriving after that would strip the token the restored
+   * session authenticates with.
    */
   revokeMemberToken: (
     code: string,
     memberId: string,
-    session?: Session,
+    session: Session,
   ) => void | Promise<void>;
   /**
    * Tear down every runtime key for a room. Returns a promise that settles once
@@ -198,11 +218,12 @@ export type RuntimeStore = {
    * teardown is decided and pass it here; a mismatch means the code changed
    * hands and the teardown is skipped. `null` matches only `null`, so a room
    * that predates generations is still collected, and one that has since been
-   * stamped is left alone.
+   * stamped is left alone. The generation is required: an unguarded teardown
+   * is not part of the shared-store contract.
    */
   deleteRoom: (
     code: string,
-    expectedGeneration?: string | null,
+    expectedGeneration: string | null,
   ) => boolean | Promise<boolean>;
   /**
    * Whether ANY runtime state remains under this code.
@@ -214,28 +235,47 @@ export type RuntimeStore = {
    */
   hasRoomResidue: (code: string) => boolean | Promise<boolean>;
   /** The generation stamped on this code's runtime state, or null. */
-  getRoomGeneration: (code: string) => string | null | Promise<string | null>;
+  getRoomGeneration: (
+    code: string,
+    caller?: RuntimeReadCaller,
+  ) => string | null | Promise<string | null>;
   /**
    * Stamp a fresh generation on a code, marking the start of a new room
    * instance. Called once when a room is created.
+   *
+   * Conditional on `expectedPrevious` — the value the caller read from this key
+   * before writing — and returns whether the stamp landed. Its caller may stop
+   * waiting (#277), and an unconditional `SET` that arrived afterwards would
+   * overwrite the generation of whoever took the code next, which is the pin
+   * every teardown and every queued join write compares against. Guarded, that
+   * late write is a no-op instead. `null` pins an absent key.
    */
   markRoomGeneration: (
     code: string,
     generation: string,
-  ) => void | Promise<void>;
+    expectedPrevious: string | null,
+  ) => boolean | Promise<boolean>;
   heartbeatNode: (status: ClusterNodeStatus) => Promise<void>;
-  listNodeStatuses: (currentTime?: number) => Promise<ClusterNodeStatus[]>;
+  listNodeStatuses: (
+    caller: RuntimeReadCaller,
+    currentTime?: number,
+  ) => Promise<ClusterNodeStatus[]>;
   purgeNodeStatus: (instanceId: string) => Promise<void>;
   countClusterActiveRooms: () => Promise<number>;
   listClusterActiveRoomCodes: () => Promise<string[]>;
   listClusterSessionsByRoom: (roomCode: string) => Promise<Session[]>;
-  listClusterSessions: () => Promise<Session[]>;
+  listClusterSessions: (caller: RuntimeReadCaller) => Promise<Session[]>;
   tryClaimMessageSlot: (
     roomCode: string,
     key: string,
+    token: string,
     expiresAt: number,
   ) => Promise<boolean>;
-  releaseMessageSlot: (roomCode: string, key: string) => Promise<void>;
+  releaseMessageSlot: (
+    roomCode: string,
+    key: string,
+    token: string,
+  ) => Promise<boolean>;
   acquireRoomLock: (
     roomCode: string,
     key: string,
@@ -272,7 +312,10 @@ export function createInMemoryRuntimeStore(
   const lifetimeEventCounts: Record<string, number> = {};
   const rooms = new Map<string, ActiveRoom>();
   const blockedMemberTokensByRoom = new Map<string, KickedMemberBlock[]>();
-  const claimedSlotsByRoom = new Map<string, Map<string, number>>();
+  const claimedSlotsByRoom = new Map<
+    string,
+    Map<string, { token: string; expiresAt: number }>
+  >();
   const ownedRoomLocks = new Map<
     string,
     Map<string, { token: string; expiresAt: number }>
@@ -473,32 +516,32 @@ export function createInMemoryRuntimeStore(
         memberToken,
       );
     },
-    blockMemberToken(code, memberToken, expiresAt) {
-      const activeEntries = pruneBlockedMemberTokens(code, now());
-      activeEntries.push({ memberToken, expiresAt });
-      blockedMemberTokensByRoom.set(code, activeEntries);
-    },
     isMemberTokenBlocked(code, memberToken, currentTime = now()) {
       const activeEntries = pruneBlockedMemberTokens(code, currentTime);
       return activeEntries.some((entry) => entry.memberToken === memberToken);
     },
-    tryClaimMessageSlot(roomCode, key, expiresAt) {
+    tryClaimMessageSlot(roomCode, key, token, expiresAt) {
       const currentTime = now();
       const roomSlots =
-        claimedSlotsByRoom.get(roomCode) ?? new Map<string, number>();
-      for (const [k, exp] of roomSlots) {
-        if (exp <= currentTime) roomSlots.delete(k);
+        claimedSlotsByRoom.get(roomCode) ??
+        new Map<string, { token: string; expiresAt: number }>();
+      for (const [k, slot] of roomSlots) {
+        if (slot.expiresAt <= currentTime) roomSlots.delete(k);
       }
       if (roomSlots.has(key)) {
         return Promise.resolve(false);
       }
-      roomSlots.set(key, expiresAt);
+      roomSlots.set(key, { token, expiresAt });
       claimedSlotsByRoom.set(roomCode, roomSlots);
       return Promise.resolve(true);
     },
-    releaseMessageSlot(roomCode, key) {
-      claimedSlotsByRoom.get(roomCode)?.delete(key);
-      return Promise.resolve();
+    releaseMessageSlot(roomCode, key, token) {
+      const roomSlots = claimedSlotsByRoom.get(roomCode);
+      if (roomSlots?.get(key)?.token !== token) {
+        return Promise.resolve(false);
+      }
+      roomSlots.delete(key);
+      return Promise.resolve(true);
     },
     acquireRoomLock(roomCode, key, token, expiresAt) {
       const currentTime = now();
@@ -545,7 +588,17 @@ export function createInMemoryRuntimeStore(
     },
     evictMemberToken(code, memberId, memberToken, blockedUntil) {
       const activeEntries = pruneBlockedMemberTokens(code, now());
-      activeEntries.push({ memberToken, expiresAt: blockedUntil });
+      const existingBlock = activeEntries.find(
+        (entry) => entry.memberToken === memberToken,
+      );
+      if (existingBlock) {
+        existingBlock.expiresAt = Math.max(
+          existingBlock.expiresAt,
+          blockedUntil,
+        );
+      } else {
+        activeEntries.push({ memberToken, expiresAt: blockedUntil });
+      }
       blockedMemberTokensByRoom.set(code, activeEntries);
       // Not `this.revokeMemberToken`: every consumer takes these off the object
       // as bare references (`active-room-registry`, the mirrored store), so
@@ -568,17 +621,18 @@ export function createInMemoryRuntimeStore(
         claimedSlotsByRoom.has(code)
       );
     },
-    getRoomGeneration(code) {
+    getRoomGeneration(code, _caller = "request") {
       return roomGenerations.get(code) ?? null;
     },
-    markRoomGeneration(code, generation) {
+    markRoomGeneration(code, generation, expectedPrevious) {
+      if ((roomGenerations.get(code) ?? null) !== expectedPrevious) {
+        return false;
+      }
       roomGenerations.set(code, generation);
+      return true;
     },
     deleteRoom(code, expectedGeneration) {
-      if (
-        expectedGeneration !== undefined &&
-        (roomGenerations.get(code) ?? null) !== expectedGeneration
-      ) {
+      if ((roomGenerations.get(code) ?? null) !== expectedGeneration) {
         return false;
       }
       roomGenerations.delete(code);
@@ -593,7 +647,7 @@ export function createInMemoryRuntimeStore(
     async heartbeatNode(status) {
       nodeStatuses.set(status.instanceId, { ...status });
     },
-    async listNodeStatuses(currentTime = now()) {
+    async listNodeStatuses(_caller: RuntimeReadCaller, currentTime = now()) {
       return Array.from(nodeStatuses.values())
         .map((status): ClusterNodeStatus => {
           const health: ClusterNodeStatus["health"] =
@@ -624,7 +678,7 @@ export function createInMemoryRuntimeStore(
         .map((sessionId) => sessionsById.get(sessionId) ?? null)
         .filter((session): session is Session => session !== null);
     },
-    async listClusterSessions() {
+    async listClusterSessions(_caller: RuntimeReadCaller) {
       return Array.from(sessionsById.values());
     },
   };

@@ -19,6 +19,7 @@ import { createNodeHeartbeat } from "./node-heartbeat.js";
 import { createRoomEventConsumer } from "./room-event-consumer.js";
 import { type RoomStore } from "./room-store.js";
 import { createRoomReaper } from "./room-reaper.js";
+import { createAnnouncementBroadcaster } from "./announcement-broadcaster.js";
 import { createRoomService } from "./room-service.js";
 import { createWsHeartbeat } from "./ws-heartbeat.js";
 import type { RoomEventBusMessage } from "./room-event-bus.js";
@@ -31,6 +32,7 @@ import {
   sendError,
 } from "./ws-session-handler.js";
 import type { AdminSessionStore } from "./admin-session-store.js";
+import type { GlobalAuditStore } from "./admin/global-audit-store.js";
 import type {
   AdminConfig,
   AdminUiConfig,
@@ -63,6 +65,8 @@ export { cleanupSessionAfterClose } from "./ws-session-handler.js";
 
 /** RFC 6455 "going away": the endpoint is shutting down, not failing. */
 const CLOSE_CODE_GOING_AWAY = 1001;
+// The extension matches this exact code + reason to tell users the server is
+// restarting (`extension/src/background/socket-controller.ts`); keep them in step.
 const SHUTDOWN_CLOSE_REASON = "server_shutting_down";
 const WS_CLOSE_HANDSHAKE_GRACE_MS = 2_000;
 
@@ -85,6 +89,9 @@ export type SyncServerDependencies = {
   logSampling?: Record<string, number>;
   metricsPort?: number;
   adminSessionStoreOverride?: AdminSessionStore;
+  auditStoreOverride?: GlobalAuditStore;
+  /** Tests only: how often this node re-reads the announcement. */
+  announcementPollIntervalMs?: number;
 };
 
 export async function createSyncServer(
@@ -116,15 +123,6 @@ export async function createSyncServer(
           pendingCount: context.pendingCount,
           reason: context.reason,
           result: context.reason === "backpressure" ? "rejected" : "error",
-          error: error instanceof Error ? error.message : String(error),
-        });
-      },
-      onRoomEventBusConnectionError: (writeLog, role, error) => {
-        writeLog("room_event_bus_error", {
-          busRole: role,
-          instanceId: persistenceConfig.instanceId,
-          provider: persistenceConfig.roomEventBusProvider,
-          result: "error",
           error: error instanceof Error ? error.message : String(error),
         });
       },
@@ -173,6 +171,7 @@ export async function createSyncServer(
       ),
     generateToken,
     logEvent,
+    metricsCollector,
     now,
   });
 
@@ -239,6 +238,17 @@ export async function createSyncServer(
     logEvent,
   });
 
+  const announcementBroadcaster = createAnnouncementBroadcaster({
+    readAnnouncement: () => roomStore.getAnnouncement("maintenance_pass"),
+    listRoomSessions: () =>
+      Array.from(localRuntimeStore.getActiveRoomCodes()).flatMap((roomCode) =>
+        localRuntimeStore.listSessionsByRoom(roomCode),
+      ),
+    send,
+    logEvent,
+    intervalMs: dependencies.announcementPollIntervalMs,
+  });
+
   const messageHandler = createMessageHandler({
     config: securityConfig,
     roomService,
@@ -278,6 +288,7 @@ export async function createSyncServer(
       await runtimeStore.markSessionLeftRoom(session.id, roomCode);
       await runtimeStore.flush?.();
     },
+    onRoomEntered: (session) => announcementBroadcaster.sendCurrentTo(session),
     now,
   });
 
@@ -285,6 +296,7 @@ export async function createSyncServer(
     intervalMs: persistenceConfig.roomCleanupIntervalMs,
     deleteExpiredRooms: roomService.deleteExpiredRooms,
     logEvent,
+    metricsCollector,
     now,
   });
   const nodeHeartbeatRuntimeStore = {
@@ -304,11 +316,13 @@ export async function createSyncServer(
     logEvent,
   });
   nodeHeartbeat.start();
+  announcementBroadcaster.start();
   const {
     securityPolicy,
     httpServer,
     metricsHttpServer,
     runtimeIndexReaper,
+    closeAdminActionService,
     closeAdminServices,
   } = await createSharedAdminHttpBootstrap({
     securityConfig,
@@ -329,6 +343,7 @@ export async function createSyncServer(
     serviceVersion,
     metricsPort: dependencies.metricsPort,
     adminSessionStoreOverride: dependencies.adminSessionStoreOverride,
+    auditStoreOverride: dependencies.auditStoreOverride,
   });
 
   const wss = new WebSocketServer({
@@ -339,6 +354,9 @@ export async function createSyncServer(
   const wsHeartbeat = createWsHeartbeat({
     enabled: securityConfig.wsHeartbeatEnabled,
     intervalMs: securityConfig.wsHeartbeatIntervalMs,
+    onTimeout: securityConfig.wsHeartbeatEnabled
+      ? metricsCollector.declareWsHeartbeat()
+      : undefined,
     logEvent,
   });
   wsHeartbeat.start();
@@ -401,6 +419,10 @@ export async function createSyncServer(
           {
             name: "stop_node_heartbeat",
             run: () => nodeHeartbeat.stop(),
+          },
+          {
+            name: "stop_announcement_broadcaster",
+            run: () => announcementBroadcaster.stop(),
           },
           {
             name: "stop_runtime_index_reaper",
@@ -525,6 +547,8 @@ export async function createSyncServer(
             runtimeStoreStepName: "close_shared_runtime_store",
             adminCommandBus,
             roomEventBus,
+            closeAdminActionService,
+            closeRoomService: roomService.close,
             closeAdminServices,
           }),
         ],

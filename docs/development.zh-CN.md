@@ -64,6 +64,33 @@ CI 会在 `npm ci` 后执行 `npm run audit`。该门禁会运行 `npm audit --j
 3. 过期时间应尽量短。过期、格式错误或缺少过期时间的条目都会自动让门禁失败。
 4. 修复或移除漏洞依赖时，应在同一变更中删除对应白名单条目。
 
+## 双端弱网测试
+
+在 Linux 或 WSL 的项目根目录运行。先安装项目依赖，再执行一次 `npm run bench:weak-network:setup`，它将 Playwright Core 安装到 `bench/node_modules`，并准备 Chromium 和 FFmpeg。使用系统 FFmpeg 时可指定 `FFMPEG_PATH`。
+
+```bash
+npm run bench:weak-network -- --scenario spike
+npm run bench:weak-network -- --scenario spike --duration-seconds 70 --baseline 1fb366a
+npm run bench:weak-network -- --scenario sustained --clock-step-ms 1250 --clock-step-at start
+npm run bench:weak-network -- --baseline 1fb366a --output .tmp/weak-network/comparison.json
+```
+
+每组测试启动两个独立的 Chromium 配置、一个内存同步服务和一个本机 WebSocket 代理。A 建房并分享，B 加入。两个浏览器都加载完整扩展。脚本在本地拦截视频页请求并播放生成的 WebM，不需要登录或访问 B 站。基线只从指定的本地 Git 提交提取 `extension/src`，两组共用当前构建脚本、协议和服务端。仅使用可信且兼容的提交。构建和浏览器配置放在临时目录，不覆盖 `extension/dist`。
+
+默认顺序执行全部场景，每组注入 15 秒，再观察 8 秒。可用 `--duration-seconds` 和 `--recovery-seconds` 调整。默认 `--link b` 影响 B 端双向通信，也可选 `a`、`a-up`、`a-down`、`b-up`、`b-down`。代理按方向保序，只延迟应用消息。若所选方向没有播放消息命中延迟，测试会报错。
+
+| 场景                | 行为                                                                       |
+| ------------------- | -------------------------------------------------------------------------- |
+| `normal`            | 每个方向 20ms，单端往返约 40ms                                             |
+| `spike` / `backlog` | 每分钟每个受影响方向的第一条播放中消息延迟 1.4 秒或 5 秒，后续消息按序释放 |
+| `sustained`         | 每个受影响方向持续延迟 1.5 秒                                              |
+| `jitter`            | 逐条消息循环注入 20～1500ms 的延迟                                         |
+| `controls`          | 正常网络下由 A 点击暂停、继续、快进 5 秒、切换至 1.5 倍速，检查 B 的响应   |
+
+默认报告为 `.tmp/weak-network/results.json`。每约 200ms 采样一次，`driftMs` 为 A 减 B 的播放位置差，汇总使用绝对值。每端记录 `seeking` 事件和实际倍速变化的次数与每分钟频率，包含恢复期和主动操作，一次操作可能产生多个事件。`recoveryMs` 表示停止注入后，首次连续 2 秒都在播放且误差不超过 450ms 的起点，`null` 表示观察期内未达到。操作响应时间为两端事件记录的近似时间差。切勿把模拟视频结果等同于真实 CDN、解码卡顿或丢包测试。
+
+指定 `--clock-step-ms` 后，测试服务端使用独立的模拟时钟。正数拨快，负数拨慢，0 用于无校时对照。`--clock-step-at` 可选注入开始（`start`）、中途（`middle`）或恢复（`recovery`）。该选项不改宿主机时间。下行记录里的 `serverMs`、`mediaMs`、`relayMs` 分别表示相邻快照的服务端时间差、按倍速换算的媒体时长和连接内发送间隔。
+
 ## 基准压测
 
 `bench/` 下提供了可复现的基准脚本，覆盖三类主要高负载场景。
@@ -189,6 +216,7 @@ Redis 集成测试说明：
   - `index.ts` 只负责装配
   - 本地 UI 状态统一收敛在 `popup-store.ts`
   - template、refs、render、actions、background port 同步各自独立
+  - 首次状态查询和端口订阅等待后台初始化结束（包括失败状态）；收到状态后才挂载可编辑控件，避免把构建默认值当作已恢复的设置
 - `extension/src/shared`
   - 扩展端共享 helper 必须沉淀在这里，例如共享视频 URL 归一化，不要回到各入口文件各写一份
 - `packages/protocol/src`
@@ -337,7 +365,7 @@ npm run release:version -- 1.3.0
 - `extension/package.json`
 - `package-lock.json`
 
-脚本重写的 JSON 与 manifest 文件可能不符合 Prettier 风格，提交版本号变更前先执行 `npm run format:check`（必要时 `npm run format`）。
+脚本会对自己重写的每个文件跑 Prettier，版本号变更已经是格式化好的——照常走提交前的检查序列即可，不需要额外补格式化。
 
 构建扩展发布包：
 

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { ActiveRoomRegistry } from "./active-room-registry.js";
+import type { MetricsCollector } from "./admin/metrics.js";
 import {
   normalizeBilibiliUrl,
   type ClientMessage,
@@ -23,9 +24,14 @@ import {
   createRoomCode,
   roomStateFromSessions,
   roomStateOf,
+  type RoomDeleteOutcome,
+  type RoomReadCaller,
   type RoomStore,
+  type RoomUpdateResult,
 } from "./room-store.js";
-import type { RuntimeStore } from "./runtime-store.js";
+import { createRetryPacer } from "./retry-pacer.js";
+import { RedisStoreUnavailableError } from "./redis-store-unavailable.js";
+import type { RuntimeReadCaller, RuntimeStore } from "./runtime-store.js";
 import { sharedVideoOwnerChangedOnLeave } from "./shared-video-owner.js";
 import { hasAttachedSocket } from "./types.js";
 import type {
@@ -41,11 +47,72 @@ import type {
 const PLAYBACK_AUTHORITY_WINDOW_MS = 1200;
 const PLAYBACK_AUTHORITY_SWEEP_INTERVAL_MS = 60_000;
 const MAX_VERSION_RETRIES = 3;
+/**
+ * How many times the rollback of an unstamped room re-reads and re-CASes.
+ *
+ * Its own constant rather than `MAX_VERSION_RETRIES`: that one bounds a
+ * request's optimistic update of a LIVE room, where giving up simply reports a
+ * conflict to the caller. This one bounds a compensation whose failure leaves a
+ * room nothing collects, so the two are free to move for different reasons.
+ */
+const ROOM_ROLLBACK_MAX_ATTEMPTS = 3;
 const ROOM_LAST_ACTIVE_WRITE_INTERVAL_MS = 30_000;
 const JOIN_ADMISSION_LOCK_KEY = "join-admission";
 const JOIN_ADMISSION_LOCK_TTL_MS = 30_000;
 const JOIN_ADMISSION_LOCK_MAX_WAIT_MS = 5_000;
 const JOIN_ADMISSION_LOCK_RETRY_INTERVAL_MS = 25;
+
+/**
+ * How long a request waits to confirm guarded runtime teardown.
+ *
+ * This is a behaviour deadline, not Redis's connection-liveness backstop. The
+ * two happen to start at the same magnitude, but must be free to move for
+ * different reasons (#271, #277).
+ */
+export const DEFAULT_RUNTIME_TEARDOWN_CONFIRM_TIMEOUT_MS = 5_000;
+
+/**
+ * How long a reader waits for an expired room's collection to confirm.
+ *
+ * Its own constant, not the teardown's: this one bounds a READ that found an
+ * expired room. If the bound wins, the read fails retryably rather than
+ * claiming the room is absent: the guarded delete may still answer
+ * `superseded`, which means another node kept that room alive. The teardown's
+ * constant instead bounds a request waiting to know whether cleanup happened.
+ * Two behaviours, two constants (#271).
+ */
+export const DEFAULT_ROOM_DELETE_CONFIRM_TIMEOUT_MS = 5_000;
+
+/**
+ * How long a request waits to learn whether the room it may have created was
+ * expired again.
+ *
+ * Its own constant, not the Redis liveness backstop and not the delete's: this
+ * bounds a REQUEST that already knows its creation failed and is only waiting
+ * for the tidy-up. The rollback's write half is `updateRoom`'s CAS, which is
+ * deliberately uncapped in the store, so without a bound here the cap on
+ * `createRoom` would buy nothing — the request would hang on the compensation
+ * instead of on the create (#277 review).
+ */
+export const DEFAULT_ROOM_ROLLBACK_CONFIRM_TIMEOUT_MS = 5_000;
+
+/**
+ * How long a leave waits to learn whether the room it emptied was scheduled to
+ * expire.
+ *
+ * Its own constant, derived from what THIS caller can promise: the leave has
+ * already happened by the time this write is issued, so the wait bounds a piece
+ * of bookkeeping, not the departure. Same magnitude as its siblings today, and
+ * separate from them for the same reason #271 gave — a deadline belongs to one
+ * behaviour, not to a number.
+ */
+export const DEFAULT_ROOM_EXPIRY_SCHEDULE_CONFIRM_TIMEOUT_MS = 5_000;
+
+/**
+ * Leaves one second inside the shutdown step for reporting and dependency close
+ * hand-off. The delete and teardown pacers share this one budget below.
+ */
+export const DEFAULT_ROOM_SERVICE_CLOSE_BUDGET_MS = 4_000;
 
 type ServiceErrorReason =
   | "room_not_found"
@@ -54,6 +121,7 @@ type ServiceErrorReason =
   | "not_in_room"
   | "room_full"
   | "invalid_message"
+  | "room_resolution_unconfirmed"
   | "internal_error";
 
 export class RoomServiceError extends Error {
@@ -64,6 +132,51 @@ export class RoomServiceError extends Error {
     readonly details: Record<string, unknown> = {},
   ) {
     super(message);
+  }
+}
+
+type RoomExpiryResolutionUnconfirmedTrigger =
+  "delete_timeout" | "service_closing" | "still_expired_after_superseded";
+
+/**
+ * "This room's collection has not confirmed" — a DIAGNOSIS, not a wire code.
+ *
+ * The distinction is deliberately kept off the protocol. On the wire this is
+ * `internal_error`, the same answer every other bounded store command already
+ * gives when it cannot answer, and the only pre-v5 code that reports "no
+ * answer" without asserting one. Minting a code for it would cost a protocol
+ * version, a compatibility gate for every older client, and a client-side
+ * state machine — for a window that heals itself on the next attempt. The
+ * `trigger` and `confirmation` details below keep the diagnosis where it is
+ * actually needed: the log.
+ */
+class RoomExpiryResolutionUnconfirmedError extends RoomServiceError {
+  constructor(
+    roomCode: string,
+    readonly trigger: RoomExpiryResolutionUnconfirmedTrigger,
+    timeoutMs?: number,
+  ) {
+    super(
+      "internal_error",
+      INTERNAL_SERVER_ERROR_MESSAGE,
+      "room_resolution_unconfirmed",
+      {
+        roomCode,
+        reason: "room_expiry_resolution_unconfirmed",
+        trigger,
+        confirmation: "unconfirmed",
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      },
+    );
+    this.name = "RoomExpiryResolutionUnconfirmedError";
+  }
+}
+
+class RuntimeTeardownConfirmationTimeoutError extends Error {
+  constructor(readonly timeoutMs: number) {
+    super(
+      `Runtime room teardown did not confirm within ${timeoutMs}ms; its real effect is still tracked.`,
+    );
   }
 }
 
@@ -80,6 +193,15 @@ export type RoomServiceRuntimeStore = ActiveRoomRegistry &
  * `"disconnect"` and is revoked on a `"client-request"`; see `leaveCurrentRoom`.
  */
 export type LeaveRoomReason = "client-request" | "disconnect";
+
+/**
+ * What one expiry sweep did, counted. The two are reported apart because only
+ * the first is a reclaimed room — see `ExpiredRoomSweep` in `room-store`.
+ */
+export type ExpiredRoomSweepCounts = {
+  deletedRooms: number;
+  orphanedIndexEntries: number;
+};
 
 type JoinedRoomAccess = {
   session: Session;
@@ -139,6 +261,12 @@ export function createRoomService(options: {
   createRoomCode?: () => string;
   generateToken: () => string;
   logEvent: LogEvent;
+  /**
+   * Meters rooms reclaimed because they expired. Both expiry paths live in this
+   * file, so this is the only layer that sees all of them; the reaper's log
+   * event fires once per sweep and cannot answer "how many rooms".
+   */
+  metricsCollector?: Pick<MetricsCollector, "recordRoomsExpiredDeleted">;
   now?: () => number;
   resolveActiveRoom?: (roomCode: string) => Promise<ActiveRoom | null>;
   resolveMemberIdByToken?: (
@@ -151,6 +279,16 @@ export function createRoomService(options: {
     currentTime: number,
   ) => Promise<boolean>;
   resolveRoomResidue?: (roomCode: string) => Promise<boolean>;
+  /** Request-side confirmation budget; maintenance passes keep their own cap. */
+  runtimeTeardownConfirmationTimeoutMs?: number;
+  /** How long a reader waits for an expired room's collection to confirm. */
+  roomDeleteConfirmationTimeoutMs?: number;
+  /** How long a creator waits for its orphan rollback to confirm. */
+  roomRollbackConfirmationTimeoutMs?: number;
+  /** How long a leave waits for the emptied room's expiry to be scheduled. */
+  roomExpiryScheduleConfirmationTimeoutMs?: number;
+  /** Shared by late persisted-room deletions and runtime teardown effects. */
+  closeBudgetMs?: number;
 }): {
   createRoomForSession: (
     session: Session,
@@ -206,14 +344,51 @@ export function createRoomService(options: {
   getRoomStateByCode: (
     roomCode: string,
   ) => Promise<ReturnType<typeof roomStateOf> | null>;
-  deleteExpiredRooms: (currentTime?: number) => Promise<number>;
+  deleteExpiredRooms: (currentTime?: number) => Promise<ExpiredRoomSweepCounts>;
   teardownRoomRuntime: (code: string) => Promise<void>;
+  close: () => Promise<void>;
 } {
   const { config, persistence, roomStore, generateToken, logEvent } = options;
   const runtimeStoreOption = options.runtimeStore ?? options.activeRooms;
   const now = options.now ?? Date.now;
   const nextRoomCode = options.createRoomCode ?? createRoomCode;
+  const runtimeTeardownConfirmationTimeoutMs =
+    options.runtimeTeardownConfirmationTimeoutMs ??
+    DEFAULT_RUNTIME_TEARDOWN_CONFIRM_TIMEOUT_MS;
+  const runtimeTeardownConfirmationPacer = createRetryPacer({
+    initialDelayMs: runtimeTeardownConfirmationTimeoutMs,
+    maxDelayMs: runtimeTeardownConfirmationTimeoutMs,
+  });
+  const roomDeleteConfirmationTimeoutMs =
+    options.roomDeleteConfirmationTimeoutMs ??
+    DEFAULT_ROOM_DELETE_CONFIRM_TIMEOUT_MS;
+  const roomDeleteConfirmationPacer = createRetryPacer({
+    initialDelayMs: roomDeleteConfirmationTimeoutMs,
+    maxDelayMs: roomDeleteConfirmationTimeoutMs,
+  });
+  const roomRollbackConfirmationTimeoutMs =
+    options.roomRollbackConfirmationTimeoutMs ??
+    DEFAULT_ROOM_ROLLBACK_CONFIRM_TIMEOUT_MS;
+  const roomRollbackConfirmationPacer = createRetryPacer({
+    initialDelayMs: roomRollbackConfirmationTimeoutMs,
+    maxDelayMs: roomRollbackConfirmationTimeoutMs,
+  });
+  const roomExpiryScheduleConfirmationTimeoutMs =
+    options.roomExpiryScheduleConfirmationTimeoutMs ??
+    DEFAULT_ROOM_EXPIRY_SCHEDULE_CONFIRM_TIMEOUT_MS;
+  const roomExpiryScheduleConfirmationPacer = createRetryPacer({
+    initialDelayMs: roomExpiryScheduleConfirmationTimeoutMs,
+    maxDelayMs: roomExpiryScheduleConfirmationTimeoutMs,
+  });
+  const closeBudgetMs =
+    options.closeBudgetMs ?? DEFAULT_ROOM_SERVICE_CLOSE_BUDGET_MS;
+  let closing = false;
+  let closePromise: Promise<void> | null = null;
   const playbackAuthorityByRoom = new Map<string, PlaybackAuthority>();
+  const expiredRoomCollectionEffects = new Map<
+    string,
+    Promise<RoomDeleteOutcome>
+  >();
 
   if (!runtimeStoreOption) {
     throw new Error("RuntimeStore is required");
@@ -237,6 +412,31 @@ export function createRoomService(options: {
         runtimeStore.isMemberTokenBlocked(roomCode, memberToken, currentTime),
       ));
   const roomJoinLocks = new Map<string, Promise<void>>();
+
+  async function releaseMessageSlotBestEffort(
+    roomCode: string,
+    key: string,
+    token: string,
+    slotKind: "share" | "playback",
+  ): Promise<void> {
+    try {
+      await runtimeStore.releaseMessageSlot(roomCode, key, token);
+    } catch (error) {
+      // This is rollback after the request's business outcome is already
+      // known. A Redis timeout here must not replace a useful validation,
+      // persistence, or version error with cleanup noise (#278 review).
+      try {
+        logEvent("message_slot_release_failed", {
+          roomCode,
+          slotKind,
+          result: "error",
+          error: error instanceof Error ? error.message : String(error),
+        });
+      } catch {
+        // Logging is diagnostic; it cannot become a second cleanup failure.
+      }
+    }
+  }
 
   async function acquireDistributedJoinLock(
     roomCode: string,
@@ -435,17 +635,217 @@ export function createRoomService(options: {
   }
 
   /**
-   * Room codes whose runtime teardown failed, retried on every later reaper
-   * pass. Kept because a failed teardown is otherwise unrecoverable: the
-   * persisted room and its expiry index are already gone, so nothing else will
-   * ever produce this code again (#237 review).
+   * One real teardown effect per room generation. A request may stop waiting
+   * for confirmation, but this promise stays alive until the guarded Redis
+   * write and every local mirror behind it have settled. The generation belongs
+   * in the identity: a stale effect must not hide cleanup for a later occupant
+   * that reused the same room code. Reusing each exact effect prevents a busy
+   * request path from turning one stalled teardown into duplicate commands.
    */
-  const pendingRuntimeTeardowns = new Set<string>();
+  type RuntimeTeardownEffect = {
+    expectedGeneration: string | null;
+    effect: Promise<boolean>;
+    /** One request-side cap shared by every waiter on this exact effect. */
+    requestConfirmation: Promise<boolean> | null;
+    confirmationTimedOut: boolean;
+  };
+
+  type RuntimeTeardownDebt = {
+    /** The effect currently responsible for settling this debt, if any. */
+    owner: RuntimeTeardownEffect | null;
+  };
+
+  /**
+   * Room codes whose runtime teardown is unfinished, and the exact effect that
+   * most recently took responsibility for each debt. Every debt is its own
+   * identity so a reaper candidate can prove, after its precondition awaits,
+   * that the debt it captured still exists. A null owner means that exact debt
+   * is waiting for a fresh attempt after an unreadable precondition or a
+   * terminal skip/failure. A newer generation effect, or observing a live
+   * persisted room, supersedes the whole debt record; an older effect may still
+   * settle and log its own outcome, but cannot resurrect or retain someone
+   * else's debt.
+   *
+   * Kept because a failed teardown is otherwise unrecoverable: the persisted
+   * room and its expiry index are already gone, so nothing else will ever
+   * produce this code again (#237 review, #277).
+   */
+  const pendingRuntimeTeardowns = new Map<string, RuntimeTeardownDebt>();
+  const runtimeTeardownEffects = new Map<
+    string,
+    Map<string | null, RuntimeTeardownEffect>
+  >();
+
+  function rememberRuntimeTeardownDebt(code: string): void {
+    if (!pendingRuntimeTeardowns.has(code)) {
+      // Do not replace an in-flight owner merely because a sibling precondition
+      // read was inconclusive. Its terminal result still answers this debt.
+      pendingRuntimeTeardowns.set(code, { owner: null });
+    }
+  }
+
+  function removeRuntimeTeardownEffect(
+    code: string,
+    entry: RuntimeTeardownEffect,
+  ): void {
+    const effectsByGeneration = runtimeTeardownEffects.get(code);
+    if (effectsByGeneration?.get(entry.expectedGeneration) !== entry) {
+      return;
+    }
+    effectsByGeneration.delete(entry.expectedGeneration);
+    if (effectsByGeneration.size === 0) {
+      runtimeTeardownEffects.delete(code);
+    }
+  }
+
+  function logRuntimeTeardownTerminal(
+    event:
+      "room_runtime_cleanup_late_settled" | "room_runtime_cleanup_late_failed",
+    code: string,
+    details: Record<string, unknown>,
+  ): void {
+    try {
+      logEvent(event, {
+        roomCode: code,
+        provider: persistence.provider,
+        pendingRetryCount: pendingRuntimeTeardowns.size,
+        ...details,
+      });
+    } catch {
+      // Diagnostics must not turn a settled cleanup effect into a rejection.
+    }
+  }
+
+  function startRuntimeTeardownEffect(
+    code: string,
+    expectedGeneration: string | null,
+  ): RuntimeTeardownEffect {
+    let effectsByGeneration = runtimeTeardownEffects.get(code);
+    const existing = effectsByGeneration?.get(expectedGeneration);
+    if (existing) {
+      // Ownership is assigned when an effect is CREATED, never when it is
+      // reused. A waiter may carry this generation across the room-read await;
+      // letting it reassign here would allow an old snapshot to take the debt
+      // back from a newer generation effect that started in the meantime.
+      return existing;
+    }
+
+    let effect: Promise<boolean>;
+    try {
+      effect = Promise.resolve(
+        runtimeStore.deleteRoom(code, expectedGeneration),
+      );
+    } catch (error) {
+      effect = Promise.reject(error);
+    }
+    const entry: RuntimeTeardownEffect = {
+      expectedGeneration,
+      effect,
+      requestConfirmation: null,
+      confirmationTimedOut: false,
+    };
+    if (!effectsByGeneration) {
+      effectsByGeneration = new Map();
+      runtimeTeardownEffects.set(code, effectsByGeneration);
+    }
+    effectsByGeneration.set(expectedGeneration, entry);
+    pendingRuntimeTeardowns.set(code, { owner: entry });
+
+    void effect.then(
+      (applied) => {
+        removeRuntimeTeardownEffect(code, entry);
+        const debt = pendingRuntimeTeardowns.get(code);
+        if (debt?.owner === entry) {
+          if (applied) {
+            pendingRuntimeTeardowns.delete(code);
+          } else {
+            debt.owner = null;
+          }
+        }
+        if (entry.confirmationTimedOut) {
+          logRuntimeTeardownTerminal(
+            "room_runtime_cleanup_late_settled",
+            code,
+            { result: applied ? "ok" : "skipped" },
+          );
+        }
+      },
+      (error: unknown) => {
+        removeRuntimeTeardownEffect(code, entry);
+        const debt = pendingRuntimeTeardowns.get(code);
+        if (debt?.owner === entry) {
+          debt.owner = null;
+        }
+        if (entry.confirmationTimedOut) {
+          logRuntimeTeardownTerminal("room_runtime_cleanup_late_failed", code, {
+            result: "error",
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      },
+    );
+    return entry;
+  }
+
+  async function awaitRuntimeTeardownEffect(
+    entry: RuntimeTeardownEffect,
+    caller: RuntimeReadCaller,
+  ): Promise<boolean> {
+    if (caller === "maintenance_pass") {
+      return await entry.effect;
+    }
+    if (!entry.requestConfirmation) {
+      entry.requestConfirmation = runtimeTeardownConfirmationPacer.capAttempt(
+        entry.effect,
+        runtimeTeardownConfirmationTimeoutMs,
+        () => {
+          entry.confirmationTimedOut = true;
+          return new RuntimeTeardownConfirmationTimeoutError(
+            runtimeTeardownConfirmationTimeoutMs,
+          );
+        },
+      );
+    }
+    return await entry.requestConfirmation;
+  }
+
+  function reportRuntimeTeardownWaitFailure(
+    code: string,
+    error: unknown,
+  ): void {
+    const unconfirmed =
+      error instanceof RuntimeTeardownConfirmationTimeoutError;
+    logEvent(
+      unconfirmed
+        ? "room_runtime_cleanup_unconfirmed"
+        : "room_runtime_cleanup_failed",
+      {
+        roomCode: code,
+        provider: persistence.provider,
+        result: unconfirmed ? "unconfirmed" : "error",
+        pendingRetryCount: pendingRuntimeTeardowns.size,
+        error: error instanceof Error ? error.message : String(error),
+      },
+    );
+  }
 
   async function collectRuntimeStateForDeletedRooms(
-    codes: Iterable<string>,
-  ): Promise<void> {
-    for (const code of new Set(codes)) {
+    pendingCandidates: Iterable<readonly [string, RuntimeTeardownDebt]>,
+    freshCodes: Iterable<string>,
+    caller: RoomReadCaller,
+  ): Promise<Set<string>> {
+    const settledCodes = new Set<string>();
+    const candidates = new Map<string, RuntimeTeardownDebt | undefined>();
+    for (const [code, debt] of pendingCandidates) {
+      candidates.set(code, debt);
+    }
+    // A fresh persisted-room deletion or explicit admin teardown supersedes a
+    // backlog snapshot for the same code and owns a new cleanup decision.
+    for (const code of freshCodes) {
+      candidates.set(code, undefined);
+    }
+
+    for (const [code, expectedDebt] of candidates) {
       // Defence in depth behind the allocation-time check: a teardown queued
       // for retry could otherwise fire after its code came back into use — the
       // residue it was queued for may have expired on its own in the meantime,
@@ -459,45 +859,158 @@ export function createRoomService(options: {
       // teardown is about. Reading it after the absence check below left a
       // second window: a code recycled between the two reads handed us the NEW
       // room's generation, which then matched and wiped it (#237 review).
+      // It is re-read after the room lookup as a CONFIRMATION: otherwise a
+      // waiter carrying this old pin across that await can retake retry-debt
+      // ownership from a newer generation effect (#277 review).
       let expectedGeneration: string | null;
       try {
-        expectedGeneration = await runtimeStore.getRoomGeneration(code);
+        expectedGeneration = await runtimeStore.getRoomGeneration(code, caller);
       } catch {
-        pendingRuntimeTeardowns.add(code);
+        rememberRuntimeTeardownDebt(code);
         continue;
       }
 
       let currentRoom: PersistedRoom | null;
       try {
-        currentRoom = await roomStore.getRoom(code);
+        currentRoom = await roomStore.getRoom(code, caller);
       } catch {
         // A read failure is "unknown", NOT "absent". Treating it as absent made
         // this guard fail in exactly the conditions that queue teardowns in the
         // first place. Keep the debt and try again later.
-        pendingRuntimeTeardowns.add(code);
+        rememberRuntimeTeardownDebt(code);
         continue;
       }
       if (currentRoom) {
         pendingRuntimeTeardowns.delete(code);
+        settledCodes.add(code);
+        continue;
+      }
+
+      let confirmedGeneration: string | null;
+      try {
+        confirmedGeneration = await runtimeStore.getRoomGeneration(
+          code,
+          caller,
+        );
+      } catch {
+        rememberRuntimeTeardownDebt(code);
+        continue;
+      }
+      if (confirmedGeneration !== expectedGeneration) {
+        // This invocation's absence snapshot and generation pin no longer name
+        // one room instance. A current/newer effect owns any cleanup debt; this
+        // stale waiter must not create, reuse, or take ownership of an effect.
+        continue;
+      }
+      if (
+        expectedDebt !== undefined &&
+        pendingRuntimeTeardowns.get(code) !== expectedDebt
+      ) {
+        // This backlog item was settled or superseded while its preconditions
+        // were in flight. It no longer licenses another teardown effect.
         continue;
       }
       try {
         // The delete only applies while that generation still holds. Both
         // guards around it are check-then-act; no arrangement of them makes the
         // delete itself conditional, which is what actually closes the race.
-        await runtimeStore.deleteRoom(code, expectedGeneration);
-        pendingRuntimeTeardowns.delete(code);
+        const effect = startRuntimeTeardownEffect(code, expectedGeneration);
+        await awaitRuntimeTeardownEffect(effect, caller);
+        settledCodes.add(code);
       } catch (error) {
-        pendingRuntimeTeardowns.add(code);
-        logEvent("room_runtime_cleanup_failed", {
-          roomCode: code,
-          provider: persistence.provider,
-          result: "error",
-          pendingRetryCount: pendingRuntimeTeardowns.size,
-          error: error instanceof Error ? error.message : String(error),
-        });
+        reportRuntimeTeardownWaitFailure(code, error);
       }
     }
+    return settledCodes;
+  }
+
+  /**
+   * One effect: the guarded delete AND everything a successful one owes.
+   *
+   * They belong together because a reader may stop waiting. The cap below
+   * answers that reader without cancelling the command, so anything left
+   * outside this chain — the reclamation metric, the runtime teardown — would
+   * simply not happen once the delete lands late, and each caller would have to
+   * grow its own compensation for it (#277 review).
+   */
+  async function collectExpiredRoom(code: string): Promise<RoomDeleteOutcome> {
+    const outcome = await roomStore.deleteExpiredRoom(code, now());
+    if (outcome === "superseded") {
+      // Nothing of that room to collect, and the runtime state under this code
+      // belongs to whoever holds it now — the one case where the teardown would
+      // be actively wrong.
+      return outcome;
+    }
+    // Counted here as well as in the sweep: a room read between its expiry
+    // instant and the next pass dies on this path instead, and leaving it out
+    // would make reclamations look like they trail room creations forever.
+    //
+    // Only the effect whose delete actually removed the record counts it. Lazy
+    // readers now share one effect below, but the reaper's sweep can still race
+    // it; counting an `already_deleted` arrival would meter one room twice,
+    // which is the exact defect this counter exists to remove (#254 review).
+    if (outcome === "deleted") {
+      options.metricsCollector?.recordRoomsExpiredDeleted(1);
+    }
+    // Same helper as the reaper: it refuses to tear down a code that has
+    // already been recycled, and queues a failed teardown for retry.
+    await collectRuntimeStateForDeletedRooms([], [code], "request");
+    return outcome;
+  }
+
+  function getOrStartExpiredRoomCollection(
+    code: string,
+  ): Promise<RoomDeleteOutcome> {
+    const existing = expiredRoomCollectionEffects.get(code);
+    if (existing) {
+      return existing;
+    }
+
+    // One real, shutdown-tracked delete effect per room code while its guarded
+    // outcome is still unknown. Retries cap only their waits on this promise;
+    // they must add neither another tracked wrapper nor another Redis delete.
+    const effect = roomDeleteConfirmationPacer.trackCall(
+      collectExpiredRoom(code),
+    );
+    expiredRoomCollectionEffects.set(code, effect);
+    void effect.then(
+      () => {
+        if (expiredRoomCollectionEffects.get(code) === effect) {
+          expiredRoomCollectionEffects.delete(code);
+        }
+      },
+      () => {
+        if (expiredRoomCollectionEffects.get(code) === effect) {
+          expiredRoomCollectionEffects.delete(code);
+        }
+      },
+    );
+    return effect;
+  }
+
+  /**
+   * Builds the unconfirmed-resolution error AND records it, in one place.
+   *
+   * The wire answer is `internal_error` for every trigger, so this log line is
+   * the only thing that can tell an expected retryable timing apart from an
+   * ordinary internal failure. Logging at each throw site instead left two of
+   * the three triggers silent, which is how the diagnosis this error exists to
+   * carry never reached anyone (#277 review).
+   */
+  function unconfirmedRoomResolution(
+    code: string,
+    trigger: RoomExpiryResolutionUnconfirmedTrigger,
+    timeoutMs?: number,
+  ): RoomExpiryResolutionUnconfirmedError {
+    logEvent("room_expiry_delete_unconfirmed", {
+      roomCode: code,
+      provider: persistence.provider,
+      trigger,
+      result: "unconfirmed",
+      confirmation: "unconfirmed",
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    });
+    return new RoomExpiryResolutionUnconfirmedError(code, trigger, timeoutMs);
   }
 
   async function resolveRoom(code: string): Promise<PersistedRoom | null> {
@@ -506,13 +1019,105 @@ export function createRoomService(options: {
       return null;
     }
     if (room.expiresAt !== null && room.expiresAt <= now()) {
-      await roomStore.deleteRoom(code);
-      // Same helper as the reaper: it refuses to tear down a code that has
-      // already been recycled, and queues a failed teardown for retry.
-      await collectRuntimeStateForDeletedRooms([code]);
+      // `close()` may have run while the room read above was in flight. Do not
+      // admit a new lazy-delete effect after its shutdown snapshot, but do not
+      // call the room absent either: another node may already have revived the
+      // stale snapshot. The caller keeps its session and may retry elsewhere.
+      if (closing) {
+        throw unconfirmedRoomResolution(code, "service_closing");
+      }
+      // The wait may end while the effect does not: it still holds the delete
+      // and everything a successful one owes, and its final result can still be
+      // `superseded`, so this reader fails retryably instead of claiming
+      // confirmed absence.
+      const outcome = await roomDeleteConfirmationPacer.capWait(
+        getOrStartExpiredRoomCollection(code),
+        roomDeleteConfirmationTimeoutMs,
+        () =>
+          unconfirmedRoomResolution(
+            code,
+            "delete_timeout",
+            roomDeleteConfirmationTimeoutMs,
+          ),
+      );
+      if (outcome === "superseded") {
+        // The code no longer carries the expired record this read decided
+        // against: an update cleared its expiry, or a different room took the
+        // code. Answered from a fresh read rather than from the snapshot that is
+        // now known to be stale. A room that reads as expired AGAIN remains an
+        // unconfirmed resolution instead of looping back into another delete.
+        const fresh = await roomStore.getRoom(code);
+        if (!fresh) {
+          return null;
+        }
+        if (fresh.expiresAt !== null && fresh.expiresAt <= now()) {
+          // The guard declined the old delete, but this later snapshot has now
+          // expired too. No delete has confirmed this room absent; let the
+          // caller retry rather than collapsing a still-present record to null.
+          throw unconfirmedRoomResolution(
+            code,
+            "still_expired_after_superseded",
+          );
+        }
+        return fresh;
+      }
       return null;
     }
     return room;
+  }
+
+  async function closeRoomService(): Promise<void> {
+    const deadline = performance.now() + closeBudgetMs;
+    const remainingBudgetMs = (): number =>
+      Math.max(deadline - performance.now(), 0);
+
+    // Drain the outer delete chain first. A delete that settles here may start
+    // a runtime teardown only after its Redis outcome arrives, so taking both
+    // pacer snapshots together would let that nested effect escape shutdown.
+    await roomDeleteConfirmationPacer.settleTracked(remainingBudgetMs());
+    const remaining = remainingBudgetMs();
+    if (remaining > 0) {
+      await runtimeTeardownConfirmationPacer.settleTracked(remaining);
+    }
+    // Independent of the two above — an orphan rollback starts nothing nested —
+    // but it is still an effect that outlived its request, so it owes this
+    // lifecycle boundary the same report.
+    const remainingForRollbacks = remainingBudgetMs();
+    if (remainingForRollbacks > 0) {
+      await roomRollbackConfirmationPacer.settleTracked(remainingForRollbacks);
+    }
+    const remainingForExpirySchedules = remainingBudgetMs();
+    if (remainingForExpirySchedules > 0) {
+      await roomExpiryScheduleConfirmationPacer.settleTracked(
+        remainingForExpirySchedules,
+      );
+    }
+
+    const pendingRoomDeletions = roomDeleteConfirmationPacer.trackedCount();
+    const pendingRoomRollbacks = roomRollbackConfirmationPacer.trackedCount();
+    const pendingRoomExpirySchedules =
+      roomExpiryScheduleConfirmationPacer.trackedCount();
+    // The debt ledger is the source of truth, not the request confirmation
+    // pacer. A fast rejection or guarded skip leaves no tracked request, but its
+    // ownerless ledger entry is still the only trail to runtime state whose
+    // persisted room has already gone.
+    const pendingRuntimeTeardownCount = pendingRuntimeTeardowns.size;
+    if (
+      pendingRoomDeletions > 0 ||
+      pendingRuntimeTeardownCount > 0 ||
+      pendingRoomRollbacks > 0 ||
+      pendingRoomExpirySchedules > 0
+    ) {
+      logEvent("room_service_close_unfinished", {
+        provider: persistence.provider,
+        pendingRoomDeletions,
+        pendingRuntimeTeardowns: pendingRuntimeTeardownCount,
+        pendingRoomRollbacks,
+        pendingRoomExpirySchedules,
+        budgetMs: closeBudgetMs,
+        result: "timeout",
+      });
+    }
   }
 
   function getPlaybackAuthority(roomCode: string): PlaybackAuthority | null {
@@ -703,6 +1308,162 @@ export function createRoomService(options: {
     return { session, persistedRoom, activeRoom };
   }
 
+  /**
+   * Make a memberless room we may have created collectable again.
+   *
+   * Expiring rather than deleting: `updateRoom` is the only conditional
+   * primitive the store has, and a room marked expired is collected by the
+   * reaper and can never be mistaken for a live one. A delete by code would
+   * remove whatever holds the code by now — between the failure and this line
+   * an admin can expire our still-memberless room and another request can take
+   * the code, and its owner was already told their creation succeeded
+   * (#237 review).
+   *
+   * What it prevents is a PERMANENT orphan: no members and no `expiresAt` is
+   * exactly what the reaper never collects, so failing to write it holds the
+   * code and the room total until an operator intervenes.
+   *
+   * Both callers reach it because a write MAY have landed, not because one
+   * did: the generation stamp that was declined or capped, and a `createRoom`
+   * that stopped answering. The identity check below is what makes that safe —
+   * a room under this code whose `joinToken` is not ours is not ours to expire.
+   *
+   * A conflict is not by itself evidence that there is nothing to collect. It
+   * only says the record moved since we created it — which is true both when
+   * the code changed hands (nothing of ours survives) and when an admin merely
+   * touched OUR still-memberless room (the orphan is still there). The two are
+   * told apart by re-reading, never assumed.
+   *
+   * It can also be refused before it issues, when the create that owes it took
+   * the last admission slot and is still holding it. That is reported like any
+   * other residue and not given reserved capacity: admission's whole value is
+   * being ONE number bounding ioredis's queue, and a second class inside it
+   * would not shrink the queue that caused the refusal — the create is still
+   * in it. What an operator needs is the room code, which the log carries.
+   */
+  async function expireOrphanedRoom(
+    target: { code: string; joinToken: string },
+    reason: string,
+    session: Session,
+  ): Promise<void> {
+    // `close()` may have run while the create that owes this rollback was
+    // still in flight — a session handler is allowed to keep going past the
+    // drain timeout. An effect admitted after the shutdown snapshot is one
+    // nobody waits for and nobody reports, so it is refused here for the same
+    // reason a lazy delete is, and said out loud instead (#277 review).
+    if (closing) {
+      logEvent(
+        "room_rollback_failed",
+        {
+          sessionId: session.id,
+          roomCode: target.code,
+          provider: persistence.provider,
+          result: "error",
+          reason,
+          error: "service_closing",
+        },
+        { level: "error" },
+      );
+      return;
+    }
+    // Two lifetimes, like every other bounded effect here: the request stops
+    // waiting on its own deadline, the rollback keeps going. It has to, because
+    // its write half is `updateRoom`'s CAS — deliberately uncapped in the store
+    // — so a request that simply awaited it would hang on the compensation
+    // instead of on the create, and the cap above would buy nothing. Waiting
+    // less does not make the orphan more likely: the effect either lands or
+    // reports, and shutdown drains what is still out (#277 review).
+    const effect = roomRollbackConfirmationPacer.trackCall(
+      runOrphanExpiry(target, reason, session),
+    );
+    try {
+      await roomRollbackConfirmationPacer.capWait(
+        effect,
+        roomRollbackConfirmationTimeoutMs,
+        () =>
+          new Error(
+            `Room ${target.code} rollback went unconfirmed for ${roomRollbackConfirmationTimeoutMs}ms.`,
+          ),
+      );
+    } catch {
+      logEvent(
+        "room_rollback_unconfirmed",
+        {
+          sessionId: session.id,
+          roomCode: target.code,
+          provider: persistence.provider,
+          result: "timeout",
+          reason,
+          timeoutMs: roomRollbackConfirmationTimeoutMs,
+        },
+        { level: "error" },
+      );
+    }
+  }
+
+  /** The rollback itself. Reports its own residue and never rejects. */
+  async function runOrphanExpiry(
+    target: { code: string; joinToken: string },
+    reason: string,
+    session: Session,
+  ): Promise<void> {
+    // Every path out of the block below either returns or names a residue, so
+    // there is no initial value to be shadowed.
+    let rollbackResidue: string;
+    try {
+      // Attempts against a live conflict, not a retry schedule. There is no
+      // re-read between them any more: pinning by INSTANCE instead of by
+      // version made the loop's other job disappear — the store answers
+      // `not_found` for a code that changed hands, so a conflict can now mean
+      // only that a concurrent writer changed the body between the store's own
+      // read and its CAS, and the next attempt reads the new one.
+      for (
+        let attempt = 0;
+        attempt < ROOM_ROLLBACK_MAX_ATTEMPTS;
+        attempt += 1
+      ) {
+        const rollback = await roomStore.updateRoom(
+          target.code,
+          // The INSTANCE, not the version we created at: an admin can touch
+          // this still-memberless room, and a version-exact guard would decline
+          // the very change that makes the rollback matter — the same reason
+          // `deleteRoom` pins this way. A replacement that took the code is at
+          // version 0 too, so the version could not name our room anyway
+          // (#277 review).
+          { joinToken: target.joinToken },
+          { expiresAt: now() },
+          {
+            boundedBy:
+              "room-service: orphan rollback confirmation deadline (the request stops waiting; this effect does not)",
+          },
+        );
+        // `not_found` covers both "already collected" and "a different room
+        // holds this code" — neither owes us anything.
+        if (rollback.ok || rollback.reason === "not_found") {
+          return;
+        }
+      }
+      rollbackResidue = "version_conflict";
+    } catch (rollbackError) {
+      rollbackResidue =
+        rollbackError instanceof Error
+          ? rollbackError.message
+          : String(rollbackError);
+    }
+    logEvent(
+      "room_rollback_failed",
+      {
+        sessionId: session.id,
+        roomCode: target.code,
+        provider: persistence.provider,
+        result: "error",
+        reason,
+        error: rollbackResidue,
+      },
+      { level: "error" },
+    );
+  }
+
   async function withVersionRetry<T = PersistedRoom>(
     roomCode: string,
     action: (room: PersistedRoom) => Promise<T | null>,
@@ -848,10 +1609,48 @@ export function createRoomService(options: {
         return { room: latestRoom, joinTargetState };
       }
 
-      const result = await roomStore.updateRoom(args.roomCode, room.version, {
-        ...(room.expiresAt === null ? {} : { expiresAt: null }),
-        lastActiveAt: currentTime,
-      });
+      const revives = room.expiresAt !== null;
+      let result: RoomUpdateResult;
+      try {
+        result = await roomStore.updateRoom(args.roomCode, room.version, {
+          ...(revives ? { expiresAt: null } : {}),
+          lastActiveAt: currentTime,
+        });
+      } catch (error) {
+        // The write is capped like any other request command, so it can answer
+        // this join while still landing later. When it was REVIVING a room —
+        // the room was counting down and this join was what kept it alive — a
+        // late landing leaves it alive with nobody seated: memberless and with
+        // no `expiresAt`, the one shape no expiry sweep collects.
+        //
+        // Reported, not compensated, and that is the same trade the leave's own
+        // expiry write takes: undoing it means writing the countdown back, and
+        // by then the room may belong to a join that DID succeed. The condition
+        // is an operator-visible one that predates these bounds (#277).
+        // Only the CAS. `updateRoom` caps its read half too, and a timeout
+        // THERE means the write was never issued — confirmed not to have
+        // happened, not possibly late. Reporting a revival that provably did
+        // not occur is a false alarm on the one line an operator would act on.
+        if (
+          revives &&
+          error instanceof RedisStoreUnavailableError &&
+          error.reason === "timeout" &&
+          error.operationName === "update_room_cas"
+        ) {
+          logEvent(
+            "room_join_revive_unconfirmed",
+            {
+              sessionId: args.session.id,
+              roomCode: args.roomCode,
+              provider: persistence.provider,
+              result: "timeout",
+              reason: "join_room_revive_unconfirmed",
+            },
+            { level: "error" },
+          );
+        }
+        throw error;
+      }
       if (!result.ok) {
         return null;
       }
@@ -942,36 +1741,51 @@ export function createRoomService(options: {
     const leavingDisplayName = session.displayName;
     const leavingJoinedAt = session.joinedAt;
     const sessionSnapshot = snapshotJoinedSession(session);
-    const removal = session.memberId
-      ? runtimeStore.removeMember(roomCode, session.memberId, session)
-      : {
-          room: runtimeStore.getRoom(roomCode),
-          roomEmpty: false,
-          removed: false,
-        };
-    // The session is passed so the STORE decides whether this leave still owns
-    // the identity, against the shared member binding. Gating on `removal.removed`
-    // instead only worked within one node: the mirrored store returns the local
-    // removal, so after a member reconnected onto another node the old node still
-    // considered its stale session the current member and would revoke the token
-    // the new node was using (#237 review).
-
+    let removal: {
+      room: ActiveRoom | null;
+      roomEmpty: boolean;
+      removed: boolean;
+      durable?: Promise<void>;
+    } = {
+      room: runtimeStore.getRoom(roomCode),
+      roomEmpty: false,
+      removed: false,
+    };
     // Recomputed from the shared view inside the try; the catch reads it too.
-    let roomEmpty = removal.roomEmpty;
+    let roomEmpty = false;
 
     try {
-      // Inside the try: revoking is a durable write that now rejects when it
-      // fails, and outside the recovery path a failure left the member removed
-      // from the runtime while `clearSessionRoom` had not run — the client got
-      // an internal error still believing it was joined, with no runtime
-      // membership behind it (#237 review). `restoreLeaveState` in the catch
-      // re-adds the member with the snapshot token, undoing both.
+      // REVOKING COMES FIRST, and that ordering is what removes the need for a
+      // compensation on this path. The revocation is bounded (#277), so it can
+      // answer its caller while unanswered; done after the removal, every such
+      // answer left a member torn out of the runtime that something had to put
+      // back, and the write that put them back was itself unguarded, unbounded
+      // and reached for by a caller who no longer knew what was true. Done
+      // first, a revocation that fails or goes unanswered leaves the member
+      // exactly where they were: the leave fails and there is nothing to undo.
+      //
+      // The session is passed so the STORE decides whether this leave still
+      // owns the identity, against the shared member binding — which is a live
+      // binding here, because the removal that erases it has not run yet.
+      // Gating on `removal.removed` instead only worked within one node: the
+      // mirrored store returns the local removal, so after a member reconnected
+      // onto another node the old node still considered its stale session the
+      // current member and would revoke the token the new node was using
+      // (#237 review).
       if (reason === "client-request" && session.memberId) {
         await runtimeStore.revokeMemberToken(
           roomCode,
           session.memberId,
           session,
         );
+      }
+      if (session.memberId) {
+        removal = runtimeStore.removeMember(
+          roomCode,
+          session.memberId,
+          session,
+        );
+        roomEmpty = removal.roomEmpty;
       }
       await runtimeStore.flush?.();
       // The removal's REAL outcome, which `flush` cannot give: it waits on the
@@ -1077,32 +1891,147 @@ export function createRoomService(options: {
       }
 
       const expiresAt = now() + persistence.emptyRoomTtlMs;
-      const updatedRoom = await withVersionRetry(roomCode, async (room) => {
-        const result = await roomStore.updateRoom(roomCode, room.version, {
-          expiresAt,
-          lastActiveAt: now(),
-        });
-        if (!result.ok) {
-          return null;
+      // The EFFECT owns its terminal report, independently of whoever is
+      // waiting. The leave stops waiting on its own deadline, and after that a
+      // late answer reaches nobody through the returned promise — so a write
+      // that finally lands, or finally fails, would leave the timeout line
+      // standing as the last word about a room whose expiry did get scheduled
+      // (#266, #277 review). Its sibling `runOrphanExpiry` reports from inside
+      // the effect for the same reason.
+      //
+      // Two lifetimes: the write keeps going, and it SHOULD — landing late is
+      // exactly the wanted outcome here, since the room really is empty and
+      // really should expire. That is also why the store call declares
+      // `boundedBy` rather than taking the request cap: a capped read would END
+      // the effect at the first timeout and the CAS would never be issued.
+      //
+      // ONE attempt, pinned to the version this leave judged empty against —
+      // deliberately NOT `withVersionRetry`. For this write a version conflict
+      // is not "try again with a fresher version", it is "the premise changed":
+      // the room was judged empty from the shared view at `persistedRoom`, and
+      // anything that moved it since may have put somebody back in. A retry
+      // loop launders that into a newer version and writes the old expiry over
+      // a room a join has just revived — the reaper then deletes a room that
+      // still has members, which is the #237 hazard the shared-view read exists
+      // to prevent, re-entered through the back door. Emptiness cannot be part
+      // of the CAS (membership lives in the other store), so the version this
+      // leave read IS the premise, and declining is the whole answer (#277).
+      const scheduleExpiry = async (): Promise<PersistedRoom | null> => {
+        let scheduled: PersistedRoom | null = null;
+        let scheduleError: unknown;
+        try {
+          const result = await roomStore.updateRoom(
+            roomCode,
+            // BOTH: the instance, because this effect may reach Redis long
+            // after the leave stopped waiting and a version alone is not an
+            // identity — a replacement that took the freed code starts at
+            // version 0 like every other new room, and a leave that saw
+            // version 0 is the ordinary case for a room its creator never
+            // joined. And the version, because it is the premise: the room was
+            // judged empty at exactly this state (#277 review).
+            {
+              joinToken: persistedRoom.joinToken,
+              version: persistedRoom.version,
+            },
+            { expiresAt, lastActiveAt: now() },
+            {
+              boundedBy:
+                "room-service: empty-room expiry scheduling deadline (the leave stops waiting; this effect does not)",
+            },
+          );
+          scheduled = result.ok ? result.room : null;
+        } catch (error) {
+          scheduleError = error;
         }
-        return result.room;
-      });
-
-      if (!updatedRoom) {
-        throw new RoomServiceError(
-          "internal_error",
-          INTERNAL_SERVER_ERROR_MESSAGE,
-          "internal_error",
-          { roomCode, reason: "leave_room_expiry_schedule_failed" },
+        if (scheduled) {
+          logEvent("room_expiry_scheduled", {
+            roomCode,
+            version: scheduled.version,
+            expiresAt,
+            result: "ok",
+          });
+          return scheduled;
+        }
+        // The LEAVE itself is already done: the member was removed and
+        // `clearSessionRoom` ran long before this write. What failed is the
+        // ROOM's bookkeeping — scheduling the expiry of a room nobody is in.
+        //
+        // Throwing used to undo all of it, because `restoreLeaveState` in the
+        // catch re-seats the member. That put a member back into a room they
+        // had successfully left, and left the room body saying "expiring"
+        // while it had an occupant again — the one shape neither collect path
+        // can judge, since membership lives in the other store and no write
+        // spans both. Reporting the room that may now be an orphan keeps the
+        // leave that succeeded and leaves exactly one thing wrong instead of
+        // two (#277).
+        logEvent(
+          "room_leave_orphan_possible",
+          {
+            sessionId: session.id,
+            roomCode,
+            remoteAddress: session.remoteAddress,
+            origin: session.origin,
+            provider: persistence.provider,
+            reason: "leave_room_expiry_schedule_failed",
+            ...(scheduleError === undefined
+              ? {}
+              : {
+                  error:
+                    scheduleError instanceof Error
+                      ? scheduleError.message
+                      : String(scheduleError),
+                }),
+          },
+          { level: "error" },
         );
-      }
+        return null;
+      };
 
-      logEvent("room_expiry_scheduled", {
-        roomCode,
-        version: updatedRoom.version,
-        expiresAt,
-        result: "ok",
-      });
+      let updatedRoom: PersistedRoom | null = null;
+      if (closing) {
+        // An effect admitted after the shutdown snapshot is one nobody waits
+        // for and nobody drains, so it is refused here — the same rule the
+        // lazy delete follows — and reported as the orphan risk it is.
+        logEvent(
+          "room_leave_orphan_possible",
+          {
+            sessionId: session.id,
+            roomCode,
+            remoteAddress: session.remoteAddress,
+            origin: session.origin,
+            provider: persistence.provider,
+            reason: "leave_room_expiry_schedule_failed",
+            error: "service_closing",
+          },
+          { level: "error" },
+        );
+      } else {
+        updatedRoom = await roomExpiryScheduleConfirmationPacer
+          .capWait(
+            roomExpiryScheduleConfirmationPacer.trackCall(scheduleExpiry()),
+            roomExpiryScheduleConfirmationTimeoutMs,
+            () =>
+              new Error(
+                `Room ${roomCode} expiry scheduling went unconfirmed for ${roomExpiryScheduleConfirmationTimeoutMs}ms.`,
+              ),
+          )
+          // Only the WAIT ended. Said as its own fact, and never as the
+          // room's: the effect above is still out and owns the last word.
+          .catch(() => {
+            logEvent(
+              "room_expiry_schedule_unconfirmed",
+              {
+                sessionId: session.id,
+                roomCode,
+                provider: persistence.provider,
+                result: "timeout",
+                timeoutMs: roomExpiryScheduleConfirmationTimeoutMs,
+              },
+              { level: "error" },
+            );
+            return null;
+          });
+      }
 
       logEvent("room_left", {
         sessionId: session.id,
@@ -1114,7 +2043,10 @@ export function createRoomService(options: {
         result: "ok",
       });
 
-      return { room: updatedRoom, memberRemoved: removal.removed };
+      return {
+        room: updatedRoom ?? persistedRoom,
+        memberRemoved: removal.removed,
+      };
     } catch (error) {
       const reason =
         error instanceof RoomServiceError &&
@@ -1228,6 +2160,14 @@ export function createRoomService(options: {
   }
 
   return {
+    close() {
+      if (!closePromise) {
+        // Close lazy-delete admission before the drain takes its first snapshot.
+        closing = true;
+        closePromise = closeRoomService();
+      }
+      return closePromise;
+    },
     /**
      * Tear down a deleted room's runtime state, guarded and retried.
      *
@@ -1240,10 +2180,11 @@ export function createRoomService(options: {
       // that drains it, and the standalone global-admin process never runs the
       // reaper — an admin close/expire whose teardown failed there would have
       // queued a retry nothing ever performed (#237 review).
-      await collectRuntimeStateForDeletedRooms([
-        ...pendingRuntimeTeardowns,
-        code,
-      ]);
+      await collectRuntimeStateForDeletedRooms(
+        pendingRuntimeTeardowns,
+        [code],
+        "request",
+      );
     },
     async createRoomForSession(session, displayName) {
       setSessionDisplayName(session, displayName);
@@ -1251,6 +2192,8 @@ export function createRoomService(options: {
 
       const createdAt = now();
       let room: PersistedRoom | null = null;
+      /** Set when the loop stopped because the store stopped answering. */
+      let createResidue: RedisStoreUnavailableError | null = null;
       for (let attempt = 0; attempt < 5; attempt += 1) {
         const roomCode = nextRoomCode();
         // Room codes are recycled, so a code is only safe to hand out once no
@@ -1271,24 +2214,56 @@ export function createRoomService(options: {
         if (dirty) {
           continue;
         }
+        // Held so a create that stops answering can still be identified: the
+        // room it may build is fully determined by this code and this token.
+        const joinToken = generateToken();
         try {
           room = await roomStore.createRoom({
             code: roomCode,
-            joinToken: generateToken(),
+            joinToken,
             createdAt,
             ownerMemberId: session.id,
             ownerDisplayName: session.displayName,
           });
           break;
-        } catch {
+        } catch (error) {
           room = null;
+          if (!(error instanceof RedisStoreUnavailableError)) {
+            // The code was taken, or the index write failed. Another code can
+            // still work, which is what this loop is for.
+            continue;
+          }
+          // The store is not answering, so no other code will fare better —
+          // and this is the write whose late landing is not a no-op. Expiring
+          // what may exist is the same compensation an unstamped room gets, for
+          // the same reason: no members and no `expiresAt` is precisely what
+          // the reaper never collects (#277).
+          //
+          // Stated as "unless admission refused it", not "if it timed out":
+          // refusal is the one answer here that PROVES no command was issued,
+          // so it is the exception that has to be named. Any other way of not
+          // answering leaves a write that may land, and compensating one that
+          // did not is free — the rollback reads `not_found` and stops.
+          if (error.reason !== "admission") {
+            await expireOrphanedRoom(
+              { code: roomCode, joinToken },
+              "room_create_unconfirmed",
+              session,
+            );
+          }
+          createResidue = error;
+          break;
         }
       }
       if (!room) {
         logEvent("room_persist_failed", {
           sessionId: session.id,
           result: "error",
-          reason: "room_create_conflict",
+          reason:
+            createResidue === null
+              ? "room_create_conflict"
+              : "room_create_unconfirmed",
+          ...(createResidue === null ? {} : { error: createResidue.message }),
         });
         throw new RoomServiceError(
           "internal_error",
@@ -1301,38 +2276,69 @@ export function createRoomService(options: {
       // still owed for the code's previous occupant was decided against the old
       // one and will now decline.
       //
-      // On failure the persisted room has to go with it: it would otherwise sit
-      // there with no members and no `expiresAt`, which the reaper never
-      // collects, holding its code and counting towards room totals forever
-      // (#237 review).
-      try {
-        await runtimeStore.markRoomGeneration(room.code, randomUUID());
-      } catch (error) {
-        // CAS on the version we just created, not a delete by code. Between the
-        // failure and this line an admin can expire the (still memberless) room
-        // and another request can take the code — deleting by code would then
-        // remove the replacement out from under its owner, who had already been
-        // told the creation succeeded (#237 review).
-        //
-        // Expiring rather than deleting: `updateRoom` is the only conditional
-        // primitive the store has, and a room marked expired is collected by the
-        // reaper and can never be mistaken for a live one.
-        await roomStore
-          .updateRoom(room.code, room.version, { expiresAt: now() })
-          .catch(() => undefined);
+      // When it does not land the persisted room has to go with it: it would
+      // otherwise sit there with no members and no `expiresAt`, which the
+      // reaper never collects, holding its code and counting towards room
+      // totals forever (#237 review).
+      //
+      // The stamp is capped now (#277), so "did not land" also covers a write
+      // that is merely still out there. That case converges without help: the
+      // rolled-back room is reaped, and the teardown reads the generation when
+      // it runs — finding this late stamp and deleting under it, or finding the
+      // older value and leaving a tombstone the late stamp then declines
+      // against. Neither outcome can reach a room this code goes on to serve.
+      const persistedRoom = room;
+      const rollbackUnstampedRoom = async (
+        reason: string,
+        error?: unknown,
+      ): Promise<never> => {
+        // Until #277 only a Redis error could reach this path and the failure
+        // was swallowed; capping the stamp made it reachable by a timeout and
+        // by a lost code too, so what the rollback could not do is now said
+        // out loud by `expireOrphanedRoom`.
+        await expireOrphanedRoom(persistedRoom, reason, session);
         logEvent("room_persist_failed", {
           sessionId: session.id,
-          roomCode: room.code,
+          roomCode: persistedRoom.code,
           provider: persistence.provider,
           result: "error",
-          reason: "room_generation_mark_failed",
-          error: error instanceof Error ? error.message : String(error),
+          reason,
+          ...(error === undefined
+            ? {}
+            : {
+                error: error instanceof Error ? error.message : String(error),
+              }),
         });
         throw new RoomServiceError(
           "internal_error",
           INTERNAL_SERVER_ERROR_MESSAGE,
           "internal_error",
         );
+      };
+      let stamped = false;
+      try {
+        // Pinned immediately before the stamp, and by THIS request: the stamp
+        // is conditional on it, so a stamp that lands after we stopped waiting
+        // is a no-op rather than an overwrite of the next occupant's generation
+        // (#277). Re-reading the pin inside the store would reopen exactly that
+        // hole — a read answered late would pin the successor's value and the
+        // guard would wave the stale stamp through.
+        const pinnedGeneration = await runtimeStore.getRoomGeneration(
+          persistedRoom.code,
+        );
+        stamped = await runtimeStore.markRoomGeneration(
+          persistedRoom.code,
+          randomUUID(),
+          pinnedGeneration,
+        );
+      } catch (error) {
+        await rollbackUnstampedRoom("room_generation_mark_failed", error);
+      }
+      if (!stamped) {
+        // The pin no longer held: a teardown owed for the previous occupant
+        // tombstoned the key, or the code changed hands. Either way this room
+        // instance was never stamped, so it must not go live.
+        await rollbackUnstampedRoom("room_generation_superseded");
       }
 
       const memberToken = generateToken();
@@ -1475,10 +2481,12 @@ export function createRoomService(options: {
       const currentTime = now();
       const actorId = session.memberId ?? session.id;
       const shareDedupKey = `share:${actorId}:${video.url}:${playback?.seq ?? 0}`;
+      const shareDedupToken = randomUUID();
       if (
         !(await runtimeStore.tryClaimMessageSlot(
           access.persistedRoom.code,
           shareDedupKey,
+          shareDedupToken,
           currentTime + 5_000,
         ))
       ) {
@@ -1540,17 +2548,21 @@ export function createRoomService(options: {
           },
         );
       } catch (error) {
-        await runtimeStore.releaseMessageSlot(
+        await releaseMessageSlotBestEffort(
           access.persistedRoom.code,
           shareDedupKey,
+          shareDedupToken,
+          "share",
         );
         throw error;
       }
 
       if (!room) {
-        await runtimeStore.releaseMessageSlot(
+        await releaseMessageSlotBestEffort(
           access.persistedRoom.code,
           shareDedupKey,
+          shareDedupToken,
+          "share",
         );
         logEvent("room_persist_failed", {
           roomCode: access.persistedRoom.code,
@@ -1590,11 +2602,13 @@ export function createRoomService(options: {
       );
       const playbackActorId = session.memberId ?? session.id;
       const playbackDedupKey = `playback:${playbackActorId}:${session.id}:${playback.seq}`;
+      const playbackDedupToken = randomUUID();
       const playbackCurrentTime = now();
       if (
         !(await runtimeStore.tryClaimMessageSlot(
           access.persistedRoom.code,
           playbackDedupKey,
+          playbackDedupToken,
           playbackCurrentTime + 10_000,
         ))
       ) {
@@ -1607,9 +2621,11 @@ export function createRoomService(options: {
         return { room: null, ignored: true };
       }
       if (!access.persistedRoom.sharedVideo) {
-        await runtimeStore.releaseMessageSlot(
+        await releaseMessageSlotBestEffort(
           access.persistedRoom.code,
           playbackDedupKey,
+          playbackDedupToken,
+          "playback",
         );
         throw new RoomServiceError(
           "invalid_message",
@@ -1623,9 +2639,11 @@ export function createRoomService(options: {
       );
       const playbackUrl = normalizeBilibiliUrl(playback.url);
       if (!sharedUrl || !playbackUrl || sharedUrl !== playbackUrl) {
-        await runtimeStore.releaseMessageSlot(
+        await releaseMessageSlotBestEffort(
           access.persistedRoom.code,
           playbackDedupKey,
+          playbackDedupToken,
+          "playback",
         );
         throw new RoomServiceError(
           "invalid_message",
@@ -1686,9 +2704,11 @@ export function createRoomService(options: {
           },
         );
       } catch (error) {
-        await runtimeStore.releaseMessageSlot(
+        await releaseMessageSlotBestEffort(
           access.persistedRoom.code,
           playbackDedupKey,
+          playbackDedupToken,
+          "playback",
         );
         throw error;
       }
@@ -1702,9 +2722,11 @@ export function createRoomService(options: {
           });
           return { room: null, ignored: true };
         }
-        await runtimeStore.releaseMessageSlot(
+        await releaseMessageSlotBestEffort(
           access.persistedRoom.code,
           playbackDedupKey,
+          playbackDedupToken,
+          "playback",
         );
         throw new RoomServiceError(
           "room_not_found",
@@ -1847,14 +2869,12 @@ export function createRoomService(options: {
         memberToken,
         messageType,
       );
-      const persistedRoom = await resolveRoom(access.persistedRoom.code);
-      if (!persistedRoom) {
-        throw new RoomServiceError(
-          "room_not_found",
-          ROOM_NOT_FOUND_MESSAGE,
-          "room_not_found",
-        );
-      }
+      // Authentication and room resolution are one snapshot. Resolving again
+      // opens a second confirmed-absence branch that bypasses the session
+      // cleanup owned by `requireJoinedRoomSession`; it can also return a state
+      // assembled from two different room lifetimes. A later request observes
+      // any deletion through the same authoritative entry point.
+      const persistedRoom = access.persistedRoom;
       return roomStateFromSessions(
         persistedRoom,
         await runtimeStore.listClusterSessionsByRoom(persistedRoom.code),
@@ -1881,17 +2901,59 @@ export function createRoomService(options: {
     },
 
     async deleteExpiredRooms(currentTime = now()) {
-      const deletedCodes = await roomStore.deleteExpiredRooms(currentTime);
-      // Retries first, then this pass's own codes. The reaper is the only path
-      // that deletes a room nobody touches again, so it is also the only chance
-      // to collect the runtime state that outlives it — member tokens survive a
-      // disconnect on purpose (#234) — and once the persisted room is gone
-      // nothing will ever name that code again (#237 review).
-      await collectRuntimeStateForDeletedRooms([
-        ...pendingRuntimeTeardowns,
-        ...deletedCodes,
-      ]);
-      return deletedCodes.length;
+      const swept = await roomStore.deleteExpiredRooms(currentTime);
+      // Only rooms this pass actually deleted. NOT the orphaned index entries
+      // beside them — those never had a room behind them, so metering them
+      // would put this counter back out of step with room creations, which is
+      // the whole reason it exists (#254 review). NOT the backlog below either:
+      // that is runtime cleanup owed for rooms whose record died in an earlier
+      // pass, and counting it would meter the same room twice.
+      options.metricsCollector?.recordRoomsExpiredDeleted(
+        swept.deletedRoomCodes.length,
+      );
+      // Teardown, unlike the metric, owes both categories the same thing — an
+      // orphaned code still has runtime state under it and still cannot be
+      // handed out again until that state is gone (#237 review). Retries ride
+      // along first: the reaper is the only path that reaches a room nobody
+      // touches again, so it is also the only chance to collect the runtime
+      // state that outlives it (member tokens survive a disconnect on purpose,
+      // #234), and once the persisted room is gone nothing will ever name that
+      // code again.
+      const settledCodes = await collectRuntimeStateForDeletedRooms(
+        pendingRuntimeTeardowns,
+        [...swept.deletedRoomCodes, ...swept.orphanedIndexCodes],
+        "maintenance_pass",
+      );
+      const settledClaims = (swept.orphanedIndexClaims ?? []).filter(
+        ({ code }) => settledCodes.has(code),
+      );
+      if (
+        settledClaims.length > 0 &&
+        roomStore.acknowledgeOrphanedIndexClaims
+      ) {
+        try {
+          // The shared claim is the crash-recovery trail. Remove it only after
+          // the guarded runtime delete above has settled; a token comparison in
+          // the room store keeps this late acknowledgement from consuming a
+          // newer orphan occurrence under a recycled code (#258 review).
+          await roomStore.acknowledgeOrphanedIndexClaims(settledClaims);
+        } catch (error) {
+          // Runtime cleanup already landed. Rejecting now would overwrite that
+          // real result, while leaving the shared claim is safe and lets any
+          // later room-node sweep retry the idempotent teardown.
+          logEvent("room_persist_failed", {
+            provider: persistence.provider,
+            result: "error",
+            reason: "orphan_runtime_cleanup_ack_failed",
+            claimCount: settledClaims.length,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+      return {
+        deletedRooms: swept.deletedRoomCodes.length,
+        orphanedIndexEntries: swept.orphanedIndexCodes.length,
+      };
     },
   };
 }

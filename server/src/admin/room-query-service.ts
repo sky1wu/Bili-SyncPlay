@@ -1,3 +1,4 @@
+import { createRoomFanOutLimiter } from "./room-fanout.js";
 import type { GlobalEventStore } from "./global-event-store.js";
 import type { RoomDetail, RoomListQuery, RoomSummary } from "./types.js";
 import type { PersistedRoom, Session } from "../types.js";
@@ -88,39 +89,58 @@ export function createAdminRoomQueryService(options: {
   runtimeStore: RuntimeStore;
   eventStore: GlobalEventStore;
 }) {
+  // Every fan-out in this service shares one budget: they are sized by how
+  // many rooms the deployment has, and the store's command admission is a
+  // boundary they must never reach (#277 review).
+  const roomFanOut = createRoomFanOutLimiter();
+
   async function enrichWithSessions(rooms: PersistedRoom[]) {
     return Promise.all(
-      rooms.map(async (room) => ({
-        room,
-        sessions: await options.runtimeStore.listClusterSessionsByRoom(
-          room.code,
-        ),
-      })),
+      rooms.map(async (room) =>
+        roomFanOut.run(async () => ({
+          room,
+          sessions: await options.runtimeStore.listClusterSessionsByRoom(
+            room.code,
+          ),
+        })),
+      ),
     );
   }
 
   return {
     async listRooms(query: RoomListQuery) {
       const tokens = tokenizeKeyword(query.keyword);
-      const needsRuntime = query.status !== "all" || tokens.length > 0;
+      const needsRuntime =
+        query.status !== "all" ||
+        tokens.length > 0 ||
+        query.sortBy === "memberCount";
       const normalizedQuery: RoomListQuery = {
         ...query,
         keyword: tokens.length > 0 ? query.keyword : undefined,
       };
+      const roomStoreQuery = {
+        ...normalizedQuery,
+        sortBy:
+          normalizedQuery.sortBy === "memberCount"
+            ? ("lastActiveAt" as const)
+            : normalizedQuery.sortBy,
+      };
 
       if (!needsRuntime) {
-        const baseRooms = await options.roomStore.listRooms(normalizedQuery);
+        const baseRooms = await options.roomStore.listRooms(roomStoreQuery);
         const total = await options.roomStore.countRooms(normalizedQuery);
         const roomItems = await Promise.all(
-          baseRooms.map(async (room) => {
-            const activeSessions =
-              await options.runtimeStore.listClusterSessionsByRoom(room.code);
-            const summary = toSummary(room, activeSessions);
-            return {
-              ...summary,
-              instanceId: summary.instanceId ?? options.instanceId,
-            };
-          }),
+          baseRooms.map(async (room) =>
+            roomFanOut.run(async () => {
+              const activeSessions =
+                await options.runtimeStore.listClusterSessionsByRoom(room.code);
+              const summary = toSummary(room, activeSessions);
+              return {
+                ...summary,
+                instanceId: summary.instanceId ?? options.instanceId,
+              };
+            }),
+          ),
         );
         return {
           items: roomItems,
@@ -133,7 +153,7 @@ export function createAdminRoomQueryService(options: {
       }
 
       const allRooms = await options.roomStore.listRooms({
-        ...normalizedQuery,
+        ...roomStoreQuery,
         keyword: undefined,
         page: 1,
         pageSize: Number.MAX_SAFE_INTEGER,
@@ -153,6 +173,14 @@ export function createAdminRoomQueryService(options: {
         }
         return true;
       });
+
+      if (normalizedQuery.sortBy === "memberCount") {
+        const factor = normalizedQuery.sortOrder === "asc" ? 1 : -1;
+        filtered.sort(
+          (left, right) =>
+            (left.sessions.length - right.sessions.length) * factor,
+        );
+      }
 
       const total = filtered.length;
       const start = (normalizedQuery.page - 1) * normalizedQuery.pageSize;

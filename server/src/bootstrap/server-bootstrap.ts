@@ -12,9 +12,11 @@ import {
   createNoopAdminCommandBus,
   type AdminCommandBus,
 } from "../admin-command-bus.js";
+import { createAdminCommandBusFailureHandlers } from "../admin-command-bus-diagnostics.js";
 import { createStructuredLogger, DEFAULT_EVENT_SAMPLING } from "../logger.js";
 import { createMirroredRuntimeStore } from "../mirrored-runtime-store.js";
 import { createRedisAdminCommandBus } from "../redis-admin-command-bus.js";
+import type { RedisQuitOutcome } from "../redis-graceful-close.js";
 import { createRedisRoomEventBus } from "../redis-room-event-bus.js";
 import { createRedisRoomStore } from "../redis-room-store.js";
 import {
@@ -58,8 +60,13 @@ import type {
   PersistenceConfig,
   SecurityConfig,
 } from "../types.js";
+import {
+  logRedisConnectionErrorToStdout,
+  type RedisConnectionReporting,
+} from "../redis-connection-error.js";
 
 const DEFAULT_CLOSE_STEP_TIMEOUT_MS = 5_000;
+
 const PACKAGE_JSON_PATH = resolve(
   dirname(fileURLToPath(import.meta.url)),
   "../../package.json",
@@ -97,11 +104,6 @@ type BootstrapLoggingHooks = {
   onRuntimeStorePendingOperationError?: (
     logEvent: LogEvent,
     context: PendingOperationLogContext,
-    error: unknown,
-  ) => void;
-  onRoomEventBusConnectionError?: (
-    logEvent: LogEvent,
-    role: string,
     error: unknown,
   ) => void;
   onRoomEventBusInvalidMessage?: (logEvent: LogEvent, payload: string) => void;
@@ -271,11 +273,72 @@ export async function createServerBootstrapContext(
   const serviceVersion =
     dependencies.serviceVersion ?? (await resolveServiceVersion());
   const now = dependencies.now ?? Date.now;
+  // The Redis components are constructed before the structured logger because
+  // that logger itself may depend on Redis. Their close callbacks capture this
+  // binding and therefore use the final logger by the time shutdown runs.
+  let logEvent: LogEvent = dependencies.logEvent ?? (() => undefined);
+  /**
+   * Where connection reports go until the structured logger exists.
+   *
+   * The placeholder above is a no-op, which is right for everything else — a
+   * shutdown report cannot precede startup — and wrong for exactly this one:
+   * the connections are opened BEFORE the logger, so a Redis that is
+   * unreachable at startup fails inside that window. That is the ECONNREFUSED
+   * case this issue came from, and forwarding it into the no-op would restore
+   * the silence the listener exists to end. Reassigned to the real logger the
+   * moment there is one (#280).
+   */
+  let connectionLogEvent: LogEvent =
+    dependencies.logEvent ?? logRedisConnectionErrorToStdout;
+  /**
+   * What every Redis connection this node opens reports its socket-level
+   * failures through.
+   *
+   * Reads `connectionLogEvent` rather than capturing its value, for the reason
+   * the close callbacks read `logEvent`: a connection error arriving after
+   * startup must reach the real logger, with the counter behind it. It adds
+   * nothing to the payload — which node a connection belongs to travels with
+   * the connection's identity, so the admin process's own bootstrap cannot
+   * report a connection without it (#280 review).
+   */
+  const redisConnection: RedisConnectionReporting = {
+    instanceId: persistenceConfig.instanceId,
+    logEvent: (event, data, eventOptions) => {
+      connectionLogEvent(event, data, eventOptions);
+    },
+  };
+
+  function logRedisCloseUnfinished<
+    Report extends {
+      quitOutcome: RedisQuitOutcome;
+      budgetMs: number;
+    },
+  >(event: string, report: Report): void {
+    logEvent(event, {
+      instanceId: persistenceConfig.instanceId,
+      ...report,
+      // A rejected `QUIT` is an error; a reply that never arrived spent the
+      // wait budget. Keep that distinction queryable in every close report.
+      //
+      // `ok` reaches this helper only from the runtime store, whose report also
+      // fires on abandoned callers/commands — and those exist precisely because
+      // a drain budget ran out, so `timeout` is the right diagnosis there. The
+      // event store's own mapping differs for a reason: `closingAppends` is not
+      // a budget expiry, so a graceful `QUIT` with appends refused after close
+      // is a fault (#268). Same field, two derivations, because the underlying
+      // question is "what made this close incomplete" and the answers differ.
+      result: report.quitOutcome === "failed" ? "error" : "timeout",
+    });
+  }
+
   const rawRoomStore =
     dependencies.roomStore ??
     (persistenceConfig.provider === "redis"
       ? await createRedisRoomStore(persistenceConfig.redisUrl, {
           namespace: persistenceConfig.redisNamespace,
+          connection: redisConnection,
+          onCloseUnfinished: (report) =>
+            logRedisCloseUnfinished("room_store_close_unfinished", report),
         })
       : createInMemoryRoomStore({ now }));
   const localRuntimeStore = createInMemoryRuntimeStore(now);
@@ -294,12 +357,11 @@ export async function createServerBootstrapContext(
   const runtimeStorePendingOperationLogger =
     options.loggingHooks?.onRuntimeStorePendingOperationError;
 
-  let logEvent: LogEvent = dependencies.logEvent ?? (() => undefined);
-
   const sharedRuntimeStore =
     persistenceConfig.runtimeStoreProvider === "redis"
       ? await createRedisRuntimeStore(persistenceConfig.redisUrl, {
           now,
+          connection: redisConnection,
           keyPrefix: getRedisRuntimeKeyPrefix(persistenceConfig.redisNamespace),
           // How long a disconnected member can still reclaim their identity.
           // Twice the empty-room lifetime, so it comfortably covers a restart
@@ -313,6 +375,8 @@ export async function createServerBootstrapContext(
                 },
               }
             : {}),
+          onCloseUnfinished: (report) =>
+            logRedisCloseUnfinished("runtime_store_close_unfinished", report),
         })
       : localRuntimeStore;
   const runtimeStore =
@@ -320,15 +384,31 @@ export async function createServerBootstrapContext(
       ? createMirroredRuntimeStore(localRuntimeStore, sharedRuntimeStore)
       : sharedRuntimeStore;
   metricsCollector.bindRuntimeStore(runtimeStore);
+  const commandBusFailureHandlers = createAdminCommandBusFailureHandlers({
+    metricsCollector,
+    // Components are built before the structured logger because that logger
+    // may itself use Redis. Read the binding at callback time so failures use
+    // the final logger rather than the bootstrap no-op.
+    getLogEvent: () => logEvent,
+    instanceId: persistenceConfig.instanceId,
+    now,
+  });
   const adminCommandBus =
     persistenceConfig.adminCommandBusProvider === "redis"
       ? await createRedisAdminCommandBus(persistenceConfig.redisUrl, {
+          connection: redisConnection,
           commandChannelPrefix: getRedisAdminCommandChannelPrefix(
             persistenceConfig.redisNamespace,
           ),
           resultChannelPrefix: getRedisAdminCommandResultChannelPrefix(
             persistenceConfig.redisNamespace,
           ),
+          ...commandBusFailureHandlers,
+          onCloseUnfinished: (report) =>
+            logRedisCloseUnfinished(
+              "admin_command_bus_close_unfinished",
+              report,
+            ),
         })
       : persistenceConfig.adminCommandBusProvider === "none"
         ? createNoopAdminCommandBus()
@@ -336,15 +416,9 @@ export async function createServerBootstrapContext(
   const roomEventBus =
     persistenceConfig.roomEventBusProvider === "redis"
       ? await createRedisRoomEventBus(persistenceConfig.redisUrl, {
+          connection: redisConnection,
           channel: getRedisRoomEventChannel(persistenceConfig.redisNamespace),
           metricsCollector,
-          onConnectionError: (role, error) => {
-            options.loggingHooks?.onRoomEventBusConnectionError?.(
-              logEvent,
-              role,
-              error,
-            );
-          },
           onInvalidMessage: (payload) => {
             options.loggingHooks?.onRoomEventBusInvalidMessage?.(
               logEvent,
@@ -358,6 +432,8 @@ export async function createServerBootstrapContext(
               error,
             );
           },
+          onCloseUnfinished: (report) =>
+            logRedisCloseUnfinished("room_event_bus_close_unfinished", report),
         })
       : persistenceConfig.roomEventBusProvider === "none"
         ? createNoopRoomEventBus()
@@ -365,6 +441,7 @@ export async function createServerBootstrapContext(
   const eventStore =
     dependencies.adminConfig?.eventStoreProvider === "redis"
       ? await createRedisEventStore(persistenceConfig.redisUrl, {
+          connection: redisConnection,
           streamKey: getRedisEventStreamKey(persistenceConfig.redisNamespace),
           countsKey: getRedisEventCountsKey(persistenceConfig.redisNamespace),
           legacyCountsKey: persistenceConfig.redisNamespace
@@ -373,6 +450,56 @@ export async function createServerBootstrapContext(
           windowIndexKeyPrefix: getRedisEventWindowIndexKeyPrefix(
             persistenceConfig.redisNamespace,
           ),
+          metricsCollector,
+          // Wired here rather than through `loggingHooks`: the standalone
+          // global admin passes no hooks, and it runs the same store against
+          // the same Redis, so routing these through an opt-in would leave the
+          // process most likely to be watching the event list as the one that
+          // never says the list went incomplete.
+          // No explicit level: `logger.ts` pins these to `error` next to the
+          // rule that keeps them out of the event store, because both rules
+          // exist for the same reason and a policy split across two files
+          // drifts apart (#266 review).
+          onAppendsDropped: ({ reason }) => {
+            logEvent("runtime_event_appends_dropped", {
+              instanceId: persistenceConfig.instanceId,
+              reason,
+              result: "error",
+            });
+          },
+          onAppendsAbandonedAtShutdown: ({
+            pendingWrites,
+            queuedAppends,
+            closingAppends,
+            quitOutcome,
+            budgetMs,
+          }) => {
+            logEvent("runtime_event_appends_abandoned_at_shutdown", {
+              instanceId: persistenceConfig.instanceId,
+              pendingWrites,
+              queuedAppends,
+              closingAppends,
+              quitOutcome,
+              budgetMs,
+              // Derived, not hardcoded: a `QUIT` that came back an ERROR is not
+              // a timeout, and a query aggregating on `result` would file the
+              // two under one diagnosis while the runbook tells operators to
+              // tell them apart (#266 review).
+              //
+              // `result` says how the CLOSE ended, not how much was lost — and
+              // it has to, because every outcome here loses something and a
+              // loss-based reading would make the field constant. `skipped` and
+              // `timed_out` both mean a budget ran out; `ok` reaching this
+              // callback at all means the close was graceful and `closingAppends`
+              // is what made it incomplete, which is a fault, not a timeout. How
+              // much was lost is `pendingWrites` and `closingAppends` (#268
+              // review).
+              result:
+                quitOutcome === "timed_out" || quitOutcome === "skipped"
+                  ? "timeout"
+                  : "error",
+            });
+          },
         })
       : createEventStore();
 
@@ -389,6 +516,10 @@ export async function createServerBootstrapContext(
         logLevel: dependencies.logLevel,
         sampling: dependencies.logSampling ?? { ...DEFAULT_EVENT_SAMPLING },
       });
+
+  // From here the report has a counter behind it; before it, stdout was the
+  // only surface that existed yet.
+  connectionLogEvent = logEvent;
 
   const purgedStartupSessions =
     (await runtimeStore.purgeSessionsByInstance?.(
@@ -444,6 +575,8 @@ export function createSharedServerShutdownSteps(args: {
   runtimeStoreStepName?: string;
   adminCommandBus: AdminCommandBus;
   roomEventBus: RoomEventBus;
+  closeAdminActionService: () => Promise<void>;
+  closeRoomService: () => Promise<void>;
   closeAdminServices: () => Promise<void>;
 }): ShutdownStep[] {
   const steps: ShutdownStep[] = [
@@ -454,26 +587,32 @@ export function createSharedServerShutdownSteps(args: {
       run: () => args.roomIndexReconciler?.stop(),
     },
     {
+      name: "close_admin_action_service",
+      // A late admin delete still owns runtime teardown and a one-shot room
+      // event, so drain it while both stores and the event bus remain open.
+      run: () => args.closeAdminActionService(),
+    },
+    {
+      name: "close_room_service",
+      // This includes lazy expiry deletions and the runtime teardowns they may
+      // start only after the delete answers. Both dependencies are still open.
+      run: () => args.closeRoomService(),
+    },
+    {
       name: "close_room_store",
       run: () =>
         hasClose(args.roomStore) ? args.roomStore.close() : undefined,
-    },
-    {
-      name: "close_event_store",
-      run: () =>
-        hasClose(args.eventStore) ? args.eventStore.close() : undefined,
     },
   ];
 
   if (args.runtimeStore) {
     steps.push({
       name: args.runtimeStoreStepName ?? "close_runtime_store",
-      // Must exceed ONE `pendingOperationTimeoutMs` (5s by default), which is
-      // what a wound-down write queue can still be holding: `close` stops the
-      // retries and drops writes that have not started, but a Redis command
-      // already in flight only ends when its own timeout fires. On the default
-      // step budget the two are equal and the step — which started first —
-      // times out and reports a failed shutdown (#242 review).
+      // Default worst case is 14s: 5s for the wound-down queue's one in-flight
+      // attempt to answer its caller, another 5s for that timed-out Redis
+      // command to really settle, then 4s for bounded `QUIT`. The 15s step
+      // leaves a one-second margin while preserving the rule that a timeout
+      // answers the caller but does not cancel the command (#242, #270).
       timeoutMs: DEFAULT_CLOSE_STEP_TIMEOUT_MS * 3,
       run: () =>
         hasClose(args.runtimeStore) ? args.runtimeStore.close() : undefined,
@@ -496,6 +635,15 @@ export function createSharedServerShutdownSteps(args: {
     {
       name: "close_admin_services",
       run: () => args.closeAdminServices(),
+    },
+    // The event store is the structured logger's sink. Close it after every
+    // shared producer so failures from winding those components down can still
+    // land, and so its final abandonment report includes every append refused
+    // after close started (#268).
+    {
+      name: "close_event_store",
+      run: () =>
+        hasClose(args.eventStore) ? args.eventStore.close() : undefined,
     },
   );
 

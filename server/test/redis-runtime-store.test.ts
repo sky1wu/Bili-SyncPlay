@@ -65,6 +65,7 @@ function createFakeRedisClient(execPromises: Promise<unknown>[]) {
   return {
     async connect() {},
     async quit() {},
+    disconnect() {},
     multi() {
       const execPromise = execPromises[multiIndex++] ?? Promise.resolve(null);
       return {
@@ -136,12 +137,126 @@ function createFakeRedisClient(execPromises: Promise<unknown>[]) {
     async get() {
       return null;
     },
-    // 仅用于 releaseRoomLock 的 CAS 脚本;这些用例不走锁路径,返回 null 表示未释放。
+    // 默认脚本结果；需要覆盖 claim/release 语义的用例会自行实现 eval。
     async eval() {
       return null;
     },
   };
 }
+
+test("redis runtime store close gives up on a Redis that never answers QUIT, and says so", async () => {
+  let disconnectCalls = 0;
+  const unfinished: Array<{
+    pendingOperations: number;
+    pendingCommands: number;
+    pendingOperationBudgetMs: number;
+    quitOutcome: string;
+    budgetMs: number;
+  }> = [];
+  const store = await createRedisRuntimeStore("redis://unused", {
+    redisClient: {
+      ...createFakeRedisClient([]),
+      quit: () => new Promise(() => undefined),
+      disconnect: () => {
+        disconnectCalls += 1;
+      },
+    },
+    closeQuitTimeoutMs: 20,
+    onCloseUnfinished: (info) => {
+      unfinished.push(info);
+    },
+  });
+
+  const startedAt = Date.now();
+  await store.close();
+  assert.ok(Date.now() - startedAt < 1_000);
+  assert.equal(disconnectCalls, 1);
+  assert.deepEqual(unfinished, [
+    {
+      pendingOperations: 0,
+      pendingCommands: 0,
+      pendingAttempts: 0,
+      pendingOperationBudgetMs: 5_000,
+      quitOutcome: "timed_out",
+      budgetMs: 20,
+    },
+  ]);
+});
+
+test("redis runtime store bounds its pre-QUIT drain and counts every active Redis command", async () => {
+  const neverAnswers = new Promise<unknown>(() => undefined);
+  let disconnectCalls = 0;
+  const unfinished: Array<{
+    pendingOperations: number;
+    pendingCommands: number;
+    pendingOperationBudgetMs: number;
+    quitOutcome: string;
+    budgetMs: number;
+  }> = [];
+  const store = await createRedisRuntimeStore("redis://unused", {
+    redisClient: {
+      ...createFakeRedisClient([neverAnswers]),
+      eval: () => neverAnswers,
+      zremrangebyscore: () => neverAnswers,
+      quit: () => neverAnswers,
+      disconnect: () => {
+        disconnectCalls += 1;
+      },
+    },
+    pendingOperationTimeoutMs: 20,
+    closeQuitTimeoutMs: 20,
+    onPendingOperationError() {},
+    onCloseUnfinished: (info) => {
+      unfinished.push(info);
+    },
+  });
+
+  store.getOrCreateRoom("ROOMCLOSE");
+  store.addMember(
+    "ROOMCLOSE",
+    "member-close",
+    createSession("session-close"),
+    "token-close",
+  );
+  // This durable kick deliberately gives a live caller the command's real
+  // outcome; shutdown must bound its own wait without changing that contract.
+  void store.evictMemberToken(
+    "ROOMCLOSE",
+    "member-close",
+    "token-close",
+    60_000,
+  );
+  // Direct reads can outlive an upstream shutdown step too. Since #277 this one
+  // answers its caller at `pendingOperationTimeoutMs` — hence the catch — while
+  // its command stays tracked, so the drain below still has to wait for it.
+  void Promise.resolve(
+    store.isMemberTokenBlocked("ROOMCLOSE", "token-close"),
+  ).catch(() => undefined);
+
+  const startedAt = Date.now();
+  await store.close();
+  assert.ok(Date.now() - startedAt < 1_000);
+  assert.equal(disconnectCalls, 1);
+  // Three numbers because they answer three different questions, and the drain
+  // waits on both of the last two: `pendingCommands` is what is on the wire and
+  // reads zero in the gaps between one attempt's commands, while
+  // `pendingAttempts` counts whole attempts and stays non-zero across exactly
+  // those gaps. Reporting only the first is how a close could say
+  // `pendingCommands: 0` and skip the report entirely (#270 review).
+  assert.deepEqual(unfinished, [
+    {
+      pendingOperations: 1,
+      pendingCommands: 3,
+      // Two: the queued write's attempt, and the capped read — whose command
+      // `boundCommand` keeps tracked after answering its caller, which is what
+      // makes it visible to this report at all (#277).
+      pendingAttempts: 2,
+      pendingOperationBudgetMs: 20,
+      quitOutcome: "timed_out",
+      budgetMs: 20,
+    },
+  ]);
+});
 
 test("runtime seat helper rejects when the add-member write is lost", async () => {
   const addMemberFailure = Promise.reject(new Error("add-member write lost"));
@@ -228,9 +343,14 @@ test("redis runtime store shares room sessions and member token state across ins
       "member-b",
     );
 
-    // `blockMemberToken` settles once the block is durable, so awaiting it is
-    // the barrier the sleep was standing in for.
-    await storeA.blockMemberToken("ROOM01", "token-a", currentTime + 500);
+    // The production kick operation settles once both the block and identity
+    // revocation are durable, so awaiting it is the cross-instance barrier.
+    await storeA.evictMemberToken(
+      "ROOM01",
+      "member-a",
+      "token-a",
+      currentTime + 500,
+    );
     assert.equal(await storeB.isMemberTokenBlocked("ROOM01", "token-a"), true);
 
     currentTime += 600;
@@ -311,7 +431,8 @@ test("redis runtime store keeps only the latest room membership after rapid room
 
     const roomA = await observer.listClusterSessionsByRoom("ROOMA1");
     const roomB = await observer.listClusterSessionsByRoom("ROOMB1");
-    const clusterSessions = await observer.listClusterSessions();
+    const clusterSessions =
+      await observer.listClusterSessions("maintenance_pass");
     const storedSession = clusterSessions.find(
       (entry) => entry.id === session.id,
     );
@@ -326,6 +447,105 @@ test("redis runtime store keeps only the latest room membership after rapid room
     );
     assert.equal(storedSession?.roomCode, "ROOMB1");
   } finally {
+    await store.close();
+    await observer.close();
+  }
+});
+
+test("redis runtime store's startup purge drops the previous run's heartbeat record", async (t) => {
+  if (!REDIS_URL) {
+    t.skip("REDIS_URL is not configured.");
+    return;
+  }
+
+  const keyPrefix = createKeyPrefix();
+  const store = await createRedisRuntimeStore(REDIS_URL, {
+    keyPrefix,
+  });
+  const observer = await createRedisRuntimeStore(REDIS_URL, {
+    keyPrefix,
+  });
+  const heartbeat = (instanceId: string) => ({
+    instanceId,
+    version: "test",
+    startedAt: 1_000,
+    uptimeMs: 5_000,
+    lastHeartbeatAt: 6_000,
+    staleAt: 7_000,
+    expiresAt: 8_000,
+    connectionCount: 0,
+    activeRoomCount: 0,
+    activeMemberCount: 0,
+    health: "ok" as const,
+  });
+
+  try {
+    // Left by an earlier run of `room-node-a`. If this run has heartbeats
+    // disabled nothing refreshes it, and once it expires every other node's
+    // reaper would read it as this run being offline.
+    await observer.heartbeatNode(heartbeat("room-node-a"));
+    await observer.heartbeatNode(heartbeat("room-node-b"));
+
+    await store.purgeSessionsByInstance?.("room-node-a");
+
+    assert.deepEqual(
+      (await observer.listNodeStatuses("request", 6_500)).map(
+        (status) => status.instanceId,
+      ),
+      ["room-node-b"],
+    );
+  } finally {
+    await store.close();
+    await observer.close();
+  }
+});
+
+test("redis runtime store keeps the heartbeat record when the startup purge fails", async (t) => {
+  if (!REDIS_URL) {
+    t.skip("REDIS_URL is not configured.");
+    return;
+  }
+
+  const keyPrefix = createKeyPrefix();
+  const store = await createRedisRuntimeStore(REDIS_URL, {
+    keyPrefix,
+  });
+  const observer = await createRedisRuntimeStore(REDIS_URL, {
+    keyPrefix,
+  });
+  const redis = new Redis(REDIS_URL);
+
+  try {
+    await observer.heartbeatNode({
+      instanceId: "room-node-a",
+      version: "test",
+      startedAt: 1_000,
+      lastHeartbeatAt: 6_000,
+      staleAt: 7_000,
+      expiresAt: 8_000,
+      connectionCount: 0,
+      activeRoomCount: 0,
+      activeMemberCount: 0,
+      health: "ok",
+    });
+    // Makes the session scan fail with WRONGTYPE: the purge aborts with the
+    // previous run's sessions (as far as it knows) still in the index, and the
+    // heartbeat record is what lets another node's reaper clear them later.
+    await redis.set(`${keyPrefix}sessions`, "not-a-set");
+
+    await assert.rejects(async () => {
+      await store.purgeSessionsByInstance?.("room-node-a");
+    });
+
+    assert.deepEqual(
+      (await observer.listNodeStatuses("request", 6_500)).map(
+        (status) => status.instanceId,
+      ),
+      ["room-node-a"],
+    );
+  } finally {
+    await redis.del(`${keyPrefix}sessions`);
+    redis.disconnect();
     await store.close();
     await observer.close();
   }
@@ -407,7 +627,7 @@ test("redis runtime store keeps the member token when only presence is dropped",
     );
 
     // An explicit leave / kick: identity goes too.
-    await store.revokeMemberToken("ROOMPR", "member-presence");
+    await store.revokeMemberToken("ROOMPR", "member-presence", session);
 
     assert.equal(
       await observer.findMemberIdByToken("ROOMPR", "token-presence"),
@@ -420,29 +640,20 @@ test("redis runtime store keeps the member token when only presence is dropped",
 });
 
 test("redis runtime store clamps dedup slot TTL to a floor when expiresAt is already in the past", async () => {
-  const setCalls: Array<{
-    key: string;
-    value: string;
-    nx: string;
-    px: string;
-    ms: number;
+  const claimCalls: Array<{
+    script: string;
+    numKeys: number;
+    args: Array<string | number>;
   }> = [];
-  const zaddCalls: Array<{ key: string; score: string; member: string }> = [];
   const fakeRedis = {
     ...createFakeRedisClient([]),
-    async set(
-      key: string,
-      value: string,
-      nx: "NX",
-      px: "PX",
-      milliseconds: number,
+    async eval(
+      script: string,
+      numKeys: number,
+      ...args: Array<string | number>
     ) {
-      setCalls.push({ key, value, nx, px, ms: milliseconds });
-      return "OK";
-    },
-    async zadd(key: string, score: string, member: string) {
-      zaddCalls.push({ key, score, member });
-      return null;
+      claimCalls.push({ script, numKeys, args });
+      return 1;
     },
   };
 
@@ -463,18 +674,15 @@ test("redis runtime store clamps dedup slot TTL to a floor when expiresAt is alr
     const claimed = await store.tryClaimMessageSlot(
       "ROOMXX",
       "share:actor:url:1",
+      "claim-token-1",
       currentTime - 10,
     );
     assert.equal(claimed, true, "slot should still be claimed via minimum TTL");
-    assert.equal(setCalls.length, 1);
-    assert.ok(
-      setCalls[0].ms >= 1_000,
-      `expected minimum TTL >= 1000ms, got ${setCalls[0].ms}`,
-    );
-    assert.equal(setCalls[0].nx, "NX");
-    assert.equal(setCalls[0].px, "PX");
-    assert.equal(zaddCalls.length, 1);
-    assert.equal(Number(zaddCalls[0].score), currentTime + setCalls[0].ms);
+    assert.equal(claimCalls.length, 1);
+    assert.equal(claimCalls[0]?.numKeys, 2);
+    assert.match(claimCalls[0]?.script ?? "", /SET.*NX.*PX/s);
+    assert.match(claimCalls[0]?.script ?? "", /ZADD/);
+    assert.equal(claimCalls[0]?.args.at(-1), 1_000);
 
     const clampLog = logs
       .map((line) => {
@@ -501,18 +709,16 @@ test("redis runtime store clamps dedup slot TTL to a floor when expiresAt is alr
 });
 
 test("redis runtime store preserves caller-provided TTL without clamping when expiresAt is in the future", async () => {
-  const setCalls: Array<{ ms: number }> = [];
+  const ttlCalls: number[] = [];
   const fakeRedis = {
     ...createFakeRedisClient([]),
-    async set(
-      _key: string,
-      _value: string,
-      _nx: "NX",
-      _px: "PX",
-      milliseconds: number,
+    async eval(
+      _script: string,
+      _numKeys: number,
+      ...args: Array<string | number>
     ) {
-      setCalls.push({ ms: milliseconds });
-      return "OK";
+      ttlCalls.push(Number(args.at(-1)));
+      return 1;
     },
   };
 
@@ -534,20 +740,22 @@ test("redis runtime store preserves caller-provided TTL without clamping when ex
     const claimedLarge = await store.tryClaimMessageSlot(
       "ROOMYY",
       "share:actor:url:1",
+      "claim-token-1",
       currentTime + 5_000,
     );
     assert.equal(claimedLarge, true);
-    assert.equal(setCalls.at(-1)?.ms, 5_000);
+    assert.equal(ttlCalls.at(-1), 5_000);
 
     // Small but positive TTL: must not be extended to the floor — the caller
     // controls the dedup window and clamping would change its semantics.
     const claimedSmall = await store.tryClaimMessageSlot(
       "ROOMYY",
       "share:actor:url:2",
+      "claim-token-2",
       currentTime + 50,
     );
     assert.equal(claimedSmall, true);
-    assert.equal(setCalls.at(-1)?.ms, 50);
+    assert.equal(ttlCalls.at(-1), 50);
 
     const clampLogged = logs.some((line) =>
       line.includes("dedup_slot_ttl_clamped"),
@@ -556,6 +764,125 @@ test("redis runtime store preserves caller-provided TTL without clamping when ex
   } finally {
     console.log = originalLog;
     await store.close();
+  }
+});
+
+test("late claim tracking and release cannot alter a newer owner's slot", async () => {
+  const currentTime = 1_000;
+  const slots = new Map<string, { token: string; expiresAt: number }>();
+  const trackingScores = new Map<string, number>();
+  const delayedClaim = {
+    gate: createDeferred<void>(),
+    operation: null as Promise<unknown> | null,
+  };
+
+  function applyMessageSlotScript(
+    script: string,
+    numKeys: number,
+    args: Array<string | number>,
+  ): number {
+    assert.equal(numKeys, 2);
+    const slotKey = String(args[0]);
+    const token = String(args[2]);
+    if (script.includes("local claimed")) {
+      const ttlMs = Number(args[3]);
+      const existing = slots.get(slotKey);
+      if (existing && existing.expiresAt > currentTime) {
+        return 0;
+      }
+      slots.set(slotKey, { token, expiresAt: currentTime + ttlMs });
+      trackingScores.set(slotKey, currentTime + ttlMs);
+      return 1;
+    }
+    if (
+      script.includes("redis.call('GET'") &&
+      slots.get(slotKey)?.token !== token
+    ) {
+      return 0;
+    }
+    slots.delete(slotKey);
+    trackingScores.delete(slotKey);
+    return 1;
+  }
+
+  function createOwnershipClient(delayFirstClaim: boolean) {
+    let shouldDelayClaim = delayFirstClaim;
+    return {
+      ...createFakeRedisClient([]),
+      eval(
+        script: string,
+        numKeys: number,
+        ...args: Array<string | number>
+      ): Promise<unknown> {
+        if (shouldDelayClaim && script.includes("local claimed")) {
+          shouldDelayClaim = false;
+          delayedClaim.operation = delayedClaim.gate.promise.then(() =>
+            applyMessageSlotScript(script, numKeys, args),
+          );
+          return delayedClaim.operation;
+        }
+        return Promise.resolve(applyMessageSlotScript(script, numKeys, args));
+      },
+    };
+  }
+
+  const storeA = await createRedisRuntimeStore("redis://unused", {
+    redisClient: createOwnershipClient(true),
+    keyPrefix: "bsp:test:dedup-owner:",
+    now: () => currentTime,
+    pendingOperationTimeoutMs: 20,
+    closeQuitTimeoutMs: 20,
+    onPendingOperationError() {},
+    onCloseUnfinished() {},
+  });
+  const storeB = await createRedisRuntimeStore("redis://unused", {
+    redisClient: createOwnershipClient(false),
+    keyPrefix: "bsp:test:dedup-owner:",
+    now: () => currentTime,
+  });
+
+  try {
+    await assert.rejects(
+      storeA.tryClaimMessageSlot(
+        "ROOMOW",
+        "playback:1",
+        "owner-a",
+        currentTime + 500,
+      ),
+      /timed out/,
+    );
+    assert.equal(
+      await storeB.tryClaimMessageSlot(
+        "ROOMOW",
+        "playback:1",
+        "owner-b",
+        currentTime + 1_000,
+      ),
+      true,
+    );
+
+    delayedClaim.gate.resolve(undefined);
+    assert.ok(delayedClaim.operation);
+    await delayedClaim.operation;
+    assert.deepEqual(Array.from(slots.values()), [
+      { token: "owner-b", expiresAt: currentTime + 1_000 },
+    ]);
+    assert.deepEqual(Array.from(trackingScores.values()), [
+      currentTime + 1_000,
+    ]);
+    assert.equal(
+      await storeA.releaseMessageSlot("ROOMOW", "playback:1", "owner-a"),
+      false,
+      "the old owner must not release the replacement slot",
+    );
+    assert.equal(
+      await storeB.releaseMessageSlot("ROOMOW", "playback:1", "owner-b"),
+      true,
+    );
+    assert.equal(trackingScores.size, 0);
+  } finally {
+    await storeA.close();
+    await storeB.close();
   }
 });
 
@@ -584,6 +911,88 @@ test("redis runtime store rejects new pending operations after reaching the conf
 
     store.registerSession(createSession("pending-c"));
     await store.flush?.();
+  } finally {
+    await store.close();
+  }
+});
+
+test("redis runtime store keeps a timed-out add-member command under backpressure until it answers", async () => {
+  const firstOperation = createDeferred<unknown>();
+  const fakeRedis = createFakeRedisClient([firstOperation.promise]);
+  const store = await createRedisRuntimeStore("redis://unused", {
+    redisClient: fakeRedis,
+    maxPendingOperations: 1,
+    pendingOperationTimeoutMs: 10,
+    onPendingOperationError() {},
+  });
+  store.getOrCreateRoom("ROOMCAP");
+
+  try {
+    store.addMember(
+      "ROOMCAP",
+      "member-a",
+      createSession("member-a"),
+      "token-a",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    assert.throws(
+      () =>
+        store.addMember(
+          "ROOMCAP",
+          "member-b",
+          createSession("member-b"),
+          "token-b",
+        ),
+      /backpressure/,
+    );
+  } finally {
+    firstOperation.resolve(null);
+    await store.close();
+  }
+});
+
+test("a command that SETTLES releases the capacity a stalled one holds", async () => {
+  // The companion to the test above, and the reason this connection may not
+  // carry a `commandTimeout` (#271 review). The admission gate counts commands
+  // that outlived their cap precisely so a join whose read timed out cannot
+  // start another one every timeout window (#242 review) — and a backstop
+  // settles exactly those commands. What the gate would then bound is not
+  // ioredis's queue but a RATE: `maxPendingOperations` new commands per
+  // timeout, for as long as the stall lasts.
+  //
+  // A rejection is what `commandTimeout` produces, so that is what this models.
+  const firstOperation = createDeferred<unknown>();
+  const fakeRedis = createFakeRedisClient([firstOperation.promise]);
+  const store = await createRedisRuntimeStore("redis://unused", {
+    redisClient: fakeRedis,
+    maxPendingOperations: 1,
+    pendingOperationTimeoutMs: 10,
+    onPendingOperationError() {},
+  });
+  store.getOrCreateRoom("ROOMCAP2");
+
+  try {
+    store.addMember(
+      "ROOMCAP2",
+      "member-a",
+      createSession("member-a"),
+      "token-a",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    // The caller was already answered by the cap; now the COMMAND answers too,
+    // which is the only difference from the test above.
+    firstOperation.reject(new Error("Command timed out"));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    // Admitted. Under a real stall this repeats every timeout window.
+    store.addMember(
+      "ROOMCAP2",
+      "member-b",
+      createSession("member-b"),
+      "token-b",
+    );
   } finally {
     await store.close();
   }
@@ -911,7 +1320,9 @@ test("redis runtime store stops resolving a token revoked on another node", asyn
 
     // They reconnect onto B and then leave / are kicked there. Only B and Redis
     // learn about it — A is never told.
-    await nodeB.revokeMemberToken("ROOMND", "member-roaming");
+    // Pinned to the session Redis still binds the memberId to: the guard is
+    // mandatory, and B is acting for the member A seated.
+    await nodeB.revokeMemberToken("ROOMND", "member-roaming", onA);
     await nodeB.flush?.();
 
     // A must not re-accept it from its own cache: that would undo an explicit
@@ -989,7 +1400,13 @@ test("redis runtime store surfaces a failed member token revocation to the calle
 
   try {
     await assert.rejects(
-      Promise.resolve(store.revokeMemberToken("ROOMRV", "member-rv")),
+      Promise.resolve(
+        store.revokeMemberToken(
+          "ROOMRV",
+          "member-rv",
+          createSession("session-rv"),
+        ),
+      ),
       /redis unavailable/,
     );
   } finally {
@@ -1077,7 +1494,9 @@ test("redis runtime store leaves the local mirror untouched when a revoke fails"
 
     failEval = true;
     await assert.rejects(
-      Promise.resolve(store.revokeMemberToken("ROOMPT", "member-partial")),
+      Promise.resolve(
+        store.revokeMemberToken("ROOMPT", "member-partial", session),
+      ),
       /redis unavailable/,
     );
 
@@ -1226,9 +1645,40 @@ test("redis runtime store surfaces a failed room teardown to the caller", async 
 
   try {
     await assert.rejects(
-      Promise.resolve(store.deleteRoom("ROOMTD")),
+      Promise.resolve(store.deleteRoom("ROOMTD", null)),
       /redis unavailable/,
     );
+  } finally {
+    await store.close();
+  }
+});
+
+test("redis runtime teardown always carries an explicit generation guard", async () => {
+  const guardedValues: string[] = [];
+  const fakeRedis = {
+    ...createFakeRedisClient([]),
+    async zrange() {
+      return [];
+    },
+    async eval(
+      _script: string,
+      keyCount: number,
+      ...keysAndArguments: Array<string | number>
+    ) {
+      guardedValues.push(String(keysAndArguments[keyCount] ?? "missing"));
+      return 0;
+    },
+  };
+  const store = await createRedisRuntimeStore("redis://unused", {
+    keyPrefix: "bsp:test:teardown-guard:",
+    redisClient: fakeRedis,
+  });
+
+  try {
+    assert.equal(await store.deleteRoom("ROOMG0", null), false);
+    assert.equal(await store.deleteRoom("ROOMG1", "generation-1"), false);
+    assert.deepEqual(guardedValues, ["", "generation-1"]);
+    assert.equal(guardedValues.includes("*"), false);
   } finally {
     await store.close();
   }
@@ -1284,6 +1734,50 @@ test("redis runtime store commits the block and the revoke of a kick together", 
   }
 });
 
+test("redis runtime store keeps the longest block when eviction retries land out of order", async (t) => {
+  if (!REDIS_URL) {
+    t.skip("REDIS_URL is not configured.");
+    return;
+  }
+
+  const keyPrefix = createKeyPrefix();
+  let currentTime = 1_000;
+  const store = await createRedisRuntimeStore(REDIS_URL, {
+    keyPrefix,
+    now: () => currentTime,
+  });
+  const observer = await createRedisRuntimeStore(REDIS_URL, {
+    keyPrefix,
+    now: () => currentTime,
+  });
+
+  try {
+    // The retry's later deadline lands first. The original attempt then arrives
+    // from another connection with its earlier absolute deadline.
+    await store.evictMemberToken(
+      "ROOMMX",
+      "member-max",
+      "token-max",
+      currentTime + 60_000,
+    );
+    await observer.evictMemberToken(
+      "ROOMMX",
+      "member-max",
+      "token-max",
+      currentTime + 30_000,
+    );
+
+    currentTime += 45_000;
+    assert.equal(
+      await observer.isMemberTokenBlocked("ROOMMX", "token-max", currentTime),
+      true,
+    );
+  } finally {
+    await store.close();
+    await observer.close();
+  }
+});
+
 test("redis runtime store leaves a kick entirely unapplied when it fails", async () => {
   const fakeRedis = {
     ...createFakeRedisClient([]),
@@ -1330,6 +1824,81 @@ test("redis runtime store leaves a kick entirely unapplied when it fails", async
   }
 });
 
+test("redis runtime store declines a generation stamp that lost its pin", async (t) => {
+  if (!REDIS_URL) {
+    t.skip("REDIS_URL is not configured.");
+    return;
+  }
+
+  const keyPrefix = createKeyPrefix();
+  const store = await createRedisRuntimeStore(REDIS_URL, { keyPrefix });
+
+  try {
+    // A creator stamps the code, then its request is answered by the cap
+    // without the stamp being cancelled: the write is still out there.
+    assert.equal(
+      await store.markRoomGeneration("ROOMPS", "generation-1", null),
+      true,
+    );
+
+    // Meanwhile the room is rolled back, the code is freed, and the next
+    // occupant stamps its own generation.
+    assert.equal(
+      await store.markRoomGeneration("ROOMPS", "generation-2", "generation-1"),
+      true,
+    );
+
+    // Now the first creator's write lands. Unconditional, it replaced the pin
+    // every teardown and every queued join write compares against — the new
+    // room's own generation — with a value belonging to a room that no longer
+    // exists (#277).
+    assert.equal(
+      await store.markRoomGeneration("ROOMPS", "generation-1", null),
+      false,
+    );
+    assert.equal(await store.getRoomGeneration("ROOMPS"), "generation-2");
+  } finally {
+    await store.close();
+  }
+});
+
+test("redis runtime store lets a new occupant stamp over a teardown tombstone", async (t) => {
+  if (!REDIS_URL) {
+    t.skip("REDIS_URL is not configured.");
+    return;
+  }
+
+  const keyPrefix = createKeyPrefix();
+  const store = await createRedisRuntimeStore(REDIS_URL, { keyPrefix });
+  const session = createSession("session-tomb");
+  session.memberId = "member-tomb";
+  session.memberToken = "token-tomb";
+
+  try {
+    assert.equal(
+      await store.markRoomGeneration("ROOMTB", "generation-1", null),
+      true,
+    );
+    store.addMember("ROOMTB", session.memberId, session, session.memberToken);
+    await store.flush?.();
+    assert.equal(await store.deleteRoom("ROOMTB", "generation-1"), true);
+
+    // The teardown leaves a tombstone rather than deleting the key, and the
+    // guard must not mistake that for "somebody else owns this code": taking
+    // over a torn-down code is exactly what a creator does. A guard written as
+    // "only stamp an ABSENT key" would refuse every recycled code here.
+    const pinned = await store.getRoomGeneration("ROOMTB");
+    assert.notEqual(pinned, null);
+    assert.equal(
+      await store.markRoomGeneration("ROOMTB", "generation-2", pinned),
+      true,
+    );
+    assert.equal(await store.getRoomGeneration("ROOMTB"), "generation-2");
+  } finally {
+    await store.close();
+  }
+});
+
 test("redis runtime store declines a teardown decided against an older room generation", async (t) => {
   if (!REDIS_URL) {
     t.skip("REDIS_URL is not configured.");
@@ -1346,7 +1915,7 @@ test("redis runtime store declines a teardown decided against an older room gene
   current.memberToken = "token-gen-new";
 
   try {
-    await store.markRoomGeneration("ROOMGN", "generation-1");
+    await store.markRoomGeneration("ROOMGN", "generation-1", null);
     store.addMember(
       "ROOMGN",
       previous.memberId,
@@ -1360,7 +1929,7 @@ test("redis runtime store declines a teardown decided against an older room gene
     assert.equal(decidedAgainst, "generation-1");
 
     // Before it runs, the code comes back into use as a different room.
-    await store.markRoomGeneration("ROOMGN", "generation-2");
+    await store.markRoomGeneration("ROOMGN", "generation-2", "generation-1");
     store.addMember("ROOMGN", current.memberId, current, current.memberToken);
     await store.flush?.();
 
@@ -1565,7 +2134,7 @@ test("redis runtime store treats leftover session keys as residue on a room code
       keyPrefix: `${keyPrefix}gen:`,
     });
     try {
-      await clean.markRoomGeneration("ROOMGO", "generation-1");
+      await clean.markRoomGeneration("ROOMGO", "generation-1", null);
       assert.equal(await clean.hasRoomResidue("ROOMGO"), false);
     } finally {
       await clean.close();
@@ -1598,16 +2167,18 @@ test("redis runtime store stops reserving a code whose blocked and dedup entries
     await store.tryClaimMessageSlot(
       "ROOMLP",
       "dedup-lapsed",
-      currentTime + 30_000,
+      "claim-token-lapsed",
+      currentTime + 200,
     );
     await store.flush?.();
     assert.equal(await store.hasRoomResidue("ROOMLP"), true);
 
     currentTime += 3_600_000;
+    await new Promise((resolve) => setTimeout(resolve, 250));
 
-    // Redis does not drop zset members when their score passes, and the lazy
-    // sweeps that normally do it are only reached through a room that no longer
-    // exists — so without trimming here the code stayed reserved forever.
+    // The blocked-token index uses the injected application clock, while the
+    // dedup index is tied to Redis's own TTL clock. Both must lapse before this
+    // code is reusable, and neither zset removes expired scores on its own.
     assert.equal(await store.hasRoomResidue("ROOMLP"), false);
   } finally {
     await store.close();

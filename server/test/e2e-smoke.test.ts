@@ -12,7 +12,8 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import test from "node:test";
 import { WebSocket, type RawData } from "ws";
-import { PROTOCOL_VERSION } from "@bili-syncplay/protocol";
+import { isRoomStatePayload, PROTOCOL_VERSION } from "@bili-syncplay/protocol";
+import { CURRENT_PROTOCOL_VERSION } from "../src/messages.js";
 import {
   createSyncServer,
   getDefaultPersistenceConfig,
@@ -103,7 +104,22 @@ async function closeSocket(socket: WebSocket) {
   });
 }
 
-test("e2e smoke: create room → join → share video → playback update → member leave", async () => {
+function checkRelayTime(message: Record<string, unknown>, version: number) {
+  assert.ok(isRoomStatePayload(message.payload));
+  assert.equal("relayElapsedMs" in message.payload, version >= 6);
+}
+
+for (const [ownerVersion, joinerVersion] of [
+  [PROTOCOL_VERSION, PROTOCOL_VERSION],
+  [5, PROTOCOL_VERSION],
+  [PROTOCOL_VERSION, 5],
+]) {
+  test(`e2e smoke: create room → join → share video → playback update → member leave (v${ownerVersion}/v${joinerVersion})`, () =>
+    runSmoke(ownerVersion, joinerVersion));
+}
+
+async function runSmoke(ownerVersion: number, joinerVersion: number) {
+  assert.equal(PROTOCOL_VERSION, CURRENT_PROTOCOL_VERSION);
   const srv = await startSmokeServer();
   const ownerSocket = await connect(srv.wsUrl);
   const joinerSocket = await connect(srv.wsUrl);
@@ -115,7 +131,7 @@ test("e2e smoke: create room → join → share video → playback update → me
     ownerSocket.send(
       JSON.stringify({
         type: "room:create",
-        payload: { displayName: "Alice", protocolVersion: PROTOCOL_VERSION },
+        payload: { displayName: "Alice", protocolVersion: ownerVersion },
       }),
     );
 
@@ -142,7 +158,7 @@ test("e2e smoke: create room → join → share video → playback update → me
           roomCode: createdPayload.roomCode,
           joinToken: createdPayload.joinToken,
           displayName: "Bob",
-          protocolVersion: PROTOCOL_VERSION,
+          protocolVersion: joinerVersion,
         },
       }),
     );
@@ -195,6 +211,7 @@ test("e2e smoke: create room → join → share video → playback update → me
     );
 
     const ownerSharedState = await ownerMsg.next("room:state");
+    checkRelayTime(ownerSharedState, ownerVersion);
     assert.equal(
       (ownerSharedState.payload as { sharedVideo?: { title?: string } })
         .sharedVideo?.title,
@@ -203,6 +220,7 @@ test("e2e smoke: create room → join → share video → playback update → me
     );
 
     const joinerSharedState = await joinerMsg.next("room:state");
+    checkRelayTime(joinerSharedState, joinerVersion);
     assert.equal(
       (joinerSharedState.payload as { sharedVideo?: { title?: string } })
         .sharedVideo?.title,
@@ -240,8 +258,9 @@ test("e2e smoke: create room → join → share video → playback update → me
     );
 
     // Both owner and joiner receive a room:state broadcast for the playback update
-    await ownerMsg.next("room:state");
+    checkRelayTime(await ownerMsg.next("room:state"), ownerVersion);
     const joinerPlaybackState = await joinerMsg.next("room:state");
+    checkRelayTime(joinerPlaybackState, joinerVersion);
     assert.equal(
       (
         joinerPlaybackState.payload as {
@@ -260,6 +279,14 @@ test("e2e smoke: create room → join → share video → playback update → me
       "playing",
       "joiner must receive updated playState",
     );
+
+    joinerSocket.send(
+      JSON.stringify({
+        type: "sync:request",
+        payload: { memberToken: joinedPayload.memberToken },
+      }),
+    );
+    checkRelayTime(await joinerMsg.next("room:state"), joinerVersion);
 
     // ── 5. Joiner leaves the room ───────────────────────────────────────────
     joinerSocket.send(
@@ -285,4 +312,4 @@ test("e2e smoke: create room → join → share video → playback update → me
     await closeSocket(joinerSocket);
     await srv.close();
   }
-});
+}

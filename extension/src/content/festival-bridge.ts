@@ -59,6 +59,12 @@ export interface FestivalBridgeController {
     pathname: string;
     pageUrl: string;
     maxAgeMs: number;
+    /**
+     * Deliver this request's own page-world result even if a newer page visit
+     * starts another read first. The superseded result is never cached; this is
+     * reserved for immutable event-time identity such as a natural end.
+     */
+    allowSupersededResult?: boolean;
   }) => Promise<SharedVideo | null>;
 }
 
@@ -67,6 +73,13 @@ export function createFestivalBridgeController(): FestivalBridgeController {
   let festivalSnapshot: FestivalSnapshot | null = null;
   let pageVisitGeneration = 0;
   let freshRequestSequence = 0;
+  let pendingFreshRead: {
+    pageVisitGeneration: number;
+    pathname: string;
+    pageVisitUrl: string;
+    requestSequence: number;
+    promise: Promise<PageVideoSnapshot | null>;
+  } | null = null;
 
   async function readFestivalSnapshotFromPageContext(
     pathname: string,
@@ -154,6 +167,51 @@ export function createFestivalBridgeController(): FestivalBridgeController {
     return pathname.replace(/\/+$/, "");
   }
 
+  /**
+   * Keep one page-world read as the identity owner for a page visit. Playback
+   * events can ask for the current video concurrently during autoplay-next; a
+   * second request must join the first instead of invalidating the natural-end
+   * result that the handoff depends on. A different visit still starts a newer
+   * sequence and supersedes the old one.
+   */
+  function startOrReuseFreshRead(
+    pathname: string,
+    pageUrl: string,
+  ): NonNullable<typeof pendingFreshRead> {
+    const normalizedPathname = normalizeCachedPagePathname(pathname);
+    const pageVisitUrl = normalizePageVisitUrl(pageUrl);
+    if (
+      pendingFreshRead &&
+      pendingFreshRead.pageVisitGeneration === pageVisitGeneration &&
+      pendingFreshRead.pathname === normalizedPathname &&
+      pendingFreshRead.pageVisitUrl === pageVisitUrl
+    ) {
+      return pendingFreshRead;
+    }
+
+    const nextRead: NonNullable<typeof pendingFreshRead> = {
+      pageVisitGeneration,
+      pathname: normalizedPathname,
+      pageVisitUrl,
+      requestSequence: (freshRequestSequence += 1),
+      promise: readFestivalSnapshotFromPageContext(pathname, pageUrl),
+    };
+    pendingFreshRead = nextRead;
+    void nextRead.promise.then(
+      () => {
+        if (pendingFreshRead === nextRead) {
+          pendingFreshRead = null;
+        }
+      },
+      () => {
+        if (pendingFreshRead === nextRead) {
+          pendingFreshRead = null;
+        }
+      },
+    );
+    return nextRead;
+  }
+
   function canUseCachedFestivalSnapshot(
     pathname: string,
     pageUrl: string,
@@ -230,7 +288,12 @@ export function createFestivalBridgeController(): FestivalBridgeController {
       }
       return festivalSnapshot.url;
     },
-    refreshSnapshot: async ({ pathname, pageUrl, maxAgeMs }) => {
+    refreshSnapshot: async ({
+      pathname,
+      pageUrl,
+      maxAgeMs,
+      allowSupersededResult = false,
+    }) => {
       const isBangumiPage = pathname.startsWith("/bangumi/play/");
       if (!pathname.startsWith("/festival/") && !isBangumiPage) {
         pageVisitGeneration += 1;
@@ -251,20 +314,21 @@ export function createFestivalBridgeController(): FestivalBridgeController {
         };
       }
 
-      // Only an actual page-world read supersedes another read. A concurrent
-      // cache hit is observational and must not cancel a fresh read that was
-      // already in flight for this same page visit.
-      const requestVisitGeneration = pageVisitGeneration;
-      const requestSequence = (freshRequestSequence += 1);
-      const nextSnapshot = await readFestivalSnapshotFromPageContext(
-        pathname,
-        pageUrl,
-      );
-      if (
-        requestVisitGeneration !== pageVisitGeneration ||
-        requestSequence !== freshRequestSequence
-      ) {
-        return null;
+      // Concurrent consumers of the same visit share one page-world read. A
+      // different visit owns a newer sequence, while a cache hit remains purely
+      // observational and cannot cancel the read already in flight.
+      const freshRead = startOrReuseFreshRead(pathname, pageUrl);
+      const nextSnapshot = await freshRead.promise;
+      const readWasSuperseded =
+        freshRead.pageVisitGeneration !== pageVisitGeneration ||
+        freshRead.requestSequence !== freshRequestSequence;
+      if (readWasSuperseded) {
+        // A natural-end read owns the identity of the media event that issued
+        // it, not the mutable page visible when it answers. Let that caller
+        // receive its own response, while keeping the newer visit authoritative
+        // for the shared cache. Ordinary reads retain the established latest-
+        // request-wins behaviour.
+        return allowSupersededResult ? nextSnapshot : null;
       }
       if (!nextSnapshot) {
         // Mirror the fast-path freshness gate above: when a fresh read fails, only

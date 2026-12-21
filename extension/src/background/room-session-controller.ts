@@ -67,7 +67,12 @@ export function createRoomSessionController(args: {
   ensureSharedVideoOpen: (state: RoomState) => Promise<void>;
   notifyContentScripts: (message: BackgroundToContentMessage) => Promise<void>;
   compensateRoomState: (state: RoomState, anchorAtMs?: number) => RoomState;
-  markPlaybackArrival: (playback: RoomState["playback"], atMs: number) => void;
+  markPlaybackArrival: (
+    playback: RoomState["playback"],
+    atMs: number,
+    roomCode: string,
+    relayAnchorMs?: number,
+  ) => void;
   clearPendingLocalShare: (reason: string) => void;
   expirePendingLocalShareIfNeeded: () => void;
   /**
@@ -392,14 +397,15 @@ export function createRoomSessionController(args: {
         args.notifyAll();
         return;
       case "room:state": {
-        // `playbackAgeMs` is stripped here rather than carried inside: it is only
-        // true at the instant the server sent it, and the room state travels on
-        // into storage and into member-delta rewraps where a stale age would read
-        // as a fresh one.
-        const { playbackAgeMs, ...state } = message.payload;
+        // Both durations belong to this delivery, never to the stored room or
+        // a member delta. Remove the same server age from both observations.
+        const { playbackAgeMs, relayElapsedMs, ...state } = message.payload;
         await handleRoomStateMessage(
           state,
           resolvePlaybackAnchorAtMs(receivedAtMs, playbackAgeMs),
+          relayElapsedMs === undefined
+            ? undefined
+            : resolvePlaybackAnchorAtMs(relayElapsedMs, playbackAgeMs),
         );
         return;
       }
@@ -541,6 +547,7 @@ export function createRoomSessionController(args: {
   async function handleRoomStateMessage(
     nextState: RoomState,
     playbackAnchorAtMs: number,
+    relayAnchorMs: number | undefined,
   ): Promise<void> {
     args.expirePendingLocalShareIfNeeded();
     const decision = decideIncomingRoomState({
@@ -578,7 +585,12 @@ export function createRoomSessionController(args: {
     // from here a rehydrating content script can read it and a member delta can
     // rewrap it, and whichever of those compensates first must find the arrival
     // already recorded rather than anchoring the snapshot at its own moment.
-    args.markPlaybackArrival(resolvedState.playback, playbackAnchorAtMs);
+    args.markPlaybackArrival(
+      resolvedState.playback,
+      playbackAnchorAtMs,
+      resolvedState.roomCode,
+      relayAnchorMs,
+    );
     args.roomSessionState.roomState = resolvedState;
     args.roomSessionState.roomCode = resolvedState.roomCode;
     args.connectionState.lastError = null;

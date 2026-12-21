@@ -12,6 +12,10 @@ import {
   type SyncServerDependencies,
 } from "../src/app.js";
 import { createInMemoryAdminSessionStore } from "../src/admin/auth-store.js";
+import { AuditStoreUnavailableError } from "../src/admin/redis-audit-store.js";
+import { AdminSessionStoreUnavailableError } from "../src/redis-admin-session-store.js";
+import { RedisStoreUnavailableError } from "../src/redis-store-unavailable.js";
+import { createInMemoryRoomStore } from "../src/room-store.js";
 import type { AdminRole, AdminSession } from "../src/admin/types.js";
 
 const ALLOWED_ORIGIN = "chrome-extension://allowed-extension";
@@ -443,6 +447,87 @@ test("admin endpoints support auth, overview, rooms, and events without breaking
     );
     assert.equal(meAfterLogout.status, 401);
   } finally {
+    await server.close();
+  }
+});
+
+test("admin room endpoint sorts all rooms by member count before pagination", async () => {
+  const roomStore = createInMemoryRoomStore();
+  await roomStore.createRoom({
+    code: "ROOMA1",
+    joinToken: "join-token-room-a",
+    createdAt: 100,
+  });
+  await roomStore.createRoom({
+    code: "ROOMB2",
+    joinToken: "join-token-room-b",
+    createdAt: 200,
+  });
+  const server = await startAdminServer({ roomStore });
+  const sockets: WebSocket[] = [];
+
+  const joinRoom = async (
+    roomCode: string,
+    joinToken: string,
+    displayName: string,
+  ) => {
+    const socket = await connectClient(server.wsUrl);
+    sockets.push(socket);
+    const collector = createMessageCollector(socket);
+    socket.send(
+      JSON.stringify({
+        type: "room:join",
+        payload: {
+          roomCode,
+          joinToken,
+          displayName,
+          protocolVersion: PROTOCOL_VERSION,
+        },
+      }),
+    );
+    await collector.next("room:joined");
+    await collector.next("room:state");
+  };
+
+  try {
+    await joinRoom("ROOMA1", "join-token-room-a", "Alice");
+    await joinRoom("ROOMB2", "join-token-room-b", "Bob");
+    await joinRoom("ROOMB2", "join-token-room-b", "Carol");
+    const token = await login(server.httpBaseUrl);
+
+    const descending = await requestJson(
+      server.httpBaseUrl,
+      "/api/admin/rooms?page=1&pageSize=1&sortBy=memberCount&sortOrder=desc",
+      { token },
+    );
+    assert.equal(descending.status, 200);
+    const descendingData = descending.body.data as {
+      items: Array<{ roomCode: string; memberCount: number }>;
+      pagination: { total: number };
+    };
+    assert.equal(descendingData.pagination.total, 2);
+    assert.equal(descendingData.items.length, 1);
+    assert.equal(descendingData.items[0]?.roomCode, "ROOMB2");
+    assert.equal(descendingData.items[0]?.memberCount, 2);
+
+    const ascending = await requestJson(
+      server.httpBaseUrl,
+      "/api/admin/rooms?page=1&pageSize=1&sortBy=memberCount&sortOrder=asc",
+      { token },
+    );
+    assert.equal(ascending.status, 200);
+    const ascendingItems = (
+      ascending.body.data as {
+        items: Array<{ roomCode: string; memberCount: number }>;
+      }
+    ).items;
+    assert.equal(ascendingItems.length, 1);
+    assert.equal(ascendingItems[0]?.roomCode, "ROOMA1");
+    assert.equal(ascendingItems[0]?.memberCount, 1);
+  } finally {
+    for (const socket of sockets) {
+      await closeClient(socket);
+    }
     await server.close();
   }
 });
@@ -2063,5 +2148,137 @@ test("admin login backend outages surface as 500 and do not count toward throttl
     assert.equal(recovered.status, 200);
   } finally {
     await server.close();
+  }
+});
+
+test("a stalled session store answers 503, and does not look like a logout", async () => {
+  const sessions = new Map<string, AdminSession>();
+  let stalled = false;
+  const server = await startAdminServer({
+    ...adminDependencies(),
+    // `authenticate` is the FIRST Redis command of every admin request, and
+    // before #271 it had no bound at all: a Redis that stopped answering hung
+    // every request there, ahead of any route. Now it is answered — and the two
+    // wrong answers are both worth pinning. 500 tells an operator to file a bug
+    // about a dependency outage; 401 logs them out over a Redis blip and, on a
+    // console that redirects to the login page, hides the outage entirely.
+    adminSessionStoreOverride: {
+      async save(tokenId: string, session: AdminSession) {
+        sessions.set(tokenId, session);
+      },
+      async get(tokenId: string) {
+        if (stalled) {
+          throw new AdminSessionStoreUnavailableError("get");
+        }
+        return sessions.get(tokenId) ?? null;
+      },
+      async delete(tokenId: string) {
+        sessions.delete(tokenId);
+      },
+    },
+  });
+
+  try {
+    const token = await login(server.httpBaseUrl);
+    stalled = true;
+    const response = await requestJson(server.httpBaseUrl, "/api/admin/rooms", {
+      token,
+    });
+
+    assert.equal(response.status, 503);
+    assert.equal(
+      (response.body.error as { code: string }).code,
+      "admin_session_store_unavailable",
+    );
+    // The Redis error itself is not in the body: this response is reachable
+    // before any credential has been accepted.
+    assert.equal(
+      (response.body.error as { message: string }).message,
+      "Admin session store is unavailable.",
+    );
+  } finally {
+    await server.close();
+  }
+});
+
+test("an audit list refused by a stalled store answers 503, not 500", async () => {
+  const server = await startAdminServer({
+    ...adminDependencies(),
+    // The store refuses the read rather than issuing it, because the command
+    // would queue behind a write that is not answering (#267). What the router
+    // does with that refusal is what this test is about.
+    auditStoreOverride: {
+      append: () => {
+        throw new AuditStoreUnavailableError("stalled");
+      },
+      query: () => {
+        throw new AuditStoreUnavailableError("read");
+      },
+    },
+  });
+
+  try {
+    const token = await login(server.httpBaseUrl);
+    const response = await requestJson(
+      server.httpBaseUrl,
+      "/api/admin/audit-logs?page=1&pageSize=10",
+      { token },
+    );
+
+    // 503 and a code of its own, not the catch-all 500: the console can tell an
+    // operator that Redis is the problem and that retrying is worth it, which
+    // "internal_error" cannot.
+    assert.equal(response.status, 503);
+    assert.equal(
+      (response.body.error as { code: string }).code,
+      "audit_store_unavailable",
+    );
+  } finally {
+    await server.close();
+  }
+});
+
+test("room and runtime store availability failures answer retryable 503s", async () => {
+  for (const storeKind of ["room", "runtime"] as const) {
+    const memoryRoomStore = createInMemoryRoomStore();
+    const server = await startAdminServer({
+      ...adminDependencies(),
+      roomStore: {
+        ...memoryRoomStore,
+        async listRooms() {
+          throw new RedisStoreUnavailableError(
+            storeKind,
+            "sensitive_operation_name",
+            "timeout",
+            "sensitive Redis detail",
+          );
+        },
+      },
+    });
+
+    try {
+      const token = await login(server.httpBaseUrl);
+      const response = await requestJson(
+        server.httpBaseUrl,
+        "/api/admin/rooms",
+        { token },
+      );
+
+      assert.equal(response.status, 503);
+      const error = response.body.error as {
+        code: string;
+        message: string;
+      };
+      assert.equal(error.code, `${storeKind}_store_unavailable`);
+      assert.equal(
+        error.message,
+        storeKind === "room"
+          ? "Room store is unavailable."
+          : "Runtime store is unavailable.",
+      );
+      assert.doesNotMatch(error.message, /sensitive/);
+    } finally {
+      await server.close();
+    }
   }
 });

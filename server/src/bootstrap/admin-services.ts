@@ -2,11 +2,13 @@ import type { IncomingMessage } from "node:http";
 import type { ServerMessage } from "@bili-syncplay/protocol";
 import type { WebSocket } from "ws";
 import { createAdminActionService } from "../admin/action-service.js";
+import { createAdminAnnouncementService } from "../admin/announcement-service.js";
 import type { AdminCommandBus } from "../admin-command-bus.js";
 import { createAuditLogService } from "../admin/audit-log.js";
 import { createInMemoryAdminSessionStore } from "../admin/auth-store.js";
 import { createAdminAuthService } from "../admin/auth-service.js";
 import { createAdminConfigService } from "../admin/config-service.js";
+import { createDiagnosisThrottle } from "../diagnosis-throttle.js";
 import { createAdminLoginRateLimiter } from "../admin/login-rate-limit.js";
 import type { GlobalAuditStore } from "../admin/global-audit-store.js";
 import type { GlobalEventStore } from "../admin/global-event-store.js";
@@ -33,6 +35,18 @@ import type {
   SecurityConfig,
 } from "../types.js";
 
+/**
+ * How often a repeated session-store failure diagnosis may be logged.
+ *
+ * Its own constant, not the event store's: that one paces a report driven by
+ * log volume, this one paces a report an unauthenticated caller can drive per
+ * request. Two behaviours, two constants, even where the value agrees today.
+ */
+const SESSION_STORE_FAILURE_REPORT_INTERVAL_MS = 60_000;
+
+/** Three operations; the bound only exists because the throttle is shared. */
+const MAX_TRACKED_SESSION_STORE_FAILURE_OPERATIONS = 8;
+
 export function createAdminServices(args: {
   securityConfig: SecurityConfig;
   persistenceConfig: PersistenceConfig;
@@ -53,11 +67,18 @@ export function createAdminServices(args: {
   createRoomQueryService?: typeof createAdminRoomQueryService;
   getRequestIpKey?: (request: IncomingMessage) => string;
   adminSessionStoreOverride?: AdminSessionStore;
+  auditStoreOverride?: GlobalAuditStore;
 }): Promise<{
   adminRouter: ReturnType<typeof createAdminRouter>;
+  closeAdminActionService: () => Promise<void>;
   close: () => Promise<void>;
 }> {
   return (async () => {
+    const sessionStoreFailureThrottle = createDiagnosisThrottle({
+      intervalMs: SESSION_STORE_FAILURE_REPORT_INTERVAL_MS,
+      maxTrackedDiagnoses: MAX_TRACKED_SESSION_STORE_FAILURE_OPERATIONS,
+      now: args.now,
+    });
     let auditLogService: GlobalAuditStore = createAuditLogService();
     let adminSessionStore: AdminSessionStore | undefined;
     let closeAdminSessionStore: (() => Promise<void>) | undefined;
@@ -70,9 +91,58 @@ export function createAdminServices(args: {
         const redisAdminSessionStore = await createRedisAdminSessionStore(
           args.persistenceConfig.redisUrl,
           {
+            connection: {
+              instanceId: args.persistenceConfig.instanceId,
+              logEvent: args.logEvent,
+            },
             keyPrefix: getRedisAdminSessionKeyPrefix(
               args.persistenceConfig.redisNamespace,
             ),
+            onCommandFailed: ({ operation, error }) => {
+              // Counted BEFORE the throttle and every time, because the two
+              // questions are different: the line says what is broken, only a
+              // counter says how much (#266).
+              args.metricsCollector.observeRedisAdminSessionStoreFailure(
+                operation,
+              );
+              // And throttled, because the earlier version of this comment
+              // claimed the admin API is rate limited and it is not: the only
+              // admin HTTP limiter counts login credential failures, so any
+              // caller can drive one `authenticate` — and one line, and one
+              // event-store append — per request with an arbitrary bearer
+              // token, before any credential is checked. A precondition that
+              // does not hold is not a bound (#266's rule, #271's review).
+              //
+              // The vocabulary is three operations, so it never reaches the
+              // throttle's overflow bucket; the bound is there because the
+              // throttle is shared, not because this caller needs it.
+              if (!sessionStoreFailureThrottle.allow(operation)) {
+                return;
+              }
+              // The detail the 503 withholds: `authenticate` runs before any
+              // credential is accepted, so its response is reachable by an
+              // unauthenticated caller and the Redis error belongs here rather
+              // than in the body. It does not route through the thing it
+              // reports on — `logEvent` writes to the event store's separate
+              // connection (#266).
+              args.logEvent("admin_session_store_command_failed", {
+                instanceId: args.persistenceConfig.instanceId,
+                operation,
+                result: "error",
+                error: error instanceof Error ? error.message : String(error),
+              });
+            },
+            onCloseUnfinished: ({ quitOutcome, budgetMs }) => {
+              args.logEvent("admin_session_store_close_unfinished", {
+                instanceId: args.persistenceConfig.instanceId,
+                quitOutcome,
+                budgetMs,
+                // Derived, not hardcoded: a `QUIT` that came back an ERROR is
+                // not a timeout, and a query aggregating on `result` would file
+                // the two under one diagnosis (#266 review).
+                result: quitOutcome === "failed" ? "error" : "timeout",
+              });
+            },
           },
         );
         adminSessionStore = redisAdminSessionStore;
@@ -81,13 +151,34 @@ export function createAdminServices(args: {
         adminSessionStore = createInMemoryAdminSessionStore();
       }
 
-      if (args.adminConfig.auditStoreProvider === "redis") {
+      if (args.auditStoreOverride) {
+        auditLogService = args.auditStoreOverride;
+      } else if (args.adminConfig.auditStoreProvider === "redis") {
         const redisAuditStore = await createRedisAuditStore(
           args.persistenceConfig.redisUrl,
           {
+            connection: {
+              instanceId: args.persistenceConfig.instanceId,
+              logEvent: args.logEvent,
+            },
             streamKey: getRedisAuditStreamKey(
               args.persistenceConfig.redisNamespace,
             ),
+            onCloseUnfinished: ({
+              pendingWrites,
+              queuedAppends,
+              quitOutcome,
+              budgetMs,
+            }) => {
+              args.logEvent("admin_audit_appends_abandoned_at_shutdown", {
+                instanceId: args.persistenceConfig.instanceId,
+                pendingWrites,
+                queuedAppends,
+                quitOutcome,
+                budgetMs,
+                result: quitOutcome === "failed" ? "error" : "timeout",
+              });
+            },
           },
         );
         auditLogService = redisAuditStore;
@@ -153,7 +244,8 @@ export function createAdminServices(args: {
       runtimeStore: args.runtimeStore,
       teardownRoomRuntime: (roomCode) =>
         args.roomService.teardownRoomRuntime(roomCode),
-      listClusterSessions: () => args.runtimeStore.listClusterSessions(),
+      listClusterSessions: () =>
+        args.runtimeStore.listClusterSessions("request"),
       listClusterSessionsByRoom: (roomCode) =>
         args.runtimeStore.listClusterSessionsByRoom(roomCode),
       requestAdminCommand: args.requestAdminCommand,
@@ -169,6 +261,14 @@ export function createAdminServices(args: {
           emittedAt: args.now(),
         });
       },
+      logEvent: args.logEvent,
+      now: args.now,
+    });
+
+    const announcementService = createAdminAnnouncementService({
+      instanceId: args.persistenceConfig.instanceId,
+      roomStore: args.roomStore,
+      auditLogService,
       logEvent: args.logEvent,
       now: args.now,
     });
@@ -206,6 +306,11 @@ export function createAdminServices(args: {
         sessionId: string,
         reason?: string,
       ) => actionService.disconnectSession(actor, sessionId, reason),
+      getAnnouncement: () => announcementService.getCurrent(),
+      publishAnnouncement: (actor, input) =>
+        announcementService.publish(actor, input),
+      withdrawAnnouncement: (actor, reason) =>
+        announcementService.withdraw(actor, reason),
       eventStore: args.eventStore,
       serviceName: args.serviceName ?? "bili-syncplay-server",
       now: args.now,
@@ -218,9 +323,22 @@ export function createAdminServices(args: {
 
     return {
       adminRouter,
+      closeAdminActionService: actionService.close,
       async close() {
-        await closeAdminSessionStore?.();
-        await closeAuditLogService?.();
+        // Settled together, not awaited in sequence: the two hold independent
+        // Redis connections with no ordering between them, so a rejection from
+        // the first would otherwise skip the second's close entirely and leak a
+        // connection past a shutdown that reported it was done. Both are
+        // internally bounded (#267), so this step no longer depends on Redis
+        // answering at all.
+        const closed = await Promise.allSettled([
+          closeAdminSessionStore?.(),
+          closeAuditLogService?.(),
+        ]);
+        const failed = closed.find((outcome) => outcome.status === "rejected");
+        if (failed?.status === "rejected") {
+          throw failed.reason;
+        }
       },
     };
   })();

@@ -8,10 +8,12 @@ import {
   resetUserGestureState,
 } from "../src/content/runtime-state";
 import { installClockStubs } from "./clock-stubs";
-import { createPlaybackBindingController } from "../src/content/playback-binding-controller";
+import { createPlaybackBindingController as createProductionPlaybackBindingController } from "../src/content/playback-binding-controller";
 import { derivePlaybackSyncIntent } from "../src/content/playback-broadcast";
+import { forcePauseVideo } from "../src/content/player-binding";
 import { createRoomStateController } from "../src/content/room-state-controller";
 import { createToastCoordinatorState } from "../src/content/toast";
+import { normalizeSharedVideoUrl } from "../src/shared/url";
 
 type ListenerMap = Map<string, EventListener>;
 
@@ -24,17 +26,52 @@ type StubVideoElement = Omit<HTMLVideoElement, "paused" | "duration"> & {
   duration: number;
 };
 
+type PlaybackBindingControllerArgs = Parameters<
+  typeof createProductionPlaybackBindingController
+>[0];
+
+/**
+ * Most binding tests exercise routes whose identity is synchronously stable.
+ * Keep that as their default while allowing the season-page regression to
+ * provide the distinct async page-bridge result it needs to model.
+ */
+function createPlaybackBindingController(
+  args: Omit<
+    PlaybackBindingControllerArgs,
+    "getCurrentPlaybackVideo" | "broadcastConfirmedPlayback"
+  > &
+    Partial<
+      Pick<
+        PlaybackBindingControllerArgs,
+        "getCurrentPlaybackVideo" | "broadcastConfirmedPlayback"
+      >
+    >,
+) {
+  return createProductionPlaybackBindingController({
+    ...args,
+    getCurrentPlaybackVideo:
+      args.getCurrentPlaybackVideo ?? (async () => args.getSharedVideo()),
+    broadcastConfirmedPlayback:
+      args.broadcastConfirmedPlayback ??
+      ((video, _currentVideo, eventSource, naturalEnd) =>
+        args.broadcastPlayback(video, eventSource, naturalEnd)),
+  });
+}
+
 function installDomStub() {
   const originalDocument = globalThis.document;
   const originalWindow = globalThis.window;
-  const listeners: ListenerMap = new Map();
-
-  const video = {
-    paused: false,
-    addEventListener(type: string, listener: EventListener) {
-      listeners.set(type, listener);
-    },
-  } as unknown as StubVideoElement;
+  let listeners: ListenerMap;
+  const createVideo = (paused: boolean): StubVideoElement => {
+    listeners = new Map();
+    return {
+      paused,
+      addEventListener(type: string, listener: EventListener) {
+        listeners.set(type, listener);
+      },
+    } as unknown as StubVideoElement;
+  };
+  let video = createVideo(false);
 
   Object.assign(globalThis, {
     document: {
@@ -59,8 +96,16 @@ function installDomStub() {
   });
 
   return {
-    video,
-    listeners,
+    get video() {
+      return video;
+    },
+    get listeners() {
+      return listeners;
+    },
+    replaceVideo(paused: boolean) {
+      video = createVideo(paused);
+      return video;
+    },
     restore() {
       Object.assign(globalThis, {
         document: originalDocument,
@@ -566,6 +611,8 @@ test("playback binding controller keeps hydration pause guard when shared url is
   runtimeState.activeSharedUrl = null;
   runtimeState.lastUserGestureAt = 1_000;
   let pausedByGuard = 0;
+  let now = 1_100;
+  let queuedPause: (() => void) | null = null;
   const originalSetTimeout = globalThis.window.setTimeout;
   const originalPause = dom.video.pause;
 
@@ -591,17 +638,18 @@ test("playback binding controller keeps hydration pause guard when shared url is
     applyPendingPlaybackApplication: () => {},
     activatePauseHold: () => {},
     debugLog: () => {},
-    getMonotonicNow: () => 1_100,
+    getMonotonicNow: () => now,
   });
 
   dom.video.pause = () => {
     pausedByGuard += 1;
     dom.video.paused = true;
+    dom.listeners.get("pause")?.(new Event("pause"));
     return Promise.resolve();
   };
   globalThis.window.setTimeout = ((callback: TimerHandler) => {
     if (typeof callback === "function") {
-      callback();
+      queuedPause = callback as () => void;
     }
     return 1;
   }) as typeof globalThis.window.setTimeout;
@@ -610,9 +658,20 @@ test("playback binding controller keeps hydration pause guard when shared url is
     controller.attachPlaybackListeners();
     dom.video.paused = false;
     dom.listeners.get("play")?.(new Event("play"));
+    assert.ok(queuedPause, "the hydration hold queues its pause");
+
+    // Buffer evidence can arrive while the zero-delay pause is waiting. The
+    // ownership marker belongs to the actual pause effect, so it must be newer.
+    now = 1_150;
+    dom.listeners.get("waiting")?.(new Event("waiting"));
+    now = 1_160;
+    const pauseTask = queuedPause as () => void;
+    pauseTask();
 
     assert.equal(pausedByGuard, 1);
     assert.equal(runtimeState.explicitNonSharedPlaybackUrl, null);
+    assert.equal(runtimeState.lastForcedPauseAt, 1_160);
+    assert.equal(runtimeState.pauseClassifiedAsBuffer, false);
   } finally {
     globalThis.window.setTimeout = originalSetTimeout;
     dom.video.pause = originalPause;
@@ -646,6 +705,7 @@ test("playback binding controller keeps hydration guard after direct room switch
     toastPresenter: {
       resetMountTarget: () => {},
       show: () => {},
+      pin: () => {},
     },
     getSharedVideo: () => null,
     normalizeUrl: (url) => url ?? null,
@@ -3508,6 +3568,608 @@ test("playback binding controller suppresses the natural-end pause broadcast for
   }
 });
 
+test("playback binding controller records a sharer natural end from the async episode identity on a bangumi season page", async () => {
+  const dom = installDomStub();
+  const runtimeState = createContentRuntimeState();
+  const sharedEpisodeUrl = "https://www.bilibili.com/bangumi/play/ep249469";
+  runtimeState.activeRoomCode = "ROOM42";
+  runtimeState.activeSharedUrl = sharedEpisodeUrl;
+  runtimeState.pendingRoomStateHydration = false;
+  runtimeState.localMemberId = "member-1";
+  runtimeState.activeSharedByMemberId = "member-1";
+  runtimeState.intendedPlayState = "playing";
+  let now = 5_000;
+  let currentPlaybackReads = 0;
+  const broadcasts: string[] = [];
+  const scheduled: Array<{ cb: () => void; ms: number }> = [];
+  const originalSetTimeout = globalThis.window.setTimeout;
+  globalThis.window.setTimeout = ((cb: () => void, ms?: number) => {
+    scheduled.push({ cb, ms: ms ?? 0 });
+    return scheduled.length;
+  }) as unknown as typeof globalThis.window.setTimeout;
+
+  const controller = createPlaybackBindingController({
+    runtimeState,
+    videoBindIntervalMs: 250,
+    userGestureGraceMs: 1_200,
+    initialRoomStatePauseHoldMs: 3_000,
+    bufferSignalWindowMs: 300,
+    bufferPauseUpgradeMs: 1_500,
+    videoRebindBufferSignalMs: 1_000,
+    // The synchronous path can only fall back to the address bar while the
+    // season route remains stable, so it cannot identify the playing episode.
+    getSharedVideo: () => ({
+      videoId: "ss357",
+      url: "https://www.bilibili.com/bangumi/play/ss357",
+      title: "Season page",
+    }),
+    // A fresh page-bridge read resolves the actual episode in the player.
+    getCurrentPlaybackVideo: () => {
+      currentPlaybackReads += 1;
+      return Promise.resolve({
+        videoId: "ep249469",
+        url: sharedEpisodeUrl,
+        title: "Shared Episode",
+      });
+    },
+    hasRecentRemoteStopIntent: () => false,
+    normalizeUrl: (url) => url ?? null,
+    getLastBroadcastAt: () => 0,
+    broadcastPlayback: async (_video, eventSource, naturalEnd) => {
+      broadcasts.push(
+        `${eventSource ?? "manual"}:${naturalEnd ? "natural-end" : "none"}`,
+      );
+    },
+    cancelActiveSoftApply: () => {},
+    maintainActiveSoftApply: () => {},
+    applyPendingPlaybackApplication: () => {},
+    activatePauseHold: () => {},
+    debugLog: () => {},
+    getMonotonicNow: () => now,
+  });
+
+  try {
+    controller.attachPlaybackListeners();
+    (dom.video as { ended?: boolean }).ended = true;
+    dom.video.currentTime = 120;
+    dom.video.paused = true;
+    // Match the browser order: the terminal pause arrives immediately before
+    // ended. Both callbacks must share one bridge read, and the pause must stay
+    // private while that identity is unresolved.
+    dom.listeners.get("pause")?.(new Event("pause"));
+    dom.listeners.get("ended")?.(new Event("ended"));
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(currentPlaybackReads, 1);
+    assert.deepEqual(broadcasts, []);
+    assert.equal(runtimeState.sharedVideoNaturalEndUrl, sharedEpisodeUrl);
+    assert.equal(runtimeState.sharedVideoNaturalEndAt, 5_000);
+    assert.equal(runtimeState.sharerEndedSuppressionUrl, sharedEpisodeUrl);
+
+    const terminalFlush = scheduled.find((entry) => entry.ms === 3_000);
+    assert.ok(terminalFlush);
+
+    // A second natural end on the same shared URL re-arms suppression while the
+    // first timer is still queued. The old timer owns the first `armedAt`, not
+    // merely the URL, so it must not clear the newer marker.
+    now = 8_100;
+    dom.listeners.get("ended")?.(new Event("ended"));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(currentPlaybackReads, 2);
+    assert.equal(runtimeState.sharerEndedSuppressionArmedAt, 8_100);
+
+    terminalFlush.cb();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(broadcasts, []);
+    assert.equal(runtimeState.sharerEndedSuppressionUrl, sharedEpisodeUrl);
+    assert.equal(runtimeState.sharerEndedSuppressionArmedAt, 8_100);
+
+    const latestTerminalFlush = scheduled.filter(
+      (entry) => entry.ms === 3_000,
+    )[1];
+    assert.ok(latestTerminalFlush);
+    now = 11_100;
+    latestTerminalFlush.cb();
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(currentPlaybackReads, 2);
+    assert.deepEqual(broadcasts, ["pause:natural-end"]);
+    assert.equal(runtimeState.sharerEndedSuppressionUrl, null);
+  } finally {
+    globalThis.window.setTimeout = originalSetTimeout;
+    dom.restore();
+  }
+});
+
+test("playback binding controller starts the season-page natural-end read inside the media event", () => {
+  const dom = installDomStub();
+  const runtimeState = createContentRuntimeState();
+  const sharedEpisodeUrl = "https://www.bilibili.com/bangumi/play/ep249469";
+  runtimeState.activeRoomCode = "ROOM42";
+  runtimeState.activeSharedUrl = sharedEpisodeUrl;
+  runtimeState.localMemberId = "member-1";
+  runtimeState.activeSharedByMemberId = "member-1";
+  let currentPlaybackReads = 0;
+
+  const controller = createPlaybackBindingController({
+    runtimeState,
+    videoBindIntervalMs: 250,
+    userGestureGraceMs: 1_200,
+    initialRoomStatePauseHoldMs: 3_000,
+    bufferSignalWindowMs: 300,
+    bufferPauseUpgradeMs: 1_500,
+    videoRebindBufferSignalMs: 1_000,
+    getSharedVideo: () => ({
+      videoId: "ss357",
+      url: "https://www.bilibili.com/bangumi/play/ss357",
+      title: "Season page",
+    }),
+    getCurrentPlaybackVideo: () => {
+      currentPlaybackReads += 1;
+      return new Promise(() => {});
+    },
+    hasRecentRemoteStopIntent: () => false,
+    normalizeUrl: (url) => url ?? null,
+    getLastBroadcastAt: () => 0,
+    broadcastPlayback: async () => {},
+    cancelActiveSoftApply: () => {},
+    maintainActiveSoftApply: () => {},
+    applyPendingPlaybackApplication: () => {},
+    activatePauseHold: () => {},
+    debugLog: () => {},
+    getMonotonicNow: () => 5_000,
+  });
+
+  try {
+    controller.attachPlaybackListeners();
+    (dom.video as { ended?: boolean }).ended = true;
+    dom.video.currentTime = 120;
+    dom.video.paused = true;
+    dom.listeners.get("pause")?.(new Event("pause"));
+
+    // Bilibili may push the next episode's URL before this event task returns.
+    // The page-bridge request must therefore capture the season visit now, not
+    // from a microtask queued behind the host page's own pause listeners.
+    assert.equal(currentPlaybackReads, 1);
+  } finally {
+    dom.restore();
+  }
+});
+
+test("playback binding controller lets ended join the season-page read after the address bar advances", async () => {
+  const dom = installDomStub();
+  const runtimeState = createContentRuntimeState();
+  const sharedEpisodeUrl = "https://www.bilibili.com/bangumi/play/ep249469";
+  const nextEpisodeUrl = "https://www.bilibili.com/bangumi/play/ep249470";
+  runtimeState.activeRoomCode = "ROOM42";
+  runtimeState.activeSharedUrl = sharedEpisodeUrl;
+  runtimeState.localMemberId = "member-1";
+  runtimeState.activeSharedByMemberId = "member-1";
+  let currentIdentity = {
+    videoId: "ss357",
+    url: "https://www.bilibili.com/bangumi/play/ss357",
+    title: "Season page",
+  };
+  let resolveCurrentPlayback!: (video: SharedVideo | null) => void;
+  const debugLogs: string[] = [];
+
+  const controller = createPlaybackBindingController({
+    runtimeState,
+    videoBindIntervalMs: 250,
+    userGestureGraceMs: 1_200,
+    initialRoomStatePauseHoldMs: 3_000,
+    bufferSignalWindowMs: 300,
+    bufferPauseUpgradeMs: 1_500,
+    videoRebindBufferSignalMs: 1_000,
+    getSharedVideo: () => currentIdentity,
+    getCurrentPlaybackVideo: () =>
+      new Promise((resolve) => {
+        resolveCurrentPlayback = resolve;
+      }),
+    hasRecentRemoteStopIntent: () => false,
+    normalizeUrl: (url) => url ?? null,
+    getLastBroadcastAt: () => 0,
+    broadcastPlayback: async () => {},
+    cancelActiveSoftApply: () => {},
+    maintainActiveSoftApply: () => {},
+    applyPendingPlaybackApplication: () => {},
+    activatePauseHold: () => {},
+    debugLog: (message) => {
+      debugLogs.push(message);
+    },
+    getMonotonicNow: () => 5_000,
+  });
+
+  try {
+    controller.attachPlaybackListeners();
+    (dom.video as { ended?: boolean }).ended = true;
+    dom.video.currentTime = 120;
+    dom.video.paused = true;
+    dom.listeners.get("pause")?.(new Event("pause"));
+    await Promise.resolve();
+
+    // The host updates the authoritative `ep` address bar before dispatching
+    // `ended`. That identity describes the next episode, while the in-flight
+    // read still owns the immediately preceding terminal pause.
+    currentIdentity = {
+      videoId: "ep249470",
+      url: nextEpisodeUrl,
+      title: "Next Episode",
+    };
+    dom.listeners.get("ended")?.(new Event("ended"));
+
+    assert.equal(
+      debugLogs.some((message) =>
+        message.startsWith("Sharer end-of-video suppression not armed"),
+      ),
+      false,
+    );
+
+    resolveCurrentPlayback({
+      videoId: "ep249469",
+      url: sharedEpisodeUrl,
+      title: "Shared Episode",
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(runtimeState.sharedVideoNaturalEndUrl, sharedEpisodeUrl);
+    assert.equal(runtimeState.sharerEndedSuppressionUrl, sharedEpisodeUrl);
+  } finally {
+    dom.restore();
+  }
+});
+
+test("playback binding controller resolves a festival natural end before normalized routing hides the opaque page", async () => {
+  const dom = installDomStub();
+  const runtimeState = createContentRuntimeState();
+  const sharedVideoUrl = "https://www.bilibili.com/video/BV1xx411c7mD";
+  runtimeState.activeRoomCode = "ROOM42";
+  runtimeState.activeSharedUrl = sharedVideoUrl;
+  runtimeState.pendingRoomStateHydration = false;
+  runtimeState.localMemberId = "member-1";
+  runtimeState.activeSharedByMemberId = "member-1";
+  let currentPlaybackReads = 0;
+
+  const controller = createPlaybackBindingController({
+    runtimeState,
+    videoBindIntervalMs: 250,
+    userGestureGraceMs: 1_200,
+    initialRoomStatePauseHoldMs: 3_000,
+    bufferSignalWindowMs: 300,
+    bufferPauseUpgradeMs: 1_500,
+    videoRebindBufferSignalMs: 1_000,
+    getSharedVideo: () => ({
+      // A stale cached festival query can name another stable-looking BV even
+      // though the route itself cannot confirm which player item just ended.
+      videoId: "BV2xx411c7mD",
+      url: "https://www.bilibili.com/festival/demo?bvid=BV2xx411c7mD",
+      title: "Stale festival fallback",
+    }),
+    getCurrentPlaybackVideo: async () => {
+      currentPlaybackReads += 1;
+      return {
+        videoId: "BV1xx411c7mD",
+        url: sharedVideoUrl,
+        title: "Shared festival video",
+      };
+    },
+    hasRecentRemoteStopIntent: () => false,
+    normalizeUrl: normalizeSharedVideoUrl,
+    getLastBroadcastAt: () => 0,
+    broadcastPlayback: async () => {},
+    cancelActiveSoftApply: () => {},
+    maintainActiveSoftApply: () => {},
+    applyPendingPlaybackApplication: () => {},
+    activatePauseHold: () => {},
+    debugLog: () => {},
+    getMonotonicNow: () => 5_000,
+  });
+
+  try {
+    controller.attachPlaybackListeners();
+    (dom.video as { ended?: boolean }).ended = true;
+    dom.video.currentTime = 120;
+    dom.video.paused = true;
+    dom.listeners.get("ended")?.(new Event("ended"));
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(currentPlaybackReads, 1);
+    assert.equal(runtimeState.sharedVideoNaturalEndUrl, sharedVideoUrl);
+    assert.equal(runtimeState.sharerEndedSuppressionUrl, sharedVideoUrl);
+  } finally {
+    dom.restore();
+  }
+});
+
+test("playback binding controller keeps the address-bar episode authoritative at a natural end", async () => {
+  const dom = installDomStub();
+  const runtimeState = createContentRuntimeState();
+  const sharedEpisodeUrl = "https://www.bilibili.com/bangumi/play/ep249469";
+  runtimeState.activeRoomCode = "ROOM42";
+  runtimeState.activeSharedUrl = sharedEpisodeUrl;
+  runtimeState.pendingRoomStateHydration = false;
+  runtimeState.localMemberId = "member-1";
+  runtimeState.activeSharedByMemberId = "member-1";
+  runtimeState.intendedPlayState = "playing";
+  let currentPlaybackReads = 0;
+  const broadcasts: string[] = [];
+
+  const controller = createPlaybackBindingController({
+    runtimeState,
+    videoBindIntervalMs: 250,
+    userGestureGraceMs: 1_200,
+    initialRoomStatePauseHoldMs: 3_000,
+    bufferSignalWindowMs: 300,
+    bufferPauseUpgradeMs: 1_500,
+    videoRebindBufferSignalMs: 1_000,
+    // On an `ep` route the address bar has already moved to another episode and
+    // is authoritative. A page-bridge result can still be the previous episode.
+    getSharedVideo: () => ({
+      videoId: "ep249470",
+      url: "https://www.bilibili.com/bangumi/play/ep249470",
+      title: "Current Episode",
+    }),
+    getCurrentPlaybackVideo: async () => {
+      currentPlaybackReads += 1;
+      return {
+        videoId: "ep249469",
+        url: sharedEpisodeUrl,
+        title: "Stale Previous Episode",
+      };
+    },
+    hasRecentRemoteStopIntent: () => false,
+    normalizeUrl: (url) => url ?? null,
+    getLastBroadcastAt: () => 0,
+    broadcastPlayback: async (_video, eventSource) => {
+      broadcasts.push(eventSource ?? "manual");
+    },
+    cancelActiveSoftApply: () => {},
+    maintainActiveSoftApply: () => {},
+    applyPendingPlaybackApplication: () => {},
+    activatePauseHold: () => {},
+    debugLog: () => {},
+    getMonotonicNow: () => 5_000,
+  });
+
+  try {
+    controller.attachPlaybackListeners();
+    (dom.video as { ended?: boolean }).ended = true;
+    dom.video.currentTime = 120;
+    dom.video.paused = true;
+    dom.listeners.get("pause")?.(new Event("pause"));
+    dom.listeners.get("ended")?.(new Event("ended"));
+    await Promise.resolve();
+
+    assert.equal(currentPlaybackReads, 0);
+    assert.deepEqual(broadcasts, ["pause"]);
+    assert.equal(runtimeState.sharedVideoNaturalEndUrl, null);
+    assert.equal(runtimeState.sharerEndedSuppressionUrl, null);
+  } finally {
+    dom.restore();
+  }
+});
+
+test("playback binding controller drops an async natural-end identity from an older page context", async () => {
+  const dom = installDomStub();
+  const runtimeState = createContentRuntimeState();
+  const sharedEpisodeUrl = "https://www.bilibili.com/bangumi/play/ep249469";
+  runtimeState.activeRoomCode = "ROOM42";
+  runtimeState.activeSharedUrl = sharedEpisodeUrl;
+  runtimeState.localMemberId = "member-1";
+  runtimeState.activeSharedByMemberId = "member-1";
+  runtimeState.intendedPlayState = "playing";
+  let resolveCurrentPlayback!: (video: SharedVideo | null) => void;
+  const broadcasts: string[] = [];
+
+  const controller = createPlaybackBindingController({
+    runtimeState,
+    videoBindIntervalMs: 250,
+    userGestureGraceMs: 1_200,
+    initialRoomStatePauseHoldMs: 3_000,
+    bufferSignalWindowMs: 300,
+    bufferPauseUpgradeMs: 1_500,
+    videoRebindBufferSignalMs: 1_000,
+    getSharedVideo: () => ({
+      videoId: "ss357",
+      url: "https://www.bilibili.com/bangumi/play/ss357",
+      title: "Season page",
+    }),
+    getCurrentPlaybackVideo: () =>
+      new Promise((resolve) => {
+        resolveCurrentPlayback = resolve;
+      }),
+    hasRecentRemoteStopIntent: () => false,
+    normalizeUrl: (url) => url ?? null,
+    getLastBroadcastAt: () => 0,
+    broadcastPlayback: async (_video, eventSource) => {
+      broadcasts.push(eventSource ?? "manual");
+    },
+    cancelActiveSoftApply: () => {},
+    maintainActiveSoftApply: () => {},
+    applyPendingPlaybackApplication: () => {},
+    activatePauseHold: () => {},
+    debugLog: () => {},
+    getMonotonicNow: () => 5_000,
+  });
+
+  try {
+    controller.attachPlaybackListeners();
+    (dom.video as { ended?: boolean }).ended = true;
+    dom.video.currentTime = 120;
+    dom.video.paused = true;
+    dom.listeners.get("pause")?.(new Event("pause"));
+    dom.listeners.get("ended")?.(new Event("ended"));
+    await Promise.resolve();
+
+    // The SPA navigates before the page bridge answers. The old episode result
+    // must neither mark the new page nor resume its deferred pause handling.
+    resetUserGestureState(runtimeState);
+    resolveCurrentPlayback({
+      videoId: "ep249469",
+      url: sharedEpisodeUrl,
+      title: "Old Shared Episode",
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(runtimeState.sharedVideoNaturalEndUrl, null);
+    assert.equal(runtimeState.sharerEndedSuppressionUrl, null);
+    assert.deepEqual(broadcasts, []);
+  } finally {
+    dom.restore();
+  }
+});
+
+test("playback binding controller settles an async natural end after only gesture evidence changes", async () => {
+  const dom = installDomStub();
+  const runtimeState = createContentRuntimeState();
+  const sharedEpisodeUrl = "https://www.bilibili.com/bangumi/play/ep249469";
+  runtimeState.activeRoomCode = "ROOM42";
+  runtimeState.activeSharedUrl = sharedEpisodeUrl;
+  runtimeState.localMemberId = "member-1";
+  runtimeState.activeSharedByMemberId = "member-1";
+  runtimeState.intendedPlayState = "playing";
+  let resolveCurrentPlayback!: (video: SharedVideo | null) => void;
+
+  const controller = createPlaybackBindingController({
+    runtimeState,
+    videoBindIntervalMs: 250,
+    userGestureGraceMs: 1_200,
+    initialRoomStatePauseHoldMs: 3_000,
+    bufferSignalWindowMs: 300,
+    bufferPauseUpgradeMs: 1_500,
+    videoRebindBufferSignalMs: 1_000,
+    getSharedVideo: () => ({
+      videoId: "ss357",
+      url: "https://www.bilibili.com/bangumi/play/ss357",
+      title: "Season page",
+    }),
+    getCurrentPlaybackVideo: () =>
+      new Promise((resolve) => {
+        resolveCurrentPlayback = resolve;
+      }),
+    hasRecentRemoteStopIntent: () => false,
+    normalizeUrl: (url) => url ?? null,
+    getLastBroadcastAt: () => 0,
+    broadcastPlayback: async () => {},
+    cancelActiveSoftApply: () => {},
+    maintainActiveSoftApply: () => {},
+    applyPendingPlaybackApplication: () => {},
+    activatePauseHold: () => {},
+    debugLog: () => {},
+    getMonotonicNow: () => 5_000,
+  });
+
+  try {
+    controller.attachPlaybackListeners();
+    (dom.video as { ended?: boolean }).ended = true;
+    dom.video.currentTime = 120;
+    dom.video.paused = true;
+    dom.listeners.get("pause")?.(new Event("pause"));
+    dom.listeners.get("ended")?.(new Event("ended"));
+    await Promise.resolve();
+
+    // A document gesture is evidence for later navigation/replay
+    // classification, but it does not replace the page, room or media event.
+    runtimeState.lastUserGestureAt = 5_050;
+    resolveCurrentPlayback({
+      videoId: "ep249469",
+      url: sharedEpisodeUrl,
+      title: "Shared Episode",
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(runtimeState.sharedVideoNaturalEndUrl, sharedEpisodeUrl);
+    assert.equal(runtimeState.sharedVideoNaturalEndAt, 5_000);
+    assert.equal(runtimeState.sharerEndedSuppressionUrl, sharedEpisodeUrl);
+    assert.equal(runtimeState.sharerEndedSuppressionArmedAt, 5_000);
+  } finally {
+    dom.restore();
+  }
+});
+
+test("playback binding controller carries the confirmed identity through an async terminal flush", async () => {
+  const dom = installDomStub();
+  const runtimeState = createContentRuntimeState();
+  const sharedEpisodeUrl = "https://www.bilibili.com/bangumi/play/ep249469";
+  runtimeState.activeRoomCode = "ROOM42";
+  runtimeState.activeSharedUrl = sharedEpisodeUrl;
+  runtimeState.localMemberId = "member-1";
+  runtimeState.activeSharedByMemberId = "member-1";
+  runtimeState.intendedPlayState = "playing";
+  let now = 5_000;
+  let currentPlaybackReads = 0;
+  const broadcasts: string[] = [];
+  const scheduled: Array<{ cb: () => void; ms: number }> = [];
+  const originalSetTimeout = globalThis.window.setTimeout;
+  globalThis.window.setTimeout = ((cb: () => void, ms?: number) => {
+    scheduled.push({ cb, ms: ms ?? 0 });
+    return scheduled.length;
+  }) as unknown as typeof globalThis.window.setTimeout;
+
+  const controller = createPlaybackBindingController({
+    runtimeState,
+    videoBindIntervalMs: 250,
+    userGestureGraceMs: 1_200,
+    initialRoomStatePauseHoldMs: 3_000,
+    bufferSignalWindowMs: 300,
+    bufferPauseUpgradeMs: 1_500,
+    videoRebindBufferSignalMs: 1_000,
+    getSharedVideo: () => ({
+      videoId: "ss357",
+      url: "https://www.bilibili.com/bangumi/play/ss357",
+      title: "Season page",
+    }),
+    getCurrentPlaybackVideo: () => {
+      currentPlaybackReads += 1;
+      return Promise.resolve(
+        currentPlaybackReads === 1
+          ? {
+              videoId: "ep249469",
+              url: sharedEpisodeUrl,
+              title: "Shared Episode",
+            }
+          : null,
+      );
+    },
+    hasRecentRemoteStopIntent: () => false,
+    normalizeUrl: (url) => url ?? null,
+    getLastBroadcastAt: () => 0,
+    broadcastPlayback: async (_video, eventSource, naturalEnd) => {
+      broadcasts.push(
+        `${eventSource ?? "manual"}:${naturalEnd ? "natural-end" : "none"}`,
+      );
+    },
+    cancelActiveSoftApply: () => {},
+    maintainActiveSoftApply: () => {},
+    applyPendingPlaybackApplication: () => {},
+    activatePauseHold: () => {},
+    debugLog: () => {},
+    getMonotonicNow: () => now,
+  });
+
+  try {
+    controller.attachPlaybackListeners();
+    (dom.video as { ended?: boolean }).ended = true;
+    dom.video.currentTime = 120;
+    dom.video.paused = true;
+    dom.listeners.get("ended")?.(new Event("ended"));
+    await new Promise((resolve) => setImmediate(resolve));
+
+    const terminalFlush = scheduled.find((entry) => entry.ms === 3_000);
+    assert.ok(terminalFlush);
+    now = 8_000;
+    terminalFlush.cb();
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(currentPlaybackReads, 1);
+    assert.deepEqual(broadcasts, ["pause:natural-end"]);
+    assert.equal(runtimeState.sharerEndedSuppressionUrl, null);
+  } finally {
+    globalThis.window.setTimeout = originalSetTimeout;
+    dom.restore();
+  }
+});
+
 test("playback binding controller flushes the sharer's terminal paused state when no autoplay-next follows", async () => {
   const dom = installDomStub();
   const runtimeState = createContentRuntimeState();
@@ -3761,6 +4423,229 @@ test("playback binding controller classifies a stall on a rebuilt element as buf
   }
 });
 
+function createPauseOwnershipController(
+  runtimeState: ReturnType<typeof createContentRuntimeState>,
+  getMonotonicNow: () => number,
+  broadcastPlayback: () => Promise<void> = async () => {},
+) {
+  return createPlaybackBindingController({
+    runtimeState,
+    videoBindIntervalMs: 250,
+    userGestureGraceMs: 1_200,
+    initialRoomStatePauseHoldMs: 3_000,
+    bufferSignalWindowMs: 300,
+    bufferPauseUpgradeMs: 1_500,
+    videoRebindBufferSignalMs: 1_000,
+    getSharedVideo: () => null,
+    hasRecentRemoteStopIntent: () => false,
+    normalizeUrl: (url) => url ?? null,
+    getLastBroadcastAt: () => 0,
+    broadcastPlayback,
+    cancelActiveSoftApply: () => {},
+    maintainActiveSoftApply: () => {},
+    applyPendingPlaybackApplication: () => {},
+    activatePauseHold: () => {},
+    debugLog: () => {},
+    getMonotonicNow,
+  });
+}
+
+test("playback binding controller keeps an extension pause owned when no pause event fired", () => {
+  const dom = installDomStub();
+  const runtimeState = createContentRuntimeState();
+  runtimeState.intendedPlayState = "playing";
+  let now = 5_000;
+  const controller = createPauseOwnershipController(runtimeState, () => now);
+
+  try {
+    controller.attachPlaybackListeners();
+    now = 5_100;
+    forcePauseVideo({
+      runtimeState,
+      video: dom.video,
+      getMonotonicNow: () => now,
+      pause: (video) => {
+        // Some player rebuilds apply the pause without delivering its event to
+        // the listener bound above. A later transport event is the first time
+        // the controller observes the already-paused element.
+        (video as StubVideoElement).paused = true;
+      },
+    });
+
+    now = 5_400;
+    dom.listeners.get("seeked")?.(new Event("seeked"));
+
+    assert.equal(runtimeState.pauseStartedAt, 5_100);
+    assert.equal(runtimeState.pauseClassifiedAsBuffer, false);
+  } finally {
+    dom.restore();
+  }
+});
+
+test("playback binding controller consumes extension ownership when playback resumes without a playing event", () => {
+  const dom = installDomStub();
+  const runtimeState = createContentRuntimeState();
+  runtimeState.intendedPlayState = "playing";
+  let now = 5_000;
+
+  const controller = createPauseOwnershipController(runtimeState, () => now);
+
+  try {
+    controller.attachPlaybackListeners();
+    assert.equal(runtimeState.lastVideoElementBoundAt, 5_000);
+
+    now = 5_100;
+    forcePauseVideo({
+      runtimeState,
+      video: dom.video,
+      getMonotonicNow: () => now,
+      pause: (video) => {
+        (video as StubVideoElement).paused = true;
+      },
+    });
+
+    now = 5_200;
+    dom.video.paused = false;
+    dom.listeners.get("timeupdate")?.(new Event("timeupdate"));
+    assert.equal(runtimeState.pauseStartedAt, 0);
+    assert.equal(runtimeState.lastForcedPauseAt, 5_100);
+
+    // The same rebuilt element pauses again inside its rebind window. The old
+    // forced-pause timestamp still fences gestures, but no longer owns this new
+    // pause after the intervening resume.
+    now = 5_300;
+    dom.video.paused = true;
+    dom.listeners.get("pause")?.(new Event("pause"));
+
+    assert.equal(runtimeState.pauseStartedAt, 5_300);
+    assert.equal(runtimeState.pauseClassifiedAsBuffer, true);
+  } finally {
+    dom.restore();
+  }
+});
+
+test("playback binding controller does not carry extension pause ownership to a replacement element", () => {
+  const dom = installDomStub();
+  const runtimeState = createContentRuntimeState();
+  runtimeState.intendedPlayState = "playing";
+  let now = 5_000;
+
+  const controller = createPauseOwnershipController(runtimeState, () => now);
+
+  try {
+    controller.attachPlaybackListeners();
+    now = 5_100;
+    forcePauseVideo({
+      runtimeState,
+      video: dom.video,
+      getMonotonicNow: () => now,
+      pause: (video) => {
+        (video as StubVideoElement).paused = true;
+      },
+    });
+
+    now = 5_200;
+    dom.replaceVideo(true);
+    controller.attachPlaybackListeners();
+    assert.equal(runtimeState.pauseStartedAt, 0);
+
+    now = 5_300;
+    dom.listeners.get("seeked")?.(new Event("seeked"));
+
+    assert.equal(runtimeState.pauseStartedAt, 5_300);
+    assert.equal(runtimeState.pauseClassifiedAsBuffer, true);
+  } finally {
+    dom.restore();
+  }
+});
+
+test("playback binding controller ignores a stale resume event from a replaced element", () => {
+  const dom = installDomStub();
+  const runtimeState = createContentRuntimeState();
+  runtimeState.intendedPlayState = "playing";
+  let now = 5_000;
+  let broadcasts = 0;
+
+  const controller = createPauseOwnershipController(
+    runtimeState,
+    () => now,
+    async () => {
+      broadcasts += 1;
+    },
+  );
+
+  try {
+    controller.attachPlaybackListeners();
+    const replacedVideo = dom.video;
+    const replacedListeners = dom.listeners;
+
+    now = 5_100;
+    const currentVideo = dom.replaceVideo(false);
+    controller.attachPlaybackListeners();
+    now = 5_200;
+    forcePauseVideo({
+      runtimeState,
+      video: currentVideo,
+      getMonotonicNow: () => now,
+      pause: (video) => {
+        (video as StubVideoElement).paused = true;
+      },
+    });
+
+    // The detached element reports a delayed resume after the replacement has
+    // established its own pause. It may retire only its own element-local
+    // ownership, never the current element's global pause record.
+    now = 5_300;
+    replacedVideo.paused = false;
+    replacedListeners.get("playing")?.(new Event("playing"));
+
+    assert.equal(runtimeState.pauseStartedAt, 5_200);
+    assert.equal(runtimeState.pauseClassifiedAsBuffer, false);
+    assert.equal(broadcasts, 0);
+
+    now = 5_400;
+    dom.listeners.get("pause")?.(new Event("pause"));
+    assert.equal(runtimeState.pauseStartedAt, 5_200);
+    assert.equal(runtimeState.pauseClassifiedAsBuffer, false);
+    assert.equal(broadcasts, 1);
+  } finally {
+    dom.restore();
+  }
+});
+
+test("playback binding controller clears ownership when binding an element that already resumed", () => {
+  const dom = installDomStub();
+  const runtimeState = createContentRuntimeState();
+  runtimeState.intendedPlayState = "playing";
+  let now = 5_000;
+
+  forcePauseVideo({
+    runtimeState,
+    video: dom.video,
+    getMonotonicNow: () => now,
+    pause: (video) => {
+      (video as StubVideoElement).paused = true;
+    },
+  });
+  dom.video.paused = false;
+
+  const controller = createPauseOwnershipController(runtimeState, () => now);
+
+  try {
+    now = 5_100;
+    controller.attachPlaybackListeners();
+    assert.equal(runtimeState.pauseStartedAt, 0);
+
+    now = 5_200;
+    dom.video.paused = true;
+    dom.listeners.get("pause")?.(new Event("pause"));
+    assert.equal(runtimeState.pauseStartedAt, 5_200);
+    assert.equal(runtimeState.pauseClassifiedAsBuffer, true);
+  } finally {
+    dom.restore();
+  }
+});
+
 test("playback binding controller does not reclassify a user pause when transport events follow it", () => {
   const dom = installDomStub();
   const runtimeState = createContentRuntimeState();
@@ -3991,6 +4876,40 @@ function createEchoHarness(
     getMonotonicNow,
   });
 }
+
+test("local playback interruptions invalidate unconfirmed drift", (t) => {
+  const dom = installDomStub();
+  t.after(dom.restore);
+  dom.video.currentTime = 18.7;
+  const state = createContentRuntimeState();
+  const controller = createEchoHarness(state, () => 5_100);
+  controller.attachPlaybackListeners();
+  const sample = {
+    actorId: "peer",
+    receivedAt: 5000,
+    targetTime: 18,
+    playbackRate: 1,
+    lead: 0.7,
+    repeated: false,
+  };
+  for (const event of [
+    "seeking",
+    "pause",
+    "waiting",
+    "stalled",
+    "ratechange",
+    "loadedmetadata",
+    "ended",
+  ]) {
+    state.pendingPlaybackDrift = sample;
+    dom.listeners.get(event)?.(new Event(event));
+    assert.equal(state.pendingPlaybackDrift, null, event);
+  }
+  state.pendingPlaybackDrift = sample;
+  dom.replaceVideo(false);
+  controller.attachPlaybackListeners();
+  assert.equal(state.pendingPlaybackDrift, null);
+});
 
 test("playback binding controller does not record its own programmatic apply as a user action", () => {
   const dom = installDomStub();

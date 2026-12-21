@@ -287,13 +287,25 @@ export function createRuntimeIndexReaper(options: {
           return false;
         },
       );
-    await Promise.race([settled, pacer.whenStopped()]);
+    await pacer.raceStopped(settled);
     // Stopping is not a verdict on the write. Treating it as "unconfirmed"
     // hands the session to the next instance intact, which is exactly what a
     // half-finished cleanup needs — the alternative was announcing a room
     // rebuilt from an index this sweep had not finished cleaning, and that
     // announcement is one-shot (#242 review).
     return pacer.stopped() ? false : await settled;
+  }
+
+  async function listOfflineInstanceIds(): Promise<Set<string>> {
+    const nodeStatuses = await options.runtimeStore.listNodeStatuses(
+      "maintenance_pass",
+      now(),
+    );
+    return new Set(
+      nodeStatuses
+        .filter((status) => status.health === "offline")
+        .map((status) => status.instanceId),
+    );
   }
 
   async function sweep(): Promise<number> {
@@ -303,19 +315,24 @@ export function createRuntimeIndexReaper(options: {
 
     await flushPendingResyncs();
 
-    const currentTime = now();
-    const nodeStatuses =
-      await options.runtimeStore.listNodeStatuses(currentTime);
-    const offlineInstanceIds = new Set(
-      nodeStatuses
-        .filter((status) => status.health === "offline")
-        .map((status) => status.instanceId),
-    );
-    if (offlineInstanceIds.size === 0) {
+    if ((await listOfflineInstanceIds()).size === 0) {
       return 0;
     }
 
-    const sessions = await options.runtimeStore.listClusterSessions();
+    const sessions =
+      await options.runtimeStore.listClusterSessions("maintenance_pass");
+    // The verdict that condemns a session is taken AFTER the session was read.
+    // An instance id outlives its process, and a restarting node deletes the
+    // record its previous run left behind before it accepts a connection
+    // (`purgeSessionsByInstance`). So any session of the new run listed above
+    // was registered after that deletion, and this read can no longer see the
+    // old record call its node offline. Reading it first, as the gate above
+    // does, leaves a restart that lands between the two reads to have its
+    // live sessions reaped on a dead predecessor's word.
+    const offlineInstanceIds = await listOfflineInstanceIds();
+    if (offlineInstanceIds.size === 0) {
+      return 0;
+    }
     let cleanedSessions = 0;
     const roomsToResync = new Set<string>();
     for (const session of sessions) {
@@ -413,15 +430,14 @@ export function createRuntimeIndexReaper(options: {
       ? options.runtimeStore.confirmWrites()
       : (options.runtimeStore.flush?.() ?? Promise.resolve());
     void confirmation.catch(() => undefined);
-    await Promise.race([
+    await pacer.raceStopped(
       confirmation.catch((error: unknown) => {
         options.logEvent?.("runtime_index_writes_unconfirmed", {
           result: "error",
           error: error instanceof Error ? error.message : String(error),
         });
       }),
-      pacer.whenStopped(),
-    ]);
+    );
 
     // After the whole sweep, so a room that lost several members to the same
     // dead node is announced once rather than once per seat.
@@ -430,7 +446,8 @@ export function createRuntimeIndexReaper(options: {
     }
     await flushPendingResyncs();
 
-    const remainingSessions = await options.runtimeStore.listClusterSessions();
+    const remainingSessions =
+      await options.runtimeStore.listClusterSessions("maintenance_pass");
     const activeInstanceIds = new Set(
       remainingSessions
         .map((session) => session.instanceId)

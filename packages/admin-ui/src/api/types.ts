@@ -41,6 +41,7 @@ export type OverviewNode = {
   instanceId: string;
   version: string;
   startedAt: number;
+  uptimeMs: number | null;
   lastHeartbeatAt: number;
   staleAt: number;
   expiresAt: number;
@@ -101,7 +102,7 @@ export type ReadyStatus = {
 };
 
 export type RoomStatusFilter = "all" | "active" | "idle";
-export type RoomSortBy = "lastActiveAt" | "createdAt";
+export type RoomSortBy = "lastActiveAt" | "createdAt" | "memberCount";
 export type SortOrder = "asc" | "desc";
 
 export type RoomListQuery = {
@@ -197,7 +198,7 @@ export type EventListResult = {
 };
 
 export type AuditTargetType =
-  "room" | "session" | "member" | "config" | "block";
+  "room" | "session" | "member" | "config" | "block" | "announcement";
 export type AuditResult = "ok" | "rejected" | "error";
 
 export type AuditActor = {
@@ -221,6 +222,7 @@ export type AuditLogRecord = {
   executorInstanceId?: string;
   commandRequestId?: string;
   commandStatus?: "ok" | "not_found" | "stale_target" | "error";
+  commandConfirmation?: "unconfirmed";
   commandCode?: string;
 };
 
@@ -274,4 +276,35 @@ export type AdminConfigSummary = {
     | {
         configured: false;
       };
+};
+
+export type AnnouncementLevel = "info" | "warning";
+
+export type AdminAnnouncement = {
+  id: string;
+  level: AnnouncementLevel;
+  message: string;
+  scheduledAt: number | null;
+  publishedAt: number;
+  /** 后台进程按自身时钟算出的到期时刻，仅供展示。 */
+  expiresAt: number;
+};
+
+export type AnnouncementResult = {
+  announcement: AdminAnnouncement | null;
+};
+
+export type PublishAnnouncementRequest = {
+  level: AnnouncementLevel;
+  message: string;
+  scheduledAt?: number;
+  expiresAt: number;
+};
+
+export type PublishAnnouncementResult = {
+  announcement: AdminAnnouncement;
+};
+
+export type WithdrawAnnouncementResult = {
+  withdrawnId: string | null;
 };

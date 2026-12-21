@@ -53,7 +53,7 @@ test("runtime store tracks room membership and kicked member tokens", async () =
   assert.equal(store.getActiveMemberCount(), 1);
   assert.equal(store.findMemberIdByToken("ROOM01", "token-1"), "member-1");
 
-  store.blockMemberToken("ROOM01", "token-1", currentTime + 500);
+  store.evictMemberToken("ROOM01", "member-1", "token-1", currentTime + 500);
   assert.equal(store.isMemberTokenBlocked("ROOM01", "token-1"), true);
 
   currentTime += 600;
@@ -66,6 +66,17 @@ test("runtime store tracks room membership and kicked member tokens", async () =
   store.unregisterSession(session.id);
   assert.equal(store.getConnectionCount(), 0);
   assert.equal(store.getActiveRoomCount(), 0);
+});
+
+test("runtime store never shortens an existing member-token block", () => {
+  let currentTime = 1_000;
+  const store = createInMemoryRuntimeStore(() => currentTime);
+
+  store.evictMemberToken("ROOMMX", "member-1", "token-1", 2_000);
+  store.evictMemberToken("ROOMMX", "member-1", "token-1", 1_500);
+
+  currentTime = 1_750;
+  assert.equal(store.isMemberTokenBlocked("ROOMMX", "token-1"), true);
 });
 
 test("runtime store tracks node heartbeat state and derives health", async () => {
@@ -85,16 +96,16 @@ test("runtime store tracks node heartbeat state and derives health", async () =>
     health: "ok",
   });
 
-  let statuses = await store.listNodeStatuses(currentTime);
+  let statuses = await store.listNodeStatuses("request", currentTime);
   assert.equal(statuses.length, 1);
   assert.equal(statuses[0]?.health, "ok");
 
   currentTime += 250;
-  statuses = await store.listNodeStatuses(currentTime);
+  statuses = await store.listNodeStatuses("request", currentTime);
   assert.equal(statuses[0]?.health, "stale");
 
   currentTime += 250;
-  statuses = await store.listNodeStatuses(currentTime);
+  statuses = await store.listNodeStatuses("request", currentTime);
   assert.equal(statuses[0]?.health, "offline");
 });
 

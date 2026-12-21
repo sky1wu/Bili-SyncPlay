@@ -135,6 +135,20 @@ describe("RoomsPage", () => {
     expect(screen.getAllByText("阿伟").length).toBeGreaterThan(0);
   });
 
+  it("keeps the room table readable with horizontal scrolling", async () => {
+    renderRooms(
+      createOperatorAuth({
+        listRooms: vi.fn().mockResolvedValue(makeListResult([makeRoom()])),
+      }),
+    );
+
+    await screen.findByText("ROOM1");
+    const table = screen.getByRole("table");
+    expect(table.style.width).toBe("1180px");
+    expect(table.style.minWidth).toBe("100%");
+    expect(table.parentElement?.style.overflowX).toBe("auto");
+  });
+
   it("passes URL search params through to the rooms query", async () => {
     const listRooms = vi.fn().mockResolvedValue(makeListResult([]));
     renderRooms(
@@ -245,6 +259,25 @@ describe("RoomsPage", () => {
         expect.objectContaining({
           page: 2,
           sortBy: "createdAt",
+          sortOrder: "asc",
+        }),
+      );
+    });
+  });
+
+  it("sorts the status column by room member count", async () => {
+    const listRooms = vi.fn().mockResolvedValue(makeListResult([makeRoom()]));
+    const user = userEvent.setup({ delay: null });
+    renderRooms(createOperatorAuth({ listRooms }));
+
+    expect(await screen.findByText("ROOM1")).toBeTruthy();
+    await user.click(screen.getByRole("columnheader", { name: /状态/ }));
+
+    await waitFor(() => {
+      expect(listRooms).toHaveBeenCalledWith(
+        expect.objectContaining({
+          page: 1,
+          sortBy: "memberCount",
           sortOrder: "asc",
         }),
       );

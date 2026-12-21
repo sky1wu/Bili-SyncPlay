@@ -103,6 +103,8 @@ If a member later browses to a different non-shared video while still in the roo
 - Playback sync
   - share the current page video from the popup
   - sync play, pause, seek, and playback rate
+  - check a brief lead against a later update before slowing down or rewinding during steady playback
+  - compensate for increases in delivery time when playback and server updates keep a steady pace
   - automatically open the currently shared video for room members
 - In-page feedback
   - member join and leave toasts
@@ -117,8 +119,7 @@ If a member later browses to a different non-shared video while still in the roo
 - `https://www.bilibili.com/video/*`
 - `https://www.bilibili.com/bangumi/play/*`
 - `https://www.bilibili.com/festival/*`
-- `https://www.bilibili.com/list/watchlater*` when the page URL carries `bvid`
-- `https://www.bilibili.com/medialist/play/watchlater*` when the page URL carries `bvid`
+- list playback routes when the page URL carries `bvid`: `https://www.bilibili.com/list/watchlater*`, a favourites folder `https://www.bilibili.com/list/ml<mlid>*`, a creator's collection `https://www.bilibili.com/list/<mid>*`, and their `https://www.bilibili.com/medialist/play/*` equivalents
 
 Video variants:
 

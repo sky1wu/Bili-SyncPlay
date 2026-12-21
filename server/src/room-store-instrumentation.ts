@@ -48,24 +48,53 @@ export function instrumentRoomStore(
 
   const instrumented: RoomStore = {
     createRoom: measure("create_room", (input) => roomStore.createRoom(input)),
-    getRoom: measure("get_room", (code) => roomStore.getRoom(code)),
-    saveRoom: measure("save_room", (room) => roomStore.saveRoom(room)),
-    updateRoom: measure("update_room", (code, expectedVersion, patch) =>
-      roomStore.updateRoom(code, expectedVersion, patch),
+    getRoom: measure("get_room", (code, caller) =>
+      roomStore.getRoom(code, caller),
     ),
-    deleteRoom: measure("delete_room", (code) => roomStore.deleteRoom(code)),
+    updateRoom: measure(
+      "update_room",
+      // Every parameter forwarded by name: a wrapper that declares fewer than
+      // the type it is assigned to still typechecks, and silently drops the
+      // ones it left out (AGENTS.md).
+      (code, expectedVersion, patch, options) =>
+        roomStore.updateRoom(code, expectedVersion, patch, options),
+    ),
+    deleteRoom: measure("delete_room", (expected) =>
+      roomStore.deleteRoom(expected),
+    ),
+    deleteExpiredRoom: measure("delete_expired_room", (code, currentTime) =>
+      roomStore.deleteExpiredRoom(code, currentTime),
+    ),
     deleteExpiredRooms: measure("delete_expired_rooms", (now) =>
       roomStore.deleteExpiredRooms(now),
     ),
     listRooms: measure("list_rooms", (query) => roomStore.listRooms(query)),
     countRooms: measure("count_rooms", (query) => roomStore.countRooms(query)),
     isReady: measure("is_ready", () => roomStore.isReady()),
+    getAnnouncement: measure("get_announcement", (caller) =>
+      roomStore.getAnnouncement(caller),
+    ),
+    setAnnouncement: measure("set_announcement", (announcement, ttlMs) =>
+      roomStore.setAnnouncement(announcement, ttlMs),
+    ),
+    clearAnnouncement: measure("clear_announcement", () =>
+      roomStore.clearAnnouncement(),
+    ),
   };
 
-  // Both hooks must survive wrapping: losing close() would leak the Redis
-  // connection, and losing reconcileRoomIndex() would silently stop the index
-  // from ever converging again — a rolling upgrade's rooms would go unreaped
-  // with nothing failing.
+  if (typeof roomStore.acknowledgeOrphanedIndexClaims === "function") {
+    instrumented.acknowledgeOrphanedIndexClaims = measure(
+      "acknowledge_orphaned_index_claims",
+      roomStore.acknowledgeOrphanedIndexClaims.bind(roomStore),
+    );
+  }
+
+  // Both implementation hooks must survive wrapping: losing close() would
+  // leak the Redis connection, and losing reconcileRoomIndex() would silently
+  // stop the index from ever converging again — a rolling upgrade's rooms
+  // would go unreaped with nothing failing. The optional RoomStore operation
+  // above is deliberately part of `instrumented` instead: production room
+  // services call through this wrapper and must both retain and measure it.
   const hooks: Pick<MaintainableRoomStore, "close" | "reconcileRoomIndex"> = {};
   if (typeof roomStore.close === "function") {
     hooks.close = roomStore.close.bind(roomStore);

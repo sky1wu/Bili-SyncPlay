@@ -4,6 +4,10 @@ import {
   type RoomStateHydrationResponse,
 } from "../shared/messages";
 import { normalizeSharedVideoUrl } from "../shared/url";
+import {
+  createAnnouncementBanner,
+  createAnnouncementBarPresenter,
+} from "./announcement-banner";
 import { createAutoShareNextController } from "./auto-share-next-controller";
 import { runtimeSendMessage } from "./content-messaging";
 import { createFestivalBridgeController } from "./festival-bridge";
@@ -36,6 +40,16 @@ const contentStateStore = createContentStateStore();
 const runtimeState = contentStateStore.getState();
 const toastState = createToastCoordinatorState();
 const toastPresenter = createToastPresenter();
+const announcementBanner = createAnnouncementBanner({
+  requestCurrent: () =>
+    runtimeSendMessage<unknown>({ type: "content:get-announcement" }),
+  dismiss: (id) => {
+    void runtimeSendMessage({ type: "content:dismiss-announcement", id }).catch(
+      () => undefined,
+    );
+  },
+  presenter: createAnnouncementBarPresenter((node) => toastPresenter.pin(node)),
+});
 
 const LOCAL_INTENT_GUARD_MS = 1200;
 const PAUSE_HOLD_MS = 1200;
@@ -163,12 +177,21 @@ const playbackBindingController = createPlaybackBindingController({
   bufferPauseUpgradeMs: BUFFER_PAUSE_UPGRADE_MS,
   videoRebindBufferSignalMs: VIDEO_REBIND_BUFFER_SIGNAL_MS,
   getSharedVideo: () => shareController.getSharedVideo(),
+  getCurrentPlaybackVideo: () =>
+    shareController.getCurrentPlaybackVideo("natural-end"),
   hasRecentRemoteStopIntent: (currentVideoUrl) =>
     syncController.hasRecentRemoteStopIntent(currentVideoUrl),
   normalizeUrl,
   getLastBroadcastAt: () => lastBroadcastAt,
   broadcastPlayback: (video, eventSource, naturalEnd) =>
     syncController.broadcastPlayback(video, eventSource, naturalEnd),
+  broadcastConfirmedPlayback: (video, currentVideo, eventSource, naturalEnd) =>
+    syncController.broadcastConfirmedPlayback(
+      video,
+      currentVideo,
+      eventSource,
+      naturalEnd,
+    ),
   cancelActiveSoftApply: (video, reason) =>
     syncController.cancelActiveSoftApply(video, reason),
   maintainActiveSoftApply: (video) =>
@@ -186,6 +209,8 @@ const navigationController = createNavigationController({
   sharedVideoNaturalEndWindowMs: SHARED_VIDEO_NATURAL_END_WINDOW_MS,
   getCurrentPageUrl: () => window.location.href.split("#")[0],
   normalizeVideoPageUrl: (url) => normalizeSharedVideoUrl(url),
+  getPendingNaturalEndResolution: () =>
+    playbackBindingController.getPendingNaturalEndResolution(),
   // Festival pages keep a fixed `/festival/<id>` route in the address bar while
   // the player swaps videos, so the navigation watcher can only observe an
   // autoplay-next through the page-bridge snapshot's resolved share URL.
@@ -275,6 +300,7 @@ async function init(): Promise<void> {
   });
   pageShareButtonController.start();
   void hydratePageShareButtonSettings();
+  announcementBanner.start();
   playbackBindingController.start();
   navigationController.start();
   // Inject the page-world bridge eagerly so its SPA navigation hooks are armed on
@@ -291,6 +317,7 @@ async function init(): Promise<void> {
       navigationSignalUnsubscribe?.();
       navigationSignalUnsubscribe = null;
       pageShareButtonController.destroy();
+      announcementBanner.destroy();
       autoShareNextController.destroy();
       syncController.destroy();
       playbackBindingController.destroy();
@@ -321,6 +348,11 @@ async function init(): Promise<void> {
       if (message.type === "background:page-share-button-settings") {
         clearPageShareButtonSettingsHydrationTimer();
         pageShareButtonController.setEnabled(message.payload.enabled);
+        return false;
+      }
+
+      if (message.type === "background:announcement") {
+        announcementBanner.apply(message.payload.announcement);
         return false;
       }
 

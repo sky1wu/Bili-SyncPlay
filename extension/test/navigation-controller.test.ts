@@ -116,6 +116,7 @@ test("navigation controller hydrates and suppresses autoplay when switching to a
   let currentUrl = "https://www.bilibili.com/video/BV1DbiMBwEry";
   let hydrateCalls = 0;
   let pauseCalls = 0;
+  let now = 10_000;
 
   const controller = createNavigationController({
     runtimeState,
@@ -127,7 +128,14 @@ test("navigation controller hydrates and suppresses autoplay when switching to a
     normalizeVideoPageUrl: normalizeTestVideoPageUrl,
     isSupportedVideoPage: (url) => url.includes("/video/"),
     clearFestivalSnapshot: () => {},
-    attachPlaybackListeners: () => {},
+    attachPlaybackListeners: () => {
+      // A SPA navigation can bind its replacement element before the controller
+      // reaches the pause below. That rebind is newer buffer evidence, so the
+      // forced-pause marker must be sampled at the actual pause, not from the
+      // navigation's earlier `now` snapshot.
+      now = 10_001;
+      runtimeState.lastVideoElementBoundAt = now;
+    },
     getVideoElement: () =>
       ({
         paused: false,
@@ -141,6 +149,7 @@ test("navigation controller hydrates and suppresses autoplay when switching to a
     },
     activatePauseHold: () => {},
     debugLog: () => {},
+    getMonotonicNow: () => now,
   });
 
   try {
@@ -152,6 +161,11 @@ test("navigation controller hydrates and suppresses autoplay when switching to a
     assert.equal(pauseCalls, 1);
     assert.equal(runtimeState.pendingRoomStateHydration, true);
     assert.equal(runtimeState.intendedPlayState, "paused");
+    assert.equal(runtimeState.lastForcedPauseAt, 10_001);
+    assert.equal(
+      runtimeState.lastForcedPauseAt >= runtimeState.lastVideoElementBoundAt,
+      true,
+    );
   } finally {
     windowHarness.restore();
   }
@@ -418,6 +432,85 @@ test("navigation controller schedules auto-share when a bangumi season page auto
     assert.deepEqual(autoShareRequests, [
       {
         previousSharedUrl: "https://www.bilibili.com/bangumi/play/ep249469",
+        nextNormalizedPageUrl: "https://www.bilibili.com/bangumi/play/ep249470",
+        previousAutoShareTargetUrl: null,
+      },
+    ]);
+  } finally {
+    windowHarness.restore();
+  }
+});
+
+test("navigation controller waits for the season natural-end identity before classifying its ep navigation", async () => {
+  const windowHarness = installWindowStub();
+  const runtimeState = createContentRuntimeState();
+  const sharedEpisodeUrl = "https://www.bilibili.com/bangumi/play/ep249469";
+  runtimeState.activeRoomCode = "ROOM01";
+  runtimeState.pendingRoomStateHydration = false;
+  runtimeState.activeSharedUrl = sharedEpisodeUrl;
+  runtimeState.activeSharedByMemberId = "member-1";
+  runtimeState.localMemberId = "member-1";
+
+  let currentUrl = "https://www.bilibili.com/bangumi/play/ss357";
+  let naturalEndResolutionPending = true;
+  let resolveNaturalEnd!: () => void;
+  const naturalEndResolution = new Promise<void>((resolve) => {
+    resolveNaturalEnd = resolve;
+  });
+  const autoShareRequests: Array<{
+    previousSharedUrl: string;
+    nextNormalizedPageUrl: string;
+    previousAutoShareTargetUrl: string | null;
+  }> = [];
+
+  const controller = createNavigationController({
+    runtimeState,
+    intervalMs: 500,
+    userGestureGraceMs: 300,
+    initialRoomStatePauseHoldMs: 1_500,
+    sharedVideoNaturalEndWindowMs: 1_500,
+    getCurrentPageUrl: () => currentUrl,
+    normalizeVideoPageUrl: normalizeTestBangumiPageUrl,
+    getPendingNaturalEndResolution: () =>
+      naturalEndResolutionPending ? naturalEndResolution : null,
+    isSupportedVideoPage: (url) => url.includes("/bangumi/play/"),
+    clearFestivalSnapshot: () => {},
+    attachPlaybackListeners: () => {},
+    getVideoElement: () => ({ paused: false }) as HTMLVideoElement,
+    playVideo: async () => {},
+    pauseVideo: () => {},
+    hydrateRoomState: async () => {},
+    activatePauseHold: () => {},
+    scheduleAutoShareNextVideo: (input) => {
+      autoShareRequests.push(input);
+    },
+    debugLog: () => {},
+    getMonotonicNow: () => 6_000,
+  });
+
+  try {
+    controller.start();
+    currentUrl =
+      "https://www.bilibili.com/bangumi/play/ep249470?from_spmid=666.25.episode.0";
+    controller.notifyNavigation();
+    controller.notifyNavigation();
+    windowHarness.intervals[0]?.();
+
+    // The navigation signal arrives one window-message task before the bridge
+    // reply. It must leave the old page baseline and its generation intact so
+    // the event-owned identity remains structurally current.
+    assert.equal(runtimeState.playbackContextGeneration, 0);
+    assert.deepEqual(autoShareRequests, []);
+
+    runtimeState.sharedVideoNaturalEndUrl = sharedEpisodeUrl;
+    runtimeState.sharedVideoNaturalEndAt = 5_000;
+    naturalEndResolutionPending = false;
+    resolveNaturalEnd();
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.deepEqual(autoShareRequests, [
+      {
+        previousSharedUrl: sharedEpisodeUrl,
         nextNormalizedPageUrl: "https://www.bilibili.com/bangumi/play/ep249470",
         previousAutoShareTargetUrl: null,
       },

@@ -262,6 +262,84 @@ test("sync controller broadcasts an authoritative bangumi episode over a season 
   );
 });
 
+test("sync controller does not reacquire identity for a confirmed natural end", async () => {
+  const harness = createControllerHarness();
+  const seasonFallback = {
+    videoId: "ss357",
+    url: "https://www.bilibili.com/bangumi/play/ss357",
+    title: "Season",
+  };
+  const confirmedEpisode = {
+    videoId: "ep508404",
+    url: "https://www.bilibili.com/bangumi/play/ep508404",
+    title: "Episode 46",
+  };
+  const video = createVideo({ paused: true, currentTime: 120 });
+  let currentPlaybackReads = 0;
+
+  harness.runtimeState.hydrationReady = true;
+  harness.runtimeState.pendingRoomStateHydration = false;
+  harness.runtimeState.activeRoomCode = "ROOM42";
+  harness.runtimeState.activeSharedUrl = confirmedEpisode.url;
+  harness.runtimeState.localMemberId = "member-1";
+  harness.runtimeState.activeSharedByMemberId = "member-1";
+  harness.setSharedVideo(seasonFallback);
+  harness.setVideoElement(video);
+  harness.setCurrentPlaybackVideoOverride(async () => {
+    currentPlaybackReads += 1;
+    return null;
+  });
+
+  await harness.controller.broadcastConfirmedPlayback(
+    video,
+    confirmedEpisode,
+    "pause",
+    true,
+  );
+
+  assert.equal(currentPlaybackReads, 0);
+  assert.equal(harness.runtimeMessages.length, 1);
+  const payload = (harness.runtimeMessages[0] as { payload: PlaybackState })
+    .payload;
+  assert.equal(payload.url, confirmedEpisode.url);
+  assert.equal(payload.playState, "paused");
+  assert.equal(payload.naturalEnd, true);
+});
+
+test("sync controller does not apply a mutable navigation identity gate to a confirmed natural end", async () => {
+  const harness = createControllerHarness();
+  const confirmedEpisode = {
+    videoId: "ep508404",
+    url: "https://www.bilibili.com/bangumi/play/ep508404",
+    title: "Episode 46",
+  };
+  const video = createVideo({ paused: true, currentTime: 120 });
+
+  harness.runtimeState.hydrationReady = true;
+  harness.runtimeState.pendingRoomStateHydration = false;
+  harness.runtimeState.activeRoomCode = "ROOM42";
+  harness.runtimeState.activeSharedUrl = confirmedEpisode.url;
+  harness.runtimeState.localMemberId = "member-1";
+  harness.runtimeState.activeSharedByMemberId = "member-1";
+  harness.runtimeState.postNavigationAnchorSharedUrl = confirmedEpisode.url;
+  harness.runtimeState.postNavigationAnchorSetAt = 9_500;
+  harness.setNow(10_000);
+  harness.setVideoElement(video);
+
+  await harness.controller.broadcastConfirmedPlayback(
+    video,
+    confirmedEpisode,
+    "pause",
+    true,
+  );
+
+  assert.equal(harness.runtimeMessages.length, 1);
+  assert.equal(
+    harness.runtimeState.postNavigationAnchorSharedUrl,
+    confirmedEpisode.url,
+  );
+});
+
 test("sync controller keeps a newer local version when acknowledgements arrive out of order", async () => {
   const harness = createControllerHarness();
   const sharedVideo = {
@@ -2594,6 +2672,173 @@ test("programmatic apply signature stores the normalized url for mismatched (fes
   } finally {
     windowHarness.restore();
   }
+});
+
+async function startContinuousPlayback() {
+  const harness = createControllerHarness();
+  const shared = createRoomState().sharedVideo;
+  harness.setSharedVideo(shared);
+  harness.setCurrentPlaybackVideo(shared);
+  harness.runtimeState.localMemberId = "local-member";
+  harness.runtimeState.hydrationReady = true;
+  const video = createVideo({ duration: 2000 });
+  harness.setVideoElement(video);
+  async function receive(
+    seq: number,
+    elapsedMs: number,
+    local: number,
+    target: number,
+    overrides: Partial<PlaybackState> = {},
+  ) {
+    harness.setNow(20_000 + elapsedMs);
+    video.currentTime = local;
+    await harness.controller.applyRoomState(
+      createRoomState({
+        seq,
+        serverTime: WIRE_UPDATED_AT + seq,
+        currentTime: target,
+        ...overrides,
+      }),
+    );
+  }
+  await receive(1, -2_125, 22, 22);
+  return { ...harness, video, receive };
+}
+
+test("transient playback drift does not rewind before a queued correction arrives", async (t) => {
+  t.after(installWindowStub().restore);
+  const { video, receive, runtimeState } = await startContinuousPlayback();
+  await receive(513, 0, 1605.24, 1604.09);
+  assert.equal(video.currentTime, 1605.24);
+  assert.equal(video.playbackRate, 1);
+  assert.equal(runtimeState.pendingPlaybackApplication, null);
+  assert.equal(runtimeState.remoteFollowPlayingUntil, 23_000);
+  await receive(515, 143, 1605.383, 1605.73);
+  assert.equal(video.currentTime, 1605.383);
+  assert.equal(video.playbackRate, 1);
+});
+
+test("transient playback drift does not start a rate oscillation", async (t) => {
+  t.after(installWindowStub().restore);
+  const { video, receive } = await startContinuousPlayback();
+  for (const [seq, elapsed, target] of [
+    [448, 0, 1686.43],
+    [449, 1541, 1688.55],
+    [450, 3709, 1690.68],
+    [451, 5846, 1692.8],
+  ]) {
+    const local = 1686.9 + elapsed / 1000;
+    await receive(seq, elapsed, local, target);
+    assert.equal(video.playbackRate, 1);
+    assert.equal(video.currentTime, local);
+  }
+});
+
+test("transient playback drift cannot tear down a running correction", async (t) => {
+  t.after(installWindowStub().restore);
+  const { video, receive, debugLogs } = await startContinuousPlayback();
+  await receive(2, 0, 24, 24.8);
+  assert.equal(video.playbackRate, 1.16);
+  await receive(3, 1500, 25.74, 24.9);
+  assert.equal(video.playbackRate, 1.16);
+  assert.ok(!debugLogs.some((line) => line.includes("target-shifted")));
+  await receive(4, 3000, 27.48, 27.8);
+  assert.ok(video.playbackRate > 1 && video.playbackRate < 1.16);
+});
+
+test("drift confirmation requires a fresh, independent observation and uses the latest target", async (t) => {
+  t.after(installWindowStub().restore);
+  const { video, receive } = await startContinuousPlayback();
+  await receive(2, 0, 24, 22.6);
+  await receive(3, 9, 24.009, 22.609);
+  assert.equal(video.currentTime, 24.009);
+  // A member delta redelivers the same snapshot, extrapolated to now.
+  await receive(3, 1500, 25.5, 24.1);
+  assert.equal(video.currentTime, 25.5);
+  await receive(4, 2125, 26.125, 24.72);
+  assert.equal(video.currentTime, 24.72);
+});
+
+test("alternating senders can confirm the same sustained lead without sharing sequence numbers", async (t) => {
+  t.after(installWindowStub().restore);
+  const { video, receive } = await startContinuousPlayback();
+  await receive(12, 0, 24, 23.3);
+  await receive(1, 1500, 25.5, 24.8, { actorId: "peer" });
+  assert.equal(video.playbackRate, 1);
+  await receive(13, 3000, 27, 26.3);
+  assert.equal(video.playbackRate, 0.84);
+});
+
+test("alternating senders on conflicting timelines cannot trigger a fallback seek", async (t) => {
+  t.after(installWindowStub().restore);
+  const { video, receive } = await startContinuousPlayback();
+  await receive(2, 0, 24, 22.6);
+  await receive(3, 1500, 25.5, 23.5, { actorId: "peer" });
+  await receive(4, 3000, 27, 25.6);
+  assert.equal(video.currentTime, 27);
+  assert.equal(video.playbackRate, 1);
+});
+
+test("drift confirmation drops expired observations and separates senders", async (t) => {
+  t.after(installWindowStub().restore);
+  const { video, receive } = await startContinuousPlayback();
+  await receive(2, 0, 24, 23.3);
+  await receive(3, 5001, 29.001, 28.301);
+  assert.equal(video.playbackRate, 1);
+  await receive(4, 7000, 31, 30.3, { actorId: "peer" });
+  assert.equal(video.playbackRate, 1);
+  await receive(5, 9000, 33, 32.3, { actorId: "peer" });
+  assert.equal(video.playbackRate, 0.84);
+  // Ordinary convergence of a confirmed slowdown does not need reconfirmation.
+  await receive(6, 11_000, 34.68, 34.3, { actorId: "peer" });
+  assert.ok(video.playbackRate > 0.84 && video.playbackRate < 1);
+});
+
+test("drift confirmation rejects a growing timeline jump but allows persistent jitter to settle", async (t) => {
+  t.after(installWindowStub().restore);
+  const { video, receive } = await startContinuousPlayback();
+  await receive(443, 0, 1676.68, 1676.13);
+  await receive(444, 3187, 1679.867, 1677.93);
+  assert.equal(video.currentTime, 1679.867);
+  assert.equal(video.playbackRate, 1);
+  await receive(445, 5300, 1681.98, 1679.65);
+  assert.equal(video.currentTime, 1681.98);
+  await receive(446, 7400, 1684.08, 1683.38);
+  assert.equal(video.playbackRate, 0.84);
+});
+
+test("drift confirmation forgets a recovered lead and projects at the room's rate", async (t) => {
+  t.after(installWindowStub().restore);
+  const { video, receive } = await startContinuousPlayback();
+  await receive(2, 0, 24, 24, {
+    playbackRate: 2,
+    syncIntent: "explicit-ratechange",
+  });
+  await receive(3, 2000, 28, 27, { playbackRate: 2 });
+  await receive(4, 2300, 28.6, 28.6, { playbackRate: 2 });
+  await receive(5, 4000, 32, 31, { playbackRate: 2 });
+  assert.equal(video.playbackRate, 2);
+  await receive(6, 6000, 36, 35, { playbackRate: 2 });
+  assert.ok(video.playbackRate < 2);
+});
+
+test("drift confirmation never blocks controls, hydration, large jumps or forward catch-up", async (t) => {
+  t.after(installWindowStub().restore);
+  const { video, receive, runtimeState } = await startContinuousPlayback();
+  await receive(2, 0, 24, 22.6);
+  await receive(3, 100, 24.1, 22.7, { syncIntent: "explicit-seek" });
+  assert.equal(video.currentTime, 22.7);
+  await receive(4, 2000, 24.6, 23.2, { playState: "paused" });
+  assert.equal(video.currentTime, 23.2);
+  await receive(5, 3000, 23.2, 21.8);
+  assert.equal(video.currentTime, 21.8);
+  runtimeState.pendingRoomStateHydration = true;
+  await receive(6, 5000, 23.8, 22.4);
+  assert.equal(video.currentTime, 22.4);
+  await receive(7, 7000, 24.4, 21.8);
+  assert.equal(video.currentTime, 21.8);
+  await receive(8, 9000, 23.8, 25.2);
+  assert.equal(video.currentTime, 25.2);
 });
 
 test("sync controller converges a catch-up instead of stopping at the ignore threshold", async () => {

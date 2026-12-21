@@ -147,6 +147,14 @@ Expected response:
 PONG
 ```
 
+Redis 6.0 or newer is supported. Connectivity alone is not enough when Redis
+ACLs are enabled: the room node and global-admin identities need read/write
+access to the room body/index keys and to both orphan-cleanup handoff keys. For
+the default namespace, include `bsp:rooms-by-expiry` and
+`bsp:room-index-orphans*` in addition to `bsp:room:*`. A missing handoff ACL can
+make bootstrap reconciliation, room listing, or expiry sweeps fail even on a
+single-node deployment.
+
 Expected startup log:
 
 ```text
@@ -422,6 +430,33 @@ sudo nginx -t
 sudo systemctl reload nginx
 ```
 
+### Connection capacity
+
+The site files above do not touch `/etc/nginx/nginx.conf`, and distribution defaults there are sized for short HTTP requests. Debian/Ubuntu ship `worker_connections 768`, and **every proxied WebSocket holds two worker connections** — one to the client and one to the upstream node. With two workers that caps the entrypoint at roughly 768 concurrent WebSocket members, and hitting it is easy to misread:
+
+- the sync process never sees the refused connections, so its own metrics (CPU, event-loop lag, handler latency) can look healthy — do not rule out the entrypoint from them
+- from outside, new connections to the entrypoint time out or fail intermittently
+- `/var/log/nginx/error.log` repeats `768 worker_connections are not enough while connecting to upstream`
+
+Size it as `worker_processes × worker_connections / 2 ≥ peak concurrent WebSocket connections`, with generous headroom: the formula assumes connections spread evenly, and nothing guarantees that — a reconnect burst can land on one worker, and a WebSocket stays on the worker that accepted it. Leave `multi_accept` at its default `off`; turning it on lets one woken worker take the whole pending queue at once. Each connection is also a file descriptor, and systemd starts services with a **soft** open-file limit of 1024 — `systemctl show nginx -p LimitNOFILE` prints only the hard limit; check `-p LimitNOFILESoft`, or read what the running workers actually got:
+
+```bash
+for p in $(pgrep -f 'nginx: worker process$'); do grep 'Max open files' /proc/$p/limits; done
+```
+
+The `$` anchor skips workers still draining after a reload (`nginx: worker process is shutting down`), which keep the old limit until their last connection closes. `systemctl reload` returns before the old workers have renamed themselves, so run the check a few seconds later — run immediately, it can still list old workers with the old limit. Raise it from nginx itself with `worker_rlimit_nofile`:
+
+```nginx
+# /etc/nginx/nginx.conf — top level, next to worker_processes
+worker_rlimit_nofile 65535;
+
+events {
+    worker_connections 16384;
+}
+```
+
+`sudo nginx -t && sudo systemctl reload nginx` applies both without dropping existing WebSocket connections: new workers take new connections while the old ones keep theirs until they close.
+
 ## 5. Enable TLS
 
 WebSocket service for the extension should use `wss://` in production. A common setup is Certbot with Nginx:
@@ -475,6 +510,19 @@ If you know only `server/` changed and `packages/protocol` is unchanged, you can
 npm run build -w @bili-syncplay/server
 ```
 
+Before the first restart of a build that uses the room orphan-cleanup handoff:
+
+1. Grant both service identities read/write ACL access to
+   `bsp:room-index-orphans` and `bsp:room-index-orphans-queue` (replace `bsp`
+   with `REDIS_NAMESPACE`).
+2. Include both keys in the same Redis backup. The hash stores outstanding
+   tokened cleanup claims; the sorted set is their bounded rotating delivery
+   index.
+3. Monitor `HLEN bsp:room-index-orphans`. Once the queue is initialized,
+   `ZCARD bsp:room-index-orphans-queue` is normally that value plus one reserved
+   sequence member. Growth or persistent drift means cleanup, ACLs, or key
+   types need investigation.
+
 Single-node restart flow (the units created in step 3):
 
 ```bash
@@ -497,6 +545,31 @@ If you run multiple room nodes, prefer a rolling restart instead of restarting e
 3. continue with the next room node
 4. restart `global-admin` last
 
+Compatibility exception for the first rollout of the additive admin-command
+`confirmation` field introduced by #277: restart `global-admin` first, verify
+admin write actions, then roll the room nodes. The wire status remains `error`
+so old parsers can still consume new results, but upgrading the informed audit
+writer first is what preserves the `unconfirmed` marker and actor attribution
+throughout the rollout. Later releases may return to the normal order above.
+
+Exception: the first rollout of the orphan-cleanup handoff cannot mix old and
+new room-store holders. An old room node or global-admin can still prune an
+orphan without creating a claim. For that rollout, drain traffic and stop all
+old room nodes and global-admin before starting any new process. Later upgrades
+where both versions implement the handoff may use the rolling order above.
+
+If you must roll back to an older build, do not use one instantaneous
+`HLEN=0` as the drain barrier: shutdown stops the room reaper before the index
+reconciler, so a new claim can still appear while a process exits. Drain room
+traffic and stop every current room node and global-admin first. Only a zero
+observed after all processes exit is stable. If claims remain, start one current
+room node isolated from traffic, wait for successful reaper sweeps until the
+hash is zero, stop it cleanly, and check again after exit; repeat or abort if
+that post-stop check is nonzero. Preserve both handoff keys in backups; older
+builds ignore them, but deleting them loses pending runtime cleanup. A rollback
+to the legacy two-index room store also requires the rebuild procedure in the
+[multi-node deployment guide](./multi-node.md).
+
 ### Graceful shutdown
 
 Both entry points (`server/dist/index.js` and `server/dist/global-admin-index.js`) handle `SIGTERM` and `SIGINT`: the server stops accepting new connections, then closes WebSocket connections, drains session cleanup, flushes pending room event publishes, and finally releases Redis-backed runtime state and connections.
@@ -513,7 +586,7 @@ Per deployment style:
 - Docker: the default grace period is only 10s, so the container is SIGKILLed mid-cleanup (exit code `137`). The repository's `docker-compose.yml` sets `stop_grace_period: 160s`; with `docker run`, stop the container using `docker stop -t 160 <container>`. Lower it if you prefer a faster hard stop, at the cost of leaving Redis runtime state for the reapers to expire.
 - A signal that arrives during startup (while still connecting to Redis, for example) is recorded, and the full shutdown runs once startup finishes; if startup has not finished within 5s the process exits with code `1` instead of hanging until the orchestrator sends SIGKILL.
 - If a shutdown step throws, the process exits with code `1`. A step that merely ran out of its budget is degraded, not failed: the budgets exist because those steps wait on I/O this process cannot cancel, so giving up on it is the designed outcome and the process still exits `0`. Both cases log a `server_shutdown_step_failed` event at error level — read its `result` field (`"error"` vs `"timeout"`) to tell them apart, because the exit code does not.
-- Clients receive a proper close frame — `1001 going away` with reason `server_shutting_down` — instead of the `1006` that a dropped TCP connection produces (which is indistinguishable from a crash or a network failure). Only connections that do not answer the close handshake within 2s are terminated. The extension reconnects either way.
+- Clients receive a proper close frame — `1001 going away` with reason `server_shutting_down` — instead of the `1006` that a dropped TCP connection produces (which is indistinguishable from a crash or a network failure). Only connections that do not answer the close handshake within 2s are terminated. The extension reconnects either way; on this close frame its popup says the server is restarting for maintenance — and keeps saying so through the reconnect attempts that fail while it is down — instead of a generic "unable to connect".
 - A second signal during shutdown (for example pressing Ctrl+C twice) exits immediately and abandons the remaining cleanup steps.
 
 ## 8. Operational notes

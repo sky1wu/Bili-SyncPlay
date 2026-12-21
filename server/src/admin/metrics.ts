@@ -5,9 +5,19 @@ import {
   PerformanceObserver,
   type PerformanceEntry,
 } from "node:perf_hooks";
+import {
+  ADMIN_COMMAND_KINDS,
+  type AdminCommandKind,
+} from "../admin-command-bus.js";
 import type { RuntimeStore } from "../runtime-store.js";
 import type { RoomStore } from "../room-store.js";
 import { ROOM_EVENT_TYPES, type RoomEventType } from "../room-event-bus.js";
+import type { WsHeartbeatTimeout } from "../ws-heartbeat.js";
+import {
+  createHeartbeatTimeoutWindow,
+  HEARTBEAT_ORIGINS,
+  heartbeatOrigin,
+} from "./heartbeat-timeouts.js";
 
 const DEFAULT_HISTOGRAM_BUCKETS_SECONDS = [
   0.001, 0.005, 0.01, 0.015, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5,
@@ -50,6 +60,33 @@ const RATE_LIMITED_MESSAGE_TYPES = [
   "sync:ping",
 ] as const;
 
+// Pre-seeded so a reaper that has never failed still exports an explicit zero:
+// an absent series and a healthy one must not look alike on the panel whose
+// whole job is telling "sweeping fine" from "not sweeping at all".
+const ROOM_REAPER_SWEEP_RESULTS = ["ok", "error", "skipped"] as const;
+
+export type RoomReaperSweepResult = (typeof ROOM_REAPER_SWEEP_RESULTS)[number];
+
+// Why the event store refused to queue a log line for writing. Pre-seeded for
+// the same reason as the sweep results: "never dropped anything" and "this
+// build does not report drops" must not render the same way, on the one metric
+// whose job is saying the event list stopped being complete.
+//
+//  - `stalled`:  the Redis write in flight is past its own cap, so the store
+//                is shedding until it answers.
+//  - `overflow`: Redis is answering, just slower than events arrive, and the
+//                queue behind it hit its depth limit.
+//
+// Deliberately no `closing` reason. Shutdown closes the metrics HTTP server
+// before it closes the event store (`app.ts`, `global-admin-app.ts`), so a
+// counter moved at that point cannot be scraped — and even reordered, the
+// window is sub-second against a 15s scrape. What shutdown loses is reported in
+// `runtime_event_appends_abandoned_at_shutdown` instead (#266 review).
+const EVENT_STORE_APPEND_DROP_REASONS = ["stalled", "overflow"] as const;
+
+export type EventStoreAppendDropReason =
+  (typeof EVENT_STORE_APPEND_DROP_REASONS)[number];
+
 export type MonitoredMessageType =
   | "video:share"
   | "playback:update"
@@ -87,6 +124,8 @@ export type MetricsCollector = {
   recordEvent: (event: string) => void;
   recordRateLimited: (messageType: string) => void;
   recordSessionProtocolVersion: (protocolVersion: string) => void;
+  /** Only a room node running socket heartbeats exports these series. */
+  declareWsHeartbeat: () => (timeout: WsHeartbeatTimeout) => void;
   observeMessageHandlerDuration: (
     messageType: MonitoredMessageType,
     durationMs: number,
@@ -101,9 +140,76 @@ export type MetricsCollector = {
     durationMs: number,
   ) => void;
   observeRedisRoomStoreFailure: (operation: string) => void;
+  /**
+   * A session store command failed. Counted for EVERY failure, unlike the log
+   * line beside it: that line is throttled because an unauthenticated caller
+   * can drive one per request, and a throttled line without a counter cannot
+   * tell thirty failures from thirty million (#271 review).
+   */
+  observeRedisAdminSessionStoreFailure: (operation: string) => void;
+  /** An admin command bus command failed. Counted for every failure. */
+  observeRedisAdminCommandBusFailure: (operation: string) => void;
+  /** A completed admin command whose result publish path ended in failure. */
+  recordAdminCommandResultPublishFailure: (
+    commandKind: AdminCommandKind,
+  ) => void;
   observeRedisRoomEventBusPublishDuration: (durationMs: number) => void;
   observeRedisRoomEventBusPublishFailure: () => void;
   recordRoomEventPublishDropped: (eventType: RoomEventType) => void;
+  /**
+   * Rooms reclaimed because they expired, by EITHER path: a reaper sweep, or
+   * the lazy delete a read performs on a room found already past its expiry.
+   * Counts ROOMS, unlike the sibling
+   * `bili_syncplay_events_total{event="room_expired_deleted"}`, which counts
+   * SWEEPS — the reaper logs once per pass no matter how many rooms it removed.
+   *
+   * Because the lazy path feeds this too, a growing counter does NOT prove the
+   * reaper is alive; that question belongs to the sweep event above.
+   */
+  recordRoomsExpiredDeleted: (roomCount: number) => void;
+  /**
+   * This process runs a room reaper, so its sweep series belongs on /metrics.
+   *
+   * Not exported unconditionally: the standalone global admin builds the same
+   * collector (`global-admin-app.ts`) and never creates a reaper, so an
+   * always-on series would sit at 0 there forever and the "rate dropped to 0"
+   * rule would call a healthy admin process a stalled reaper (#254 review).
+   */
+  declareRoomReaper: () => void;
+  /**
+   * One tick of the reaper's timer is accounted for. Incremented on EVERY tick,
+   * including the ones that found nothing — a sweep that collects no rooms is
+   * the normal state of a healthy reaper, so only a counter that moves
+   * regardless can tell "idle" from "stopped".
+   *
+   * `skipped` is not a failure: the previous sweep was still inside its own
+   * timeout when this tick came round, which only happens where
+   * `ROOM_CLEANUP_INTERVAL_MS` is shorter than a sweep takes. Filing it under
+   * `error` would raise the failure rate on a reaper that is working, just
+   * behind (#262 review).
+   */
+  recordRoomReaperSweep: (result: RoomReaperSweepResult) => void;
+  /**
+   * This process writes runtime events to a store that can shed them.
+   *
+   * Gated for the same reason as {@link MetricsCollector.declareRoomReaper}:
+   * the in-memory event store is a synchronous array push and can never drop,
+   * so an always-on series would promise a completeness signal that the default
+   * deployment does not actually have.
+   */
+  declareEventStoreAppends: () => void;
+  /**
+   * One runtime event the store refused to queue for writing.
+   *
+   * The only signal that answers "is the admin event list still going
+   * incomplete, and by how much". The accompanying log line is throttled to one
+   * per reason per minute and claims nothing beyond the moment it was written —
+   * deliberately, because a paired start/end line is an invariant a log stream
+   * cannot keep, and #266 spent four review rounds proving it. Rate and
+   * `increase()` over this counter are the questions that pairing was trying to
+   * answer, and it answers them with no state at all.
+   */
+  recordEventStoreAppendDropped: (reason: EventStoreAppendDropReason) => void;
   render: () => Promise<string>;
 };
 
@@ -201,6 +307,19 @@ export function createMetricsCollector(options: {
     help: "Total accepted sessions grouped by first negotiated protocol version",
     samples: new Map(),
   };
+  let heartbeatWindow:
+    ReturnType<typeof createHeartbeatTimeoutWindow> | undefined;
+  const heartbeatTimeouts: CounterMetric = {
+    help: "WebSocket heartbeat terminations by extension origin, including sockets without a member",
+    samples: new Map(),
+  };
+  const heartbeatConnectionAge: HistogramMetric = {
+    help: "Seconds from WebSocket tracking to heartbeat termination",
+    buckets: [
+      30, 60, 90, 120, 180, 240, 300, 330, 360, 600, 900, 1800, 3600, 7200,
+    ],
+    samples: new Map(),
+  };
   const redisFailureCounter: CounterMetric = {
     help: "Total Redis metric-instrumented operation failures",
     samples: new Map(),
@@ -209,6 +328,24 @@ export function createMetricsCollector(options: {
     help: "Total room event publishes dropped after backpressure timeout, grouped by event type",
     samples: new Map(),
   };
+  const adminCommandResultPublishFailureCounter: CounterMetric = {
+    help: "Total completed admin commands whose result publish path ended in failure, grouped by command kind",
+    samples: new Map(),
+  };
+  const roomsExpiredDeletedCounter: CounterMetric = {
+    help: "Total rooms deleted after expiry, by a reaper sweep or by the lazy read path",
+    samples: new Map(),
+  };
+  const roomReaperSweepCounter: CounterMetric = {
+    help: "Total room expiry sweeps the reaper completed, grouped by outcome",
+    samples: new Map(),
+  };
+  let roomReaperDeclared = false;
+  const eventStoreAppendDroppedCounter: CounterMetric = {
+    help: "Total runtime events the event store dropped instead of queueing, grouped by reason",
+    samples: new Map(),
+  };
+  let eventStoreAppendsDeclared = false;
   const messageDurationHistogram: HistogramMetric = {
     help: "Duration of monitored message handler paths in seconds",
     buckets: DEFAULT_HISTOGRAM_BUCKETS_SECONDS,
@@ -271,6 +408,11 @@ export function createMetricsCollector(options: {
       event_type: eventType,
     });
   }
+  for (const commandKind of ADMIN_COMMAND_KINDS) {
+    ensureCounterSample(adminCommandResultPublishFailureCounter, {
+      command_kind: commandKind,
+    });
+  }
 
   function incrementCounter(
     metric: CounterMetric,
@@ -318,6 +460,11 @@ export function createMetricsCollector(options: {
     ).sort((a, b) =>
       (a.labels.event_type ?? "").localeCompare(b.labels.event_type ?? ""),
     );
+    const adminCommandResultPublishFailureSamples = Array.from(
+      adminCommandResultPublishFailureCounter.samples.values(),
+    ).sort((a, b) =>
+      (a.labels.command_kind ?? "").localeCompare(b.labels.command_kind ?? ""),
+    );
     const rateLimitedSamples = Array.from(
       rateLimitedCounter.samples.values(),
     ).sort((a, b) =>
@@ -330,7 +477,16 @@ export function createMetricsCollector(options: {
         b.labels.protocol_version ?? "",
       ),
     );
+    const heartbeat = heartbeatWindow?.snapshot();
     const histogramMetrics = [
+      ...(heartbeat
+        ? [
+            {
+              name: "bili_syncplay_ws_heartbeat_timeout_connection_age_seconds",
+              metric: heartbeatConnectionAge,
+            },
+          ]
+        : []),
       {
         name: "bili_syncplay_message_handler_duration_seconds",
         metric: messageDurationHistogram,
@@ -458,6 +614,88 @@ export function createMetricsCollector(options: {
         "bili_syncplay_room_joined_total",
         ensureCounterSample(eventCounter, { event: "room_joined" }).value,
       ),
+      // Rooms, not sweeps: events_total{event="room_expired_deleted"} counts
+      // reaper passes that collected at least one room, which is a different
+      // unit from room_created_total and must not be rated against it. The HELP
+      // names both delete paths because whoever reads it off /metrics has only
+      // that line to go on, and reading this as reaper-only turns it into a
+      // liveness signal it cannot serve (#254 review).
+      "# HELP bili_syncplay_rooms_expired_deleted_total Total rooms deleted after expiry, by a reaper sweep or by the lazy read path",
+      "# TYPE bili_syncplay_rooms_expired_deleted_total counter",
+      formatMetricLine(
+        "bili_syncplay_rooms_expired_deleted_total",
+        ensureCounterSample(roomsExpiredDeletedCounter, {}).value,
+      ),
+      // The reaper's liveness signal, and deliberately not derived from how
+      // many rooms it collected: an idle sweep and a dead timer look identical
+      // through the deletion counters, and with steady traffic the lazy read
+      // path can empty the expiry backlog before every sweep (#254 review).
+      //
+      // Only where a reaper exists. The standalone global admin scrapes the
+      // same collector without ever creating one, and a permanent zero there
+      // would make the "rate dropped to 0" rule fire on a healthy process.
+      ...(roomReaperDeclared
+        ? [
+            "# HELP bili_syncplay_room_reaper_sweeps_total Total room expiry sweeps the reaper completed, grouped by outcome",
+            "# TYPE bili_syncplay_room_reaper_sweeps_total counter",
+            ...ROOM_REAPER_SWEEP_RESULTS.map((result) =>
+              formatMetricLine(
+                "bili_syncplay_room_reaper_sweeps_total",
+                ensureCounterSample(roomReaperSweepCounter, { result }).value,
+                { result },
+              ),
+            ),
+          ]
+        : []),
+      // The completeness signal for the admin event list: while this rises, the
+      // list is missing events and every count derived from the stream is low.
+      // Only where a store that can shed exists, so the in-memory default does
+      // not export a permanent zero that looks like a completeness guarantee.
+      ...(eventStoreAppendsDeclared
+        ? [
+            "# HELP bili_syncplay_event_store_appends_dropped_total Total runtime events the event store dropped instead of queueing, grouped by reason",
+            "# TYPE bili_syncplay_event_store_appends_dropped_total counter",
+            ...EVENT_STORE_APPEND_DROP_REASONS.map((reason) =>
+              formatMetricLine(
+                "bili_syncplay_event_store_appends_dropped_total",
+                ensureCounterSample(eventStoreAppendDroppedCounter, { reason })
+                  .value,
+                { reason },
+              ),
+            ),
+          ]
+        : []),
+      ...(heartbeat
+        ? [
+            "# HELP bili_syncplay_ws_heartbeat_timeout_members_15m Distinct member IDs with heartbeat terminations on this node in the last 15 minutes",
+            "# TYPE bili_syncplay_ws_heartbeat_timeout_members_15m gauge",
+            formatMetricLine(
+              "bili_syncplay_ws_heartbeat_timeout_members_15m",
+              heartbeat.members,
+            ),
+            "# HELP bili_syncplay_ws_heartbeat_timeout_repeats_15m Heartbeat terminations after the first per member on this node in the last 15 minutes",
+            "# TYPE bili_syncplay_ws_heartbeat_timeout_repeats_15m gauge",
+            formatMetricLine(
+              "bili_syncplay_ws_heartbeat_timeout_repeats_15m",
+              heartbeat.repeats,
+            ),
+            "# HELP bili_syncplay_ws_heartbeat_timeout_window_truncated 1 if the 15-minute member and repeat counts are lower bounds due to capacity",
+            "# TYPE bili_syncplay_ws_heartbeat_timeout_window_truncated gauge",
+            formatMetricLine(
+              "bili_syncplay_ws_heartbeat_timeout_window_truncated",
+              Number(heartbeat.truncated),
+            ),
+            `# HELP bili_syncplay_ws_heartbeat_timeouts_total ${heartbeatTimeouts.help}`,
+            "# TYPE bili_syncplay_ws_heartbeat_timeouts_total counter",
+            ...Array.from(heartbeatTimeouts.samples.values(), (sample) =>
+              formatMetricLine(
+                "bili_syncplay_ws_heartbeat_timeouts_total",
+                sample.value,
+                sample.labels,
+              ),
+            ),
+          ]
+        : []),
       "# HELP bili_syncplay_ws_connection_rejected_total Total rejected websocket upgrades",
       "# TYPE bili_syncplay_ws_connection_rejected_total counter",
       formatMetricLine(
@@ -489,6 +727,15 @@ export function createMetricsCollector(options: {
       ...redisFailureSamples.map((sample) =>
         formatMetricLine(
           "bili_syncplay_redis_operation_failures_total",
+          sample.value,
+          sample.labels,
+        ),
+      ),
+      "# HELP bili_syncplay_admin_command_result_publish_failures_total Total completed admin commands whose result publish path ended in failure, grouped by command kind",
+      "# TYPE bili_syncplay_admin_command_result_publish_failures_total counter",
+      ...adminCommandResultPublishFailureSamples.map((sample) =>
+        formatMetricLine(
+          "bili_syncplay_admin_command_result_publish_failures_total",
           sample.value,
           sample.labels,
         ),
@@ -558,6 +805,20 @@ export function createMetricsCollector(options: {
         protocol_version: protocolVersion,
       });
     },
+    declareWsHeartbeat() {
+      const window = (heartbeatWindow ??= createHeartbeatTimeoutWindow());
+      for (const origin of HEARTBEAT_ORIGINS) {
+        ensureCounterSample(heartbeatTimeouts, { origin });
+      }
+      ensureHistogramSample(heartbeatConnectionAge, {});
+      return ({ memberId, origin, ageMs }) => {
+        if (memberId !== null) window.record(memberId);
+        incrementCounter(heartbeatTimeouts, {
+          origin: heartbeatOrigin(origin),
+        });
+        observeHistogram(heartbeatConnectionAge, {}, ageMs);
+      };
+    },
     observeMessageHandlerDuration(messageType, durationMs) {
       observeHistogram(
         messageDurationHistogram,
@@ -591,6 +852,23 @@ export function createMetricsCollector(options: {
         operation,
       });
     },
+    observeRedisAdminSessionStoreFailure(operation) {
+      incrementCounter(redisFailureCounter, {
+        component: "admin_session_store",
+        operation,
+      });
+    },
+    observeRedisAdminCommandBusFailure(operation) {
+      incrementCounter(redisFailureCounter, {
+        component: "admin_command_bus",
+        operation,
+      });
+    },
+    recordAdminCommandResultPublishFailure(commandKind) {
+      incrementCounter(adminCommandResultPublishFailureCounter, {
+        command_kind: commandKind,
+      });
+    },
     observeRedisRoomEventBusPublishDuration(durationMs) {
       observeHistogram(
         redisRoomEventBusPublishDurationHistogram,
@@ -608,6 +886,39 @@ export function createMetricsCollector(options: {
       incrementCounter(roomEventPublishDroppedCounter, {
         event_type: eventType,
       });
+    },
+    recordRoomsExpiredDeleted(roomCount) {
+      // A counter that ever moves backwards breaks every rate() over it, so a
+      // sweep that reports something other than a whole positive number is
+      // dropped rather than added.
+      if (!Number.isInteger(roomCount) || roomCount <= 0) {
+        return;
+      }
+      incrementCounter(roomsExpiredDeletedCounter, {}, roomCount);
+    },
+    declareEventStoreAppends() {
+      eventStoreAppendsDeclared = true;
+      // Same reasoning as the sweep results below: seeded on declaration, so
+      // the first scrape after a restart already carries the explicit zeros
+      // rather than looking like a build that cannot report drops at all.
+      for (const reason of EVENT_STORE_APPEND_DROP_REASONS) {
+        ensureCounterSample(eventStoreAppendDroppedCounter, { reason });
+      }
+    },
+    recordEventStoreAppendDropped(reason) {
+      incrementCounter(eventStoreAppendDroppedCounter, { reason });
+    },
+    declareRoomReaper() {
+      roomReaperDeclared = true;
+      // Seeded here rather than on the first sweep, so a room node that has not
+      // swept yet still exports both series — otherwise the very first scrape
+      // after a restart is indistinguishable from a process with no reaper.
+      for (const result of ROOM_REAPER_SWEEP_RESULTS) {
+        ensureCounterSample(roomReaperSweepCounter, { result });
+      }
+    },
+    recordRoomReaperSweep(result) {
+      incrementCounter(roomReaperSweepCounter, { result });
     },
     render,
   };

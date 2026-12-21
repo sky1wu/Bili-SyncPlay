@@ -75,6 +75,25 @@ test("instrumented room store counts failures and still records duration", async
   );
 });
 
+test("instrumented room store forwards the caller that owns the read bound", async () => {
+  const recorder = createRecorder();
+  const base = createInMemoryRoomStore({ now: () => 0 });
+  let receivedCaller: string | undefined;
+  const store = instrumentRoomStore(
+    {
+      ...base,
+      getRoom(code, caller) {
+        receivedCaller = caller;
+        return base.getRoom(code, caller);
+      },
+    },
+    recorder.collector,
+  );
+
+  await store.getRoom("ROOM01", "maintenance_pass");
+  assert.equal(receivedCaller, "maintenance_pass");
+});
+
 test("instrumented room store preserves the underlying close hook", async () => {
   const recorder = createRecorder();
   let closed = 0;
@@ -155,6 +174,57 @@ test("instrumented room store reports a failed reconcile and rethrows", async ()
   assert.deepEqual(
     recorder.durations.map((entry) => entry.operation),
     ["reconcile_room_index"],
+  );
+});
+
+test("instrumented room store preserves and measures orphan claim acknowledgement", async () => {
+  const recorder = createRecorder();
+  const acknowledged: Array<{ code: string; token: string }> = [];
+  const store = instrumentRoomStore(
+    {
+      ...createInMemoryRoomStore({ now: () => 0 }),
+      async acknowledgeOrphanedIndexClaims(claims) {
+        acknowledged.push(...claims);
+      },
+    },
+    recorder.collector,
+  );
+
+  const acknowledgeOrphanedIndexClaims = store.acknowledgeOrphanedIndexClaims;
+  assert.ok(acknowledgeOrphanedIndexClaims);
+  await acknowledgeOrphanedIndexClaims([{ code: "GHOST1", token: "claim-1" }]);
+
+  assert.deepEqual(acknowledged, [{ code: "GHOST1", token: "claim-1" }]);
+  assert.deepEqual(
+    recorder.durations.map((entry) => entry.operation),
+    ["acknowledge_orphaned_index_claims"],
+  );
+  assert.deepEqual(recorder.failures, []);
+});
+
+test("instrumented room store reports a failed orphan claim acknowledgement", async () => {
+  const recorder = createRecorder();
+  const store = instrumentRoomStore(
+    {
+      ...createInMemoryRoomStore({ now: () => 0 }),
+      async acknowledgeOrphanedIndexClaims() {
+        throw new Error("ack failed");
+      },
+    },
+    recorder.collector,
+  );
+
+  const acknowledgeOrphanedIndexClaims = store.acknowledgeOrphanedIndexClaims;
+  assert.ok(acknowledgeOrphanedIndexClaims);
+  await assert.rejects(
+    acknowledgeOrphanedIndexClaims([{ code: "GHOST1", token: "claim-1" }]),
+    /ack failed/,
+  );
+
+  assert.deepEqual(recorder.failures, ["acknowledge_orphaned_index_claims"]);
+  assert.deepEqual(
+    recorder.durations.map((entry) => entry.operation),
+    ["acknowledge_orphaned_index_claims"],
   );
 });
 

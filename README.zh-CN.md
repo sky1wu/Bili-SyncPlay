@@ -103,6 +103,8 @@ Firefox 把扩展后台视为安全上下文，非 localhost 服务端必须用 
 - 同步能力
   - 在扩展弹窗中分享当前页面视频
   - 同步播放、暂停、跳转和播放速率
+  - 连续播放时，如果本地进度略微领先，先等后续更新确认偏差，再减速或回调进度
+  - 播放进度与服务端更新节奏一致时，补偿新增的下行延迟，减少回跳
   - 房间成员自动打开当前共享的视频
 - 页面内反馈
   - 成员加入和离开提示
@@ -117,8 +119,7 @@ Firefox 把扩展后台视为安全上下文，非 localhost 服务端必须用 
 - `https://www.bilibili.com/video/*`
 - `https://www.bilibili.com/bangumi/play/*`
 - `https://www.bilibili.com/festival/*`
-- `https://www.bilibili.com/list/watchlater*`，且页面 URL 中带有 `bvid`
-- `https://www.bilibili.com/medialist/play/watchlater*`，且页面 URL 中带有 `bvid`
+- 列表播放页，且页面 URL 中带有 `bvid`：稍后再看 `https://www.bilibili.com/list/watchlater*`、收藏夹 `https://www.bilibili.com/list/ml<收藏夹 id>*`、UP 主合集 `https://www.bilibili.com/list/<UP 主 mid>*`，以及它们对应的 `https://www.bilibili.com/medialist/play/*` 形式
 
 视频变体识别：
 

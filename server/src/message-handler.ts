@@ -1,4 +1,4 @@
-import type { ClientMessage } from "@bili-syncplay/protocol";
+import type { ClientMessage, ErrorCode } from "@bili-syncplay/protocol";
 import type { WebSocket } from "ws";
 import { performance } from "node:perf_hooks";
 import type {
@@ -159,6 +159,14 @@ export function createMessageHandler(options: {
    * (#235 review). Anything published after a leave must wait for this.
    */
   onRoomLeft?: (session: Session, roomCode: string) => void | Promise<void>;
+  /**
+   * Runs once the client has been told it is in the room (`room:created` /
+   * `room:joined` sent) and before its bootstrap `room:state`. The first point
+   * at which the client's protocol version is known — it arrives with the
+   * create/join, not with the connection — which is what decides whether it
+   * can be sent anything newer than its version.
+   */
+  onRoomEntered?: (session: Session) => void;
   now?: () => number;
 }): {
   handleClientMessage: (
@@ -378,7 +386,7 @@ export function createMessageHandler(options: {
       // store, and the room kept playing through it.
       send(session.socket, {
         type: "room:state",
-        payload: withPlaybackAge(state, now()),
+        payload: withPlaybackAge(state, now(), session),
       });
       return {
         known: true,
@@ -971,6 +979,7 @@ export function createMessageHandler(options: {
               serverProtocolVersion: CURRENT_PROTOCOL_VERSION,
             },
           });
+          options.onRoomEntered?.(session);
           await sendRoomStateToSession(session, memberToken, message.type);
           logEvent("room_created", {
             sessionId: session.id,
@@ -1065,6 +1074,7 @@ export function createMessageHandler(options: {
                 serverProtocolVersion: CURRENT_PROTOCOL_VERSION,
               },
             });
+            options.onRoomEntered?.(session);
             const bootstrapState = await sendRoomStateToSession(
               session,
               memberToken,
@@ -1274,7 +1284,7 @@ export function createMessageHandler(options: {
             );
             send(socket, {
               type: "room:state",
-              payload: withPlaybackAge(state, now()),
+              payload: withPlaybackAge(state, now(), session),
             });
           });
           return;
@@ -1309,7 +1319,9 @@ export function createMessageHandler(options: {
       }
     } catch (error) {
       if (error instanceof RoomServiceError) {
-        sendError(socket, error.code, error.message);
+        const code: ErrorCode = error.code;
+        const errorMessage = error.message;
+        sendError(socket, code, errorMessage);
         if (error.reason === "internal_error") {
           logEvent("room_persist_failed", {
             sessionId: session.id,

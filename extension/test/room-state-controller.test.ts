@@ -18,6 +18,7 @@ function createController(shownToasts: string[]) {
     toastPresenter: {
       resetMountTarget: () => {},
       show: (message) => shownToasts.push(message),
+      pin: () => {},
     },
     getSharedVideo: () => null,
     normalizeUrl: (url) => url ?? null,
@@ -82,6 +83,38 @@ test("room state controller stays silent for the local sharer's manual share", (
 
   assert.deepEqual(shownToasts, []);
   setLocaleForTests(null);
+});
+
+test("drift confirmation survives a status refresh but not a disconnect or membership change", () => {
+  const { controller, runtimeState } = createController([]);
+  const status = {
+    roomCode: "ROOM01",
+    connected: true,
+    memberId: "self",
+    rttMs: 10,
+  };
+  controller.handleSyncStatus(status);
+  const sample = {
+    actorId: "peer",
+    receivedAt: 5000,
+    targetTime: 18,
+    playbackRate: 1,
+    lead: 0.7,
+    repeated: false,
+  };
+  runtimeState.pendingPlaybackDrift = sample;
+  controller.handleSyncStatus(status);
+  assert.equal(runtimeState.pendingPlaybackDrift, sample);
+  for (const change of [
+    { connected: false },
+    { memberId: "new" },
+    { roomCode: "ROOM02" },
+  ]) {
+    controller.handleSyncStatus(status);
+    runtimeState.pendingPlaybackDrift = sample;
+    controller.handleSyncStatus({ ...status, ...change });
+    assert.equal(runtimeState.pendingPlaybackDrift, null);
+  }
 });
 
 test("every membership change ends the local player session", () => {
