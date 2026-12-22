@@ -81,6 +81,23 @@ The blank mode checks launch and teardown. The default run checks a disposable R
 
 Use `npm run --silent bench:browser-spike` for JSON on stdout. Trust is scoped to temporary browser homes with isolated NSS databases. The Redis check ignores `REDIS_URL`. The room server uses memory. See the [probe results and limits](./design/automated-real-browser-testing-design.zh-CN.md#m0-验证结果) for the scope of these representative scenarios.
 
+## M1 infrastructure checks
+
+Run `npm ci` from the repository root and install the Linux tools and Chromium as above. Use Redis 7.x. No Bilibili or admin account is needed.
+
+```bash
+npm run test:e2e:infra
+npm run test:e2e:infra -- --scenario clients
+npm run test:e2e:infra -- --scenario trace
+npm test -w @bili-syncplay/e2e
+```
+
+The first command runs both scenarios. Unknown selections fail. The credential-free `trace` scenario produces a Playwright trace. The `clients` scenario builds both targets, opens two Chromium profiles, verifies WSS, creates a room via the action popup, restarts the worker and exercises eleven page fixtures. It disables raw traces. Redis runs as a temporary local process by default. Set `REDIS_URL` only for a dedicated test instance with PING, read/write, SCAN and UNLINK permissions. Cleanup removes only this run's keys.
+
+The runner prints the retained `.tmp/e2e-artifacts/<runId>/` path and removes runtime files. Inspect `metadata.json`, `steps.json` and `summary.md`. Sensitive runs include masked screenshots, playback samples, event categories, `catalog.json` and `evidence.json`. Never upload a rejected run. Root tests and type checking include the workspace tests. Browser checks run separately.
+
+The [requirements table](./design/automated-real-browser-testing-requirements.zh-CN.md#51-用户操作优先级与稳定键) drives the catalog. Review key, priority and policy changes before updating the digest in `test/catalog.test.ts`. Only room creation currently contributes real operation evidence.
+
 ## Two-browser playback under network delay
 
 On Linux or WSL, install the project dependencies, then run `npm run bench:weak-network:setup` once from the repository root. This installs Playwright Core in `bench/node_modules` and prepares Chromium and FFmpeg. Set `FFMPEG_PATH` to use a system FFmpeg.

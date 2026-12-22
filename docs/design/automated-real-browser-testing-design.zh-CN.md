@@ -1,8 +1,8 @@
 # 自动化实机测试：技术设计
 
-**状态为 M0 验证中。** [运行方法](../development.zh-CN.md#m0-浏览器可行性验证)和[验证结果](#m0-验证结果)已落地，长期框架待评审。
+**M0 已合入，M1 基础设施待评审。** [运行指南](../development.zh-CN.md#m1-基础设施自测)区分基础设施、可行性探针和后续完整套件。
 
-**基线为 `7e43f0f`（#335）。** 现有 `bench:weak-network` 已能运行双 Chromium 基准。下文的 `packages/e2e`、`test:e2e:browser*` 和正式浏览器门禁仍属提案。
+**基线为 `fe3901d`（#336）。** `packages/e2e` 和 `test:e2e:infra` 已实现。`test:e2e:browser*` 和完整浏览器门禁仍属提案。
 
 相关文档：
 
@@ -62,6 +62,8 @@ Playwright 的 extension fixture 不覆盖 Firefox 扩展，因此 Firefox lane 
 参考：[Selenium Firefox API](https://www.selenium.dev/selenium/docs/api/javascript/module-selenium-webdriver_firefox.html)。
 
 ### D3：新增独立 `@bili-syncplay/e2e` workspace
+
+M1 已在 [packages/e2e](../../packages/e2e/package.json) 建立私有 ESM 工作区。当前按职责分为运行与清理、构建、服务端、Redis、浏览器、页面、诊断和证据模块。底层 CDP、TLS、进程控制和媒体生成与 M0 共用。下列目录树描述后续扩展方向，尚未实现的管理页面模型和播放判定器由对应阶段补充。
 
 拟议目录：
 

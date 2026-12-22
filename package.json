@@ -28,12 +28,12 @@
     "bench:reconnect-storm": "tsx bench/reconnect-storm.ts",
     "prebench:ci-light": "npm run build -w @bili-syncplay/protocol",
     "bench:ci-light": "tsx bench/ci-light.ts",
-    "typecheck": "npm run typecheck -w @bili-syncplay/protocol && npm run typecheck -w @bili-syncplay/server && npm run typecheck -w @bili-syncplay/extension && npm run typecheck -w @bili-syncplay/admin-ui",
+    "typecheck": "npm run typecheck -w @bili-syncplay/protocol && npm run typecheck -w @bili-syncplay/server && npm run typecheck -w @bili-syncplay/extension && npm run typecheck -w @bili-syncplay/admin-ui && npm run typecheck -w @bili-syncplay/e2e",
     "build": "npm run build -w @bili-syncplay/protocol && npm run build -w @bili-syncplay/server && npm run build -w @bili-syncplay/extension && npm run build -w @bili-syncplay/admin-ui",
     "pretest": "npm run build -w @bili-syncplay/protocol",
-    "test": "npm run test:audit-gate && npm run test:scripts && npm run --ignore-scripts test -w @bili-syncplay/protocol && npm run --ignore-scripts test -w @bili-syncplay/server && npm run --ignore-scripts test -w @bili-syncplay/extension && npm run --ignore-scripts test -w @bili-syncplay/admin-ui",
+    "test": "npm run test:audit-gate && npm run test:scripts && npm run --ignore-scripts test -w @bili-syncplay/protocol && npm run --ignore-scripts test -w @bili-syncplay/server && npm run --ignore-scripts test -w @bili-syncplay/extension && npm run --ignore-scripts test -w @bili-syncplay/admin-ui && npm run test -w @bili-syncplay/e2e",
     "test:scripts": "node --test scripts/target-browser.test.mjs scripts/heartbeat-triage.test.mjs bench/weak-network.test.mjs && tsx --test bench/browser-spike.test.mjs",
-    "coverage": "npm run --ignore-scripts coverage -w @bili-syncplay/protocol && npm run --ignore-scripts coverage -w @bili-syncplay/server && npm run --ignore-scripts coverage -w @bili-syncplay/extension && npm run --ignore-scripts coverage -w @bili-syncplay/admin-ui",
+    "coverage": "npm run --ignore-scripts coverage -w @bili-syncplay/protocol && npm run --ignore-scripts coverage -w @bili-syncplay/server && npm run --ignore-scripts coverage -w @bili-syncplay/extension && npm run --ignore-scripts coverage -w @bili-syncplay/admin-ui && npm run coverage -w @bili-syncplay/e2e",
     "audit": "node scripts/audit-gate.mjs",
     "test:audit-gate": "node --test scripts/audit-gate.test.mjs",
     "test:e2e": "npm run --ignore-scripts test:e2e -w @bili-syncplay/server",
@@ -46,7 +46,9 @@
     "build:release:chrome": "npm run build:extension && node scripts/package-release.mjs --target=chrome",
     "build:release:firefox": "npm run build:extension:firefox && node scripts/package-release.mjs --target=firefox",
     "build:release": "npm run build:release:chrome && npm run build:release:firefox",
-    "release:version": "node scripts/release-version.mjs"
+    "release:version": "node scripts/release-version.mjs",
+    "pretest:e2e:infra": "npm run build -w @bili-syncplay/protocol",
+    "test:e2e:infra": "npm run infra -w @bili-syncplay/e2e --"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

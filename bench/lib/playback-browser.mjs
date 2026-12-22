@@ -15,7 +15,12 @@ const fixture = `<!doctype html><title>Local Sync Test</title>
 
 // Build in a disposable directory beneath the workspace so module resolution
 // uses the installed dependencies. Never replace a developer's unpacked build.
-export async function buildIsolatedExtension(dir, url, ref) {
+export async function buildIsolatedExtension(
+  dir,
+  url,
+  ref,
+  { root = process.cwd(), target = "chrome" } = {},
+) {
   await mkdir(path.join(dir, "scripts"), { recursive: true });
   for (const file of [
     "scripts/target-browser.mjs",
@@ -23,7 +28,7 @@ export async function buildIsolatedExtension(dir, url, ref) {
     "extension/scripts",
     "extension/public",
   ]) {
-    await cp(file, path.join(dir, file), { recursive: true });
+    await cp(path.join(root, file), path.join(dir, file), { recursive: true });
   }
   if (ref) {
     const archive = execFileSync("git", ["archive", ref, "extension/src"], {
@@ -31,13 +36,17 @@ export async function buildIsolatedExtension(dir, url, ref) {
     });
     execFileSync("tar", ["-xf", "-", "-C", dir], { input: archive });
   } else {
-    await cp("extension/src", path.join(dir, "extension/src"), {
-      recursive: true,
-    });
+    await cp(
+      path.join(root, "extension/src"),
+      path.join(dir, "extension/src"),
+      {
+        recursive: true,
+      },
+    );
   }
   execFileSync(
     process.execPath,
-    ["extension/scripts/build.mjs", "--target=chrome"],
+    ["extension/scripts/build.mjs", "--target=" + target],
     {
       cwd: dir,
       env: {
@@ -47,7 +56,11 @@ export async function buildIsolatedExtension(dir, url, ref) {
       },
     },
   );
-  return path.join(dir, "extension/dist");
+  return path.join(
+    dir,
+    "extension",
+    target === "firefox" ? "dist-firefox" : "dist",
+  );
 }
 
 export async function buildExtension(dir, ref, url) {

@@ -81,6 +81,23 @@ xvfb-run -a npm run bench:browser-spike -- --headed
 
 报告输出到标准输出，可用 `npm run --silent bench:browser-spike` 取纯 JSON。探针使用本轮临时 HOME 和 NSS 证书库，不需要导入系统证书。Redis 单独启动检查，不使用已有的 `REDIS_URL`，房间服务仍用内存。参见[结果及限制](./design/automated-real-browser-testing-design.zh-CN.md#m0-验证结果)。此命令只验证代表性路径。
 
+## M1 基础设施自测
+
+在仓库根执行 `npm ci`，按上节安装 Linux 工具和 Chromium。使用 Redis 7.x。无需访问 B 站或提供管理员账号。
+
+```bash
+npm run test:e2e:infra
+npm run test:e2e:infra -- --scenario clients
+npm run test:e2e:infra -- --scenario trace
+npm test -w @bili-syncplay/e2e
+```
+
+默认运行两种自测，单独选择时未知名称会失败。`trace` 只打开无凭据页面并生成 Playwright trace。`clients` 验证独立构建、两端 Chromium、回环 WSS、弹窗建房和 worker 恢复，加载普通视频、多 P、番剧、活动及六种列表入口。该场景不启动原始 trace。默认启动和回收临时 Redis。设置 `REDIS_URL` 时只使用专用测试实例，需要允许 PING、读写、SCAN 和 UNLINK，运行完只清理本轮的前缀。
+
+命令打印 `.tmp/e2e-artifacts/<runId>/`，运行目录在清理后删除。查看 `metadata.json`、`steps.json` 和 `summary.md` 判断结果。敏感场景保留遮罩截图、双端采样、事件类别、`catalog.json` 和 `evidence.json`。扫描失败时不要上传该目录。根测试和类型检查包括工作区的自测代码，运行浏览器仍需显式调用基础设施命令。
+
+目录直接来自[需求规格](./design/automated-real-browser-testing-requirements.zh-CN.md#51-用户操作优先级与稳定键)。变更操作后复核键、优先级和策略，再更新 `test/catalog.test.ts` 的摘要。当前只对建房核验完整真实证据，不能据此宣称所有页面分享、同步或管理操作已覆盖。
+
 ## 双端弱网测试
 
 在 Linux 或 WSL 的项目根目录运行。先安装项目依赖，再执行一次 `npm run bench:weak-network:setup`，它将 Playwright Core 安装到 `bench/node_modules`，并准备 Chromium 和 FFmpeg。使用系统 FFmpeg 时可指定 `FFMPEG_PATH`。
