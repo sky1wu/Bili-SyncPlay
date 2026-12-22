@@ -21,7 +21,7 @@ export async function sampler(page) {
 
 // Observe only the genuine isolated-world play() promise in the unmuted
 // control. Return a rejecting chain so the production catch still runs.
-async function rejectionProbe(b) {
+export async function rejectionProbe(b) {
   const session = await b.context.newCDPSession(b.page);
   let isolated;
   session.on("Runtime.executionContextCreated", ({ context }) => {

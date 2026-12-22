@@ -199,17 +199,27 @@ export async function startServer(
   registerSecret?.(password);
   registerSecret?.(token);
   const trace = [];
+  const peers = new Set();
   server.httpServer.prependListener("request", (req) => {
     if (req.url === "/" || req.url === "/api/connection-check")
       trace.push(req.url);
   });
-  server.httpServer.prependListener("upgrade", (req) =>
-    trace.push(origins.includes(req.headers.origin) ? "upgrade" : "unknown"),
-  );
+  server.httpServer.prependListener("upgrade", (req, socket) => {
+    peers.add(socket);
+    socket.once("close", () => peers.delete(socket));
+    trace.push(origins.includes(req.headers.origin) ? "upgrade" : "unknown");
+  });
   return {
     url,
     wsUrl,
     trace,
+    holdOwnerUpdates() {
+      // Keep one snapshot observable through the late join. Do not stall the joining connection.
+      assert.equal(peers.size, 1);
+      const [socket] = peers;
+      socket.pause();
+      return () => socket.resume();
+    },
     async updates() {
       const metrics = await fetch("http://127.0.0.1:" + port + "/metrics", {
         signal: AbortSignal.timeout(3000),

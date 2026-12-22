@@ -6,7 +6,7 @@ import { launch } from "../../../bench/spike/browser.mjs";
 import { dispose, until } from "../../../bench/spike/runtime.mjs";
 import { buildExtension, validateBuild } from "./build.js";
 import { prepareServer } from "./server.js";
-import { browserClient } from "./browser.js";
+import { launchPair } from "./pair.js";
 import { redisRuntime } from "./redis.js";
 import { routeSite, videos, BilibiliPage } from "./site.js";
 import { execute, type Scenario } from "./runner.js";
@@ -54,23 +54,13 @@ const clients: Scenario = {
       buildExtension(run, "firefox", server.bootstrap),
     );
     await validateBuild(run, firefox, "firefox", server.bootstrap);
-    // Wait for both setups even when one fails so late disposers cannot escape cleanup.
-    const results = await Promise.allSettled(
-      (["owner", "member"] as const).map((role) =>
-        output.step(role, () =>
-          browserClient(run, chrome, server.bootstrap, server.ca, role, output),
-        ),
-      ),
+    const { owner, member, pair, service } = await launchPair(
+      run,
+      output,
+      metadata,
+      server,
+      chrome,
     );
-    const [owner, member] = results.map((r) => {
-      if (r.status === "rejected") throw r.reason;
-      return r.value;
-    });
-    const pair = [owner, member];
-    metadata.browser = owner.context.browser()?.version();
-    metadata.origins = pair.map((c) => c.origin);
-    const service = await server.start(pair.map((c) => c.origin));
-    metadata.port = new URL(service.url).port;
     // Verify masking against two different private values before opening real fixtures.
     const maskPage = await owner.context.newPage();
     try {

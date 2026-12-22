@@ -147,6 +147,42 @@ export async function observe(profile, dist, origin, clean) {
     filter: [{ type: "other" }],
   });
   return {
+    // Observe just playback fields, never whole WebSocket payloads (tokens).
+    // A separate session keeps these points installed across popup closes.
+    async watchPlayback(record) {
+      const sid = await attach(target.targetId);
+      events.on("Runtime.consoleAPICalled", ({ args }, source) => {
+        if (
+          source !== sid ||
+          !["m0:in", "m0:out"].includes(args[0]?.value) ||
+          !args[1]?.value
+        )
+          return;
+        record({
+          ...JSON.parse(args[1].value),
+          direction: args[0].value.slice(3),
+          at: performance.now(),
+        });
+      });
+      await send("Runtime.enable", {}, sid);
+      await send("Debugger.enable", {}, sid);
+      for (const [label, needle] of [
+        ["out", "rememberPendingPlayback(message.payload.playback)"],
+        [
+          "in",
+          "const { playbackAgeMs, relayElapsedMs, ...state } = message.payload",
+        ],
+      ]) {
+        const bp = await point(
+          sid,
+          "background",
+          sourceLine(bg, needle),
+          label,
+          "message.payload.playback && JSON.stringify((({actorId,seq,currentTime,playState,playbackRate})=>({actorId,seq,currentTime,playState,playbackRate,age:message.payload.playbackAgeMs}))(message.payload.playback))",
+        );
+        assert.ok(bp.locations.length, "No playback logpoint: " + label);
+      }
+    },
     async open(driver, serverUrl) {
       expected = serverUrl;
 

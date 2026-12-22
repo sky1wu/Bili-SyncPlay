@@ -13,7 +13,11 @@ export interface Scenario {
     metadata: Record<string, unknown>,
   ): Promise<void>;
 }
-export async function execute(scenarios: Scenario[], selection?: string) {
+export async function execute(
+  scenarios: Scenario[],
+  selection?: string,
+  verified?: (dir: string, files: string[]) => void,
+) {
   const selected = scenarios.filter(
     (s) => selection === undefined || s.id === selection,
   );
@@ -54,7 +58,8 @@ export async function execute(scenarios: Scenario[], selection?: string) {
       throw error;
     } finally {
       metadata.ended = new Date().toISOString();
-      await output.finish(!failed, metadata);
+      const files = await output.finish(!failed, metadata);
+      verified?.(run.artifacts, files);
       console.log(scenario.id, run.artifacts);
     }
     paths.push(run.artifacts);

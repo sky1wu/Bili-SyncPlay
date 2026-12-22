@@ -13,6 +13,7 @@ export async function prepareServer(
   run: Run,
   tls = false,
   registerSecret?: (value: string) => void,
+  now?: () => number,
 ) {
   const sink: Close[] = [],
     backend: Close[] = [];
@@ -60,7 +61,7 @@ export async function prepareServer(
         keys,
         origins,
         backend,
-        undefined,
+        now,
         event,
         registerSecret,
       );

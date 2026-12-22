@@ -66,6 +66,7 @@ export async function client(home, dist, ca, headed, clean, initial) {
     origin,
     page,
     stop: inspector.stop,
+    watchPlayback: inspector.watchPlayback,
     async popup(serverUrl) {
       const page = this.page;
       await page.bringToFront();
@@ -119,6 +120,10 @@ export async function client(home, dist, ca, headed, clean, initial) {
         check,
         async configure(url) {
           await click("summary");
+          await check(
+            "document.querySelector('details').open && document.querySelector('#server-url').checkVisibility()",
+            "open advanced panel",
+          );
           await fill("#server-url", url);
           await click("#save-server-url");
           await check(
@@ -127,7 +132,7 @@ export async function client(home, dist, ca, headed, clean, initial) {
           );
           await click("summary");
           await check(
-            "!document.querySelector('details').open",
+            "!document.querySelector('details').open && ['server-url','page-share-button-enabled','debug-logs'].every(id=>!document.getElementById(id).checkVisibility())",
             "close advanced panel",
           );
         },
