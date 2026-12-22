@@ -1,3 +1,4 @@
+import { routedVideo } from "./routes.js";
 import type { BrowserContext, Page } from "playwright-core";
 import { until } from "../../../bench/spike/runtime.mjs";
 
@@ -68,11 +69,20 @@ export const videos: Video[] = pages.map((kind, i) => {
 });
 
 type Options = {
+  // Chromium can preserve sticky activation across same-site navigation.
+  // This option is limited to subsequent documents, never the first play.
+  revisited?: boolean;
+  additional?: string[];
   joiningPlayback?: boolean;
   unmuted?: boolean;
   delayMetadata?: boolean;
+  delayCanplay?: boolean;
 };
-export function markup(video: Video, clip: string, options: Options = {}) {
+export function markup(
+  video: Video,
+  clip: string | string[],
+  options: Options = {},
+) {
   const muted = !options.unmuted;
   // Only generated data belongs in this page. The extension reads these
   // globals through its normal page bridge, in a separate execution world.
@@ -80,11 +90,31 @@ export function markup(video: Video, clip: string, options: Options = {}) {
   return `<!doctype html><meta charset="utf-8"><title>Local</title>
  <h1></h1><div class="bpx-player-container">
  <video ${muted ? "muted" : ""} playsinline preload="auto"></video>
+ <button id="full" onclick="this.parentNode.requestFullscreen()">Full</button><button id="exit" onclick="document.exitFullscreen()">Exit</button>
+ <button id="manual-next" onclick="navigate('multi-p');player().play().catch(()=>{})">Select part</button>
  <button id="play">Play</button><button id="pause">Pause</button>
  <button id="seek">Seek</button><button id="rate">Rate</button>
  </div>
  <script>
- const catalog=${records}, media=URL.createObjectURL(new Blob([Uint8Array.from(atob("${clip}"),c=>c.charCodeAt(0))],{type:"video/webm"}));
+ const catalog=${records}, tracks=${JSON.stringify(Array.isArray(clip) ? clip : [clip])}.map(data=>Uint8Array.from(atob(data),c=>c.charCodeAt(0))),bytes=tracks[0];
+ const media=URL.createObjectURL(new Blob([bytes],{type:"video/webm"}));
+ let release=()=>{holding=false;player().src=media};
+ function metadataOnly(el){
+   const stream=new MediaSource();
+   el.src=URL.createObjectURL(stream);
+   stream.addEventListener("sourceopen",()=>{
+    // Decode metadata on both tracks and withhold their WebM clusters.
+    // Separate buffers avoid non-monotonic interleaving of Opus pre-roll.
+    const pending=tracks.map((track,i)=>new Promise(resolve=>{
+      const buffer=stream.addSourceBuffer(i?'audio/webm; codecs="opus"':'video/webm; codecs="vp8"');
+      const start=track.findIndex((x,j)=>x===31&&track[j+1]===67&&track[j+2]===182&&track[j+3]===117);
+      if(start<1)throw Error("Missing WebM cluster");
+      buffer.addEventListener("updateend",()=>resolve(()=>buffer.appendBuffer(track.slice(start))),{once:true});
+      buffer.appendBuffer(track.slice(0,start));
+    }));
+    release=()=>Promise.all(pending).then(append=>append.forEach(f=>f()));
+   },{once:true});
+ }
  let current, next, holding=${Boolean(options.delayMetadata)};
  const player=()=>document.querySelector("video");
  const audit=window.audit={mounts:[],plays:0,events:[]};
@@ -94,9 +124,13 @@ export function markup(video: Video, clip: string, options: Options = {}) {
   for(const event of ["waiting","playing","canplay","pause","ended","play","seeked","ratechange"]) el.addEventListener(event,()=>{
    audit.events.push(event);
    if(event==="play")audit.plays++;
-   if(event==="ended" && next){const k=next;next=null;navigate(k)}
+   if(event==="ended" && next){const k=next;next=null;
+     // SPA autoplay reuses the player. Replacing it would end the session
+     // before the bridge has delivered the previous episode's identity.
+     setTimeout(()=>{identity(k);history.pushState({},"",current.url);el.src=media},0)}
   });
-  if(!holding)el.src=media;
+  if(${!!options.delayCanplay})metadataOnly(el);
+  else if(!holding)el.src=media;
  }
  function identity(k){
   current=catalog.find(item=>item.kind===k);
@@ -110,26 +144,31 @@ export function markup(video: Video, clip: string, options: Options = {}) {
  function navigate(k){identity(k);history.pushState({},"",current.url);replace()}
  identity(${JSON.stringify(video.kind)});mount(player());
  for(const [name,fn] of Object.entries({play:()=>player().play(),pause:()=>player().pause(),seek:()=>player().currentTime+=5,rate:()=>player().playbackRate=1.5})) document.getElementById(name).onclick=fn;
- window.fixture={navigate,replace,autoNext:k=>next=k,release(){holding=false;player().src=media},buffer:on=>player().dispatchEvent(new Event(on?"waiting":"canplay"))};
+ window.onpopstate=()=>{const match=catalog.find(v=>v.url===location.href);if(match){identity(match.kind);replace()}};
+ window.fixture={navigate,replace,autoNext:k=>next=k,release:()=>release(),buffer:on=>player().dispatchEvent(new Event(on?"waiting":"canplay"))};
  </script>`;
 }
 
 export async function routeSite(
   context: BrowserContext,
-  clip: string,
+  clip: string | string[],
   endpoint: string,
   options: Options = {},
 ) {
   const allowed = new URL(endpoint.replace(/^ws/, "http")).origin;
   await context.route(/^https?:/, (route) => {
     const url = new URL(route.request().url());
-    if (url.origin === allowed) return route.continue();
+    if (
+      url.origin === allowed ||
+      (url.hostname === "127.0.0.1" && options.additional?.includes(url.origin))
+    )
+      return route.continue();
     if (
       url.origin === "https://api.bilibili.com" &&
       url.pathname === "/x/web-interface/nav"
     )
       return route.fulfill({ json: { code: -101, data: { isLogin: false } } });
-    const video = videos.find((v) => v.url === url.href);
+    const video = routedVideo(url.href, videos);
     if (!video) return route.abort();
     return route.fulfill({
       contentType: "text/html",
@@ -162,11 +201,15 @@ export class BilibiliPage {
             (m: { muted: boolean; attribute: boolean; activated: boolean }) =>
               m.muted === !options.unmuted &&
               m.attribute === m.muted &&
-              !m.activated,
+              (options.revisited || !m.activated),
           )
         )
           throw Error("Invalid media precondition on " + video.kind);
-        return options.delayMetadata ? state.ready === 0 : state.ready >= 3;
+        return options.delayMetadata
+          ? state.ready === 0
+          : options.delayCanplay
+            ? state.ready === 1
+            : state.ready >= 3;
       }, "bridge, media and share button on " + video.kind);
     } finally {
       await session.detach();
@@ -198,6 +241,7 @@ export class BilibiliPage {
       const { exceptionDetails } = await cdp.send("Runtime.evaluate", {
         expression: `window.fixture[${JSON.stringify(action)}](${JSON.stringify(value)})`,
         userGesture: false,
+        awaitPromise: true,
       });
       if (exceptionDetails) throw Error("Fixture action failed: " + action);
     } finally {

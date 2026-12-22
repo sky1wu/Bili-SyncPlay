@@ -121,6 +121,28 @@ npm run test:e2e:browser:smoke -- --scenario audible
 
 诊断保存在 `.tmp/e2e-artifacts/<runId>/`，包括 `playback.json`、`steps.json`、`evidence.json` 和遮罩截图。独立的 `browser-e2e-smoke` CI 任务仅上传本次扫描通过的文件，保留 7 天。日志中的 CPU 和峰值内存只统计 Node 编排进程。完整的 P0/P1 门禁留待后续阶段。
 
+## M3 弹窗、页面和导航
+
+沿用 M2 的 Linux/WSL 环境、依赖和 Chromium 安装方式。从仓库根运行全套或按名称单独排查。
+
+```bash
+npm run test:e2e:browser:pages
+npm run test:e2e:browser:pages -- --scenario navigation
+```
+
+| 场景                                       | 检查范围                                                                          |
+| ------------------------------------------ | --------------------------------------------------------------------------------- |
+| `addresses`、`default-address`、`failures` | WS 与 WSS、换址重连、地址调整、邀请与离房、等待中的禁用状态和服务器拒绝           |
+| `settings`、`confirmation`、`bootstrap`    | 设置持久化、剪贴板、创建和替换确认、打开共享视频、延迟初始化与失败                |
+| `identities-0` 到 `identities-3`           | 九类页面的脚本注入、身份、标题、按钮和双端分享。按服务端分享频率限制拆分          |
+| `navigation`、`auto-next`                  | 手动选集后的本地播放隔离、前进后退、快速 SPA 切换、旧页面信息与番剧自然结束       |
+| `metadata`、`canplay`                      | 分别延迟元数据及可播放数据，依次跳转到 5 秒和 10 秒，验证接收端最终应用第二次跳转 |
+| `page-ui`                                  | 拖动、浮层开关、真实全屏进退和不同的对端播放提示                                  |
+
+全套按需求表 F010～F018、F020 和 F024～F028 独立核验 105 个操作键。每个场景单独检查本轮证据，最后比较操作集合。单独选择场景不会产生全套通过结论。输出目录与 M1 相同。所有页面均由本地夹具提供，浏览器不会访问线上 B 站。
+
+只有 `bootstrap` 使用单独的诊断副本，暂缓或拒绝真实配置读取，并控制端口和状态查询的答复顺序。它不伪造设置或房间状态，运行后会复验原始构建摘要。其他场景直接加载生产构建。Chromium 在同站导航后可能保留已有用户激活，后续页面仍检查初始静音和媒体事件，首次加载维持严格的无激活检查。
+
 ## 双端弱网测试
 
 在 Linux 或 WSL 的项目根目录运行。先安装项目依赖，再执行一次 `npm run bench:weak-network:setup`，它将 Playwright Core 安装到 `bench/node_modules`，并准备 Chromium 和 FFmpeg。使用系统 FFmpeg 时可指定 `FFMPEG_PATH`。

@@ -35,6 +35,8 @@ jobs:
         run: |
           npm test -w @bili-syncplay/e2e
           npm run test:e2e:infra
+      - name: Verify popup, page identities and navigation
+        run: npm run test:e2e:browser:pages
       - name: Measure representative browser paths
         run: |
           npm run bench:browser-spike -- --blank

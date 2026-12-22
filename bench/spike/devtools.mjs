@@ -244,6 +244,47 @@ export async function observe(profile, dist, origin, clean) {
       );
       assert.ok(bp.locations.length);
       return {
+        async inspectVideo(click) {
+          const label = "m3-video";
+          const bp = await point(
+            sessionId,
+            "popup",
+            sourceLine(popup, "if (!activeVideo.ok || !activeVideo.payload)"),
+            label,
+            "JSON.stringify(activeVideo.payload?.video ?? null)",
+          );
+          try {
+            await click();
+            const result = await until(
+              () => signals.find((x) => x.label === "m0:" + label),
+              "active video query",
+            );
+            return JSON.parse(result.ok);
+          } finally {
+            await call("Debugger.removeBreakpoint", {
+              breakpointId: bp.breakpointId,
+            });
+          }
+        },
+        async confirm(click, accept) {
+          await call("Page.enable");
+          let prompt;
+          function onDialog(params, sid) {
+            if (sid === sessionId) prompt = params.type;
+          }
+          events.on("Page.javascriptDialogOpening", onDialog);
+          try {
+            await Promise.all([
+              click(),
+              until(() => prompt, "confirmation dialog").then(async (type) => {
+                await call("Page.handleJavaScriptDialog", { accept });
+                assert.equal(type, "confirm");
+              }),
+            ]);
+          } finally {
+            events.off("Page.javascriptDialogOpening", onDialog);
+          }
+        },
         call,
         read,
         documentId,

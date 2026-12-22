@@ -28,8 +28,11 @@ export async function prepareServer(
     })());
   run.defer(close);
   let requests = 0;
-  const server = createServer((_, res) => {
+  const clients = new Set<string>();
+  const server = createServer((req, res) => {
     requests++;
+    if (req.headers.origin && clients.has(req.headers.origin))
+      res.setHeader("Access-Control-Allow-Origin", req.headers.origin);
     res.writeHead(503).end();
   });
   const port = await listen(server, sink);
@@ -57,6 +60,7 @@ export async function prepareServer(
       const event = (label = "") => {
         if (/^[a-z_]+$/.test(label) && events.length < 500) events.push(label);
       };
+      origins.forEach((origin) => clients.add(origin));
       starting = startServer(
         keys,
         origins,

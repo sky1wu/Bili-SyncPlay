@@ -213,6 +213,12 @@ export async function startServer(
     url,
     wsUrl,
     trace,
+    holdLastClient() {
+      assert.equal(peers.size, 2);
+      const socket = Array.from(peers).at(-1);
+      socket.pause();
+      return () => socket.resume();
+    },
     holdOwnerUpdates() {
       // Keep one snapshot observable through the late join. Do not stall the joining connection.
       assert.equal(peers.size, 1);

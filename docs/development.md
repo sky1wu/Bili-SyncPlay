@@ -121,6 +121,24 @@ The two default scenarios verify 11 distinct operation keys. The [oracles](../pa
 
 Inspect `playback.json`, `steps.json`, `evidence.json` and masked screenshots under `.tmp/e2e-artifacts/<runId>/`. The separate `browser-e2e-smoke` CI job uploads only files approved by this run's scanner for seven days. CPU and peak memory refer to the Node coordinator. The complete P0/P1 gate remains a later milestone.
 
+## M3 popup, pages and navigation
+
+Use the same Linux/WSL tools and Chromium installation as M2. From the repository root run the suite or select one diagnostic scenario.
+
+```bash
+npm run test:e2e:browser:pages
+npm run test:e2e:browser:pages -- --scenario navigation
+```
+
+- `addresses`, `default-address`, `failures`, `settings`, `confirmation`, `bootstrap` exercise popup actions, storage, clipboard, pending states, errors and cold starts.
+- `identities-0` through `identities-3` cover injection, identity, title, share button and delivery across nine page families. Grouping respects the server's share rate limit.
+- `navigation` and `auto-next` check unshared playback isolation, stale identities, history, rapid SPA changes and natural episode endings.
+- `metadata` and `canplay` hold different stages of media readiness while two updates arrive. `page-ui` checks drag, popover, fullscreen and remote toasts.
+
+The suite verifies each scenario separately, then compares the union with the 105 keys in F010–F018, F020 and F024–F028. A selected run validates only its own scope. See the M1 output directories for evidence. All pages use local fixtures.
+
+Only `bootstrap` runs a separate diagnostic copy with a gate on real profile reads and controlled delivery of real port and query responses. It checks the original build digest again afterwards. Other scenarios use the production build. Same-site navigation may retain prior user activation. Subsequent pages still enforce initial mute and media event checks. First loads retain the strict activation check.
+
 ## Two-browser playback under network delay
 
 On Linux or WSL, install the project dependencies, then run `npm run bench:weak-network:setup` once from the repository root. This installs Playwright Core in `bench/node_modules` and prepares Chromium and FFmpeg. Set `FFMPEG_PATH` to use a system FFmpeg.

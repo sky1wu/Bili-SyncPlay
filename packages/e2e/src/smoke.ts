@@ -11,7 +11,7 @@ import { routeSite, BilibiliPage, videos } from "./site.js";
 import { converge, players } from "./playback.js";
 import { matchesRoom, timing, type Frame, type Pair } from "./oracles.js";
 import type { Scenario } from "./runner.js";
-import { Attempt, coverage } from "./evidence.js";
+import { operations } from "./operations.js";
 
 const video = videos[0];
 const controls = [
@@ -53,28 +53,7 @@ export function smoke(id: "journey" | "late-join" | "audible"): Scenario {
     id,
     sensitive: true,
     async execute(run, output, metadata) {
-      const attempt = new Attempt({
-        runId: run.id,
-        attemptId: String(metadata.attemptId),
-        scenarioId: id,
-      });
-      async function operation<T>(
-        key: string,
-        act: (
-          check: (name: string, ok: boolean) => Promise<void>,
-        ) => Promise<T>,
-      ) {
-        const op = attempt.begin(key);
-        const previous = metadata.operationExecutionId;
-        metadata.operationExecutionId = op.id;
-        const result = await output.step(
-          key,
-          () => act((name, ok) => op.check(key + "/" + name, () => ok)),
-          op.id,
-        );
-        metadata.operationExecutionId = previous;
-        return result;
-      }
+      const { operation, finish, save } = operations(run, output, metadata, id);
       // Server snapshot age and the hold below must both advance through
       // wall-clock steps on the host. No browser or system clock is changed.
       const server = await prepareServer(
@@ -360,18 +339,10 @@ export function smoke(id: "journey" | "late-join" | "audible"): Scenario {
             await Promise.all([left.close(), right.close()]);
           });
         }
-        metadata.coverage = coverage(
-          run.id,
-          attempt.executions,
-          attempt.evidence,
-          smokeRequirements(late),
-        );
+        finish(smokeRequirements(late).map((o) => o.operationKey));
       } finally {
         release?.();
-        await output.json("evidence", {
-          executions: attempt.executions,
-          evidence: attempt.evidence,
-        });
+        await save();
         await output.json("playback", { samples, frames, observations });
         await output.json("server", server.events);
         await output.capture(owner.page, "owner");
