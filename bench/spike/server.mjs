@@ -132,14 +132,21 @@ async function tlsEndpoint(keys, port, clean) {
   return "wss://127.0.0.1:" + proxyPort;
 }
 
-export async function startServer(keys, origins, clean, now) {
+export async function startServer(
+  keys,
+  origins,
+  clean,
+  now,
+  onEvent,
+  registerSecret,
+) {
   const password = randomUUID();
   const server = await createSyncServer(
     { ...getDefaultSecurityConfig(), allowedOrigins: [...new Set(origins)] },
     getDefaultPersistenceConfig(),
     {
       now,
-      logEvent: () => {},
+      logEvent: onEvent ?? (() => {}),
       serviceVersion: "0.0.0-m0",
       adminConfig: {
         username: "spike",
@@ -156,10 +163,11 @@ export async function startServer(keys, origins, clean, now) {
   );
   clean.push(() => server.close());
   const port = await listen(server.httpServer);
-  const url = await tlsEndpoint(keys, port, clean);
+  const wsUrl = "ws://127.0.0.1:" + port;
+  const url = keys ? await tlsEndpoint(keys, port, clean) : wsUrl;
   const rejected = new WebSocket(url, {
     origin: "https://example.invalid",
-    ca: readFileSync(keys.ca),
+    ca: keys ? readFileSync(keys.ca) : undefined,
     handshakeTimeout: 5000,
   });
   const status = await new Promise((resolve, reject) => {
@@ -188,6 +196,8 @@ export async function startServer(keys, origins, clean, now) {
     method: "POST",
     body: JSON.stringify({ username: "spike", password }),
   });
+  registerSecret?.(password);
+  registerSecret?.(token);
   const trace = [];
   server.httpServer.prependListener("request", (req) => {
     if (req.url === "/" || req.url === "/api/connection-check")
@@ -198,6 +208,7 @@ export async function startServer(keys, origins, clean, now) {
   );
   return {
     url,
+    wsUrl,
     trace,
     async updates() {
       const metrics = await fetch("http://127.0.0.1:" + port + "/metrics", {
@@ -224,11 +235,13 @@ export async function startServer(keys, origins, clean, now) {
           );
         }
       }
-      headers.Authorization = "Bearer " + token;
-      const list = await api("rooms");
+      const authorized = {
+        headers: { ...headers, Authorization: "Bearer " + token },
+      };
+      const list = await api("rooms", authorized);
       assert.ok(list.items.some((r) => r.roomCode === code));
       return async () => {
-        const detail = await api("rooms/" + code);
+        const detail = await api("rooms/" + code, authorized);
         assert.equal(detail.room.roomCode, code);
         return detail;
       };

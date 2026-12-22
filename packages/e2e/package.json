@@ -1,0 +1,24 @@
+{
+  "name": "@bili-syncplay/e2e",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "pretypecheck": "npm --prefix ../protocol run build",
+    "pretest": "npm --prefix ../protocol run build",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test test/*.test.ts",
+    "coverage": "tsx --test --experimental-test-coverage --test-coverage-include='src/**/*.ts' test/*.test.ts",
+    "infra": "tsx src/infra.ts"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.63.0",
+    "@types/node": "^24.0.0",
+    "@types/ws": "^8.18.1",
+    "fflate": "0.8.4",
+    "ioredis": "^5.10.0",
+    "playwright-core": "1.63.0",
+    "tsx": "^4.20.6",
+    "typescript": "^6.0.3",
+    "ws": "^8.21.0"
+  }
+}

@@ -8,6 +8,8 @@ on:
       - "bench/browser-spike.test.mjs"
       - "bench/lib/playback-browser.mjs"
       - "bench/package.json"
+      - "packages/e2e/**"
+      - "docs/design/automated-real-browser-testing-requirements.zh-CN.md"
 
 permissions:
   contents: read
@@ -29,6 +31,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg libnss3-tools redis-server redis-tools xvfb xauth
           npm run bench:weak-network:setup
+      - name: Validate the browser test infrastructure
+        run: |
+          npm test -w @bili-syncplay/e2e
+          npm run test:e2e:infra
       - name: Measure representative browser paths
         run: |
           npm run bench:browser-spike -- --blank

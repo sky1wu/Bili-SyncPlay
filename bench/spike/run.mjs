@@ -7,6 +7,7 @@ import { buildIsolatedExtension } from "../lib/playback-browser.mjs";
 import { startEphemeralRedis } from "../lib/redis-harness.ts";
 import { client, launch } from "./browser.mjs";
 import { driftingClock } from "./clock.mjs";
+import { sampleClip } from "./clip.mjs";
 import { journey } from "./journey.mjs";
 import { certificates, startServer } from "./server.mjs";
 import { command, dispose, listen } from "./runtime.mjs";
@@ -87,30 +88,7 @@ async function runPair() {
   assert.equal(manifest.version, (await json("package.json")).version);
   assert.equal(manifest.background.service_worker, "background.js");
   const clock = values.clock ? driftingClock() : null;
-  command("ffmpeg", [
-    "-loglevel",
-    "error",
-    "-f",
-    "lavfi",
-    "-i",
-    "testsrc2=size=160x90:rate=8",
-    "-f",
-    "lavfi",
-    "-i",
-    "sine=frequency=440",
-    "-t",
-    clock ? "60" : "40",
-    "-c:v",
-    "libvpx",
-    "-g",
-    "8",
-    "-c:a",
-    "libopus",
-    "-b:a",
-    "12k",
-    dir + "/sample.webm",
-  ]);
-  const clip = await readFile(dir + "/sample.webm", "base64");
+  const clip = await sampleClip(dir, clock ? 60 : 40);
   const a = await client(dir + "/a", dist, keys.ca, headed, clean, initial);
   const b = await client(dir + "/b", dist, keys.ca, headed, clean, initial);
   report.sameOrigin = a.origin === b.origin;

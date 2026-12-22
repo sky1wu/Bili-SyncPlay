@@ -55,11 +55,11 @@ export async function listen(server, clean) {
   return port;
 }
 
-export async function dispose(clean) {
+export async function dispose(clean, timeout = 15000) {
   const failed = [];
   for (const fn of clean.reverse()) {
     try {
-      await bounded(fn(), "cleanup", 15000);
+      await bounded(fn(), "cleanup", timeout);
     } catch (error) {
       failed.push(error);
     }
