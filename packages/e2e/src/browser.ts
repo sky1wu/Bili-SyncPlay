@@ -133,6 +133,11 @@ export class PopupPage {
       "document.querySelector('#page-share-button-enabled').checked",
     );
   }
+  async savedButton(enabled: boolean): Promise<boolean> {
+    return this.action().read(
+      `chrome.storage.local.get("bili-syncplay-profile").then(x=>x["bili-syncplay-profile"]?.pageShareButtonEnabled===${enabled})`,
+    );
+  }
   async advanced(open: boolean) {
     const p = this.action();
     const previous = await p.read("document.querySelector('details').open");
@@ -162,7 +167,10 @@ export class PopupPage {
     const actual: string = await p.read(
       "document.querySelector('#server-url').value",
     );
-    await p.click("#save-server-url");
+    const send = () => p.click("#save-server-url");
+    if (input === input.trim()) await send();
+    else if (!(await p.inspectAddress(send, input.trim())))
+      throw Error("Incorrect outgoing server URL");
     return actual;
   }
   async addressValue(): Promise<string> {
@@ -278,6 +286,7 @@ export async function browserClient(
       ]);
       browser.page = page;
     },
+    active: browser.active,
     watchPlayback: browser.watchPlayback,
     open,
     async restart(url: string) {

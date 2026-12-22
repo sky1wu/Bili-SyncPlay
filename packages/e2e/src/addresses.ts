@@ -67,11 +67,13 @@ export const addresses = scenario(
       });
       await check(
         "server-result",
-        service.trace.join(",") === "/api/connection-check,/,upgrade",
+        service.matchesHandshakes({ url: service.wsUrl }),
       );
     });
     const inspect = await service.inspect(await p.code());
     const original = (await inspect()).members[0];
+    const previous = { url: service.wsUrl, closed: true };
+    const current = { url: service.url };
     await owner.context.grantPermissions(["clipboard-read", "clipboard-write"]);
     const invite = await ops.operation("room.copy-invite", async (check) => {
       const text = await p.copyInvite();
@@ -98,7 +100,7 @@ export const addresses = scenario(
               d.members.length === 1 &&
               d.members[0].memberId === original.memberId &&
               d.members[0].sessionId !== original.sessionId &&
-              service.trace.filter((t) => t === "upgrade").length === 2
+              service.matchesHandshakes(previous, current)
             );
           }, "reconnected on new endpoint"),
         );
@@ -126,7 +128,7 @@ export const addresses = scenario(
       });
       await check(
         "server-result",
-        service.trace.filter((t) => t === "upgrade").length === 3,
+        service.matchesHandshakes(previous, current, current),
       );
     });
     await q.close();
@@ -217,7 +219,7 @@ export const failures = scenario(
       });
       await check(
         "server-result",
-        service.trace.filter((t) => t === "upgrade").length === 2,
+        service.matchesHandshakes({ url: service.url }, { url: service.url }),
       );
     });
     await ops.operation("room.join-button", async (check) => {

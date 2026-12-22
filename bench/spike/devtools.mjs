@@ -243,28 +243,48 @@ export async function observe(profile, dist, origin, clean) {
         "popupPorts.has(port) && popupPorts.size===1",
       );
       assert.ok(bp.locations.length);
+      async function inspectPopup(click, needle, label, expression) {
+        const start = signals.length;
+        const bp = await point(
+          sessionId,
+          "popup",
+          sourceLine(popup, needle),
+          label,
+          expression,
+        );
+        try {
+          assert.ok(bp.locations.length, "Missing popup logpoint: " + label);
+          await click();
+          const result = await until(
+            () => signals.slice(start).find((x) => x.label === "m0:" + label),
+            label,
+          );
+          return result.ok;
+        } finally {
+          await call("Debugger.removeBreakpoint", {
+            breakpointId: bp.breakpointId,
+          });
+        }
+      }
       return {
         async inspectVideo(click) {
-          const label = "m3-video";
-          const bp = await point(
-            sessionId,
-            "popup",
-            sourceLine(popup, "if (!activeVideo.ok || !activeVideo.payload)"),
-            label,
+          const value = await inspectPopup(
+            click,
+            "if (!activeVideo.ok || !activeVideo.payload)",
+            "m3-video",
             "JSON.stringify(activeVideo.payload?.video ?? null)",
           );
-          try {
-            await click();
-            const result = await until(
-              () => signals.find((x) => x.label === "m0:" + label),
-              "active video query",
-            );
-            return JSON.parse(result.ok);
-          } finally {
-            await call("Debugger.removeBreakpoint", {
-              breakpointId: bp.breakpointId,
-            });
-          }
+          return JSON.parse(value);
+        },
+        async inspectAddress(click, expected) {
+          // Record only a boolean at the popup send boundary, before background normalization.
+          return inspectPopup(
+            click,
+            "await chrome.runtime.sendMessage(message)",
+            "m3-address",
+            'message.type==="popup:set-server-url" && message.serverUrl===' +
+              JSON.stringify(expected),
+          );
         },
         async confirm(click, accept) {
           await call("Page.enable");

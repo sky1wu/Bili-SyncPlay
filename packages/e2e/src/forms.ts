@@ -14,7 +14,7 @@ export const settings = scenario(
     await visible("popup.page-share-button.disable", async () => {
       await p.setButton(false);
       await button.waitFor({ state: "detached" });
-      return !(await p.setting());
+      return !(await p.setting()) && (await p.savedButton(false));
     });
     await p.close();
     const again = await owner.open(service.url);
@@ -40,7 +40,7 @@ export const settings = scenario(
     await visible("popup.page-share-button.enable", async () => {
       await form.setButton(true);
       await button.waitFor();
-      return await form.setting();
+      return (await form.setting()) && (await form.savedButton(true));
     });
     await owner.context.grantPermissions(["clipboard-read", "clipboard-write"]);
     await visible("clipboard.copy-log", () => form.copyLogs());
@@ -124,9 +124,11 @@ export const confirmation = scenario(
     await visible("share.open-shared-video", async () => {
       await member.page.goto(videos[0].url);
       const card = await member.open(service.url);
-      await member.receive(() => card.openShared());
-      await member.page.waitForURL(videos[1].url);
-      return member.page.url() === videos[1].url;
+      await card.openShared();
+      return until(
+        async () => (await member.active()).url === videos[1].url,
+        "active shared tab",
+      );
     });
   },
 );

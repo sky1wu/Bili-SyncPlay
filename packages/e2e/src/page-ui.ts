@@ -3,6 +3,13 @@ import { until } from "../../../bench/spike/runtime.mjs";
 import { videos } from "./site.js";
 import { scenario } from "./session.js";
 
+function mountedOnBody(element: Element) {
+  const root = element.getRootNode();
+  return (
+    root instanceof ShadowRoot && root.host.parentElement === document.body
+  );
+}
+
 export const pageUI = scenario("page-ui", ["REQ-F028"], async (s) => {
   const { owner, member, peer, visible, ops, service } = s;
   const inspect = await s.room();
@@ -85,31 +92,24 @@ export const pageUI = scenario("page-ui", ["REQ-F028"], async (s) => {
       () => document.querySelector("video")!.currentTime > 1,
     );
     await peer().control("Rate");
+    const toast = page.locator(".toast").filter({ hasText: /1\.5/ }).last();
     await until(
       async () =>
         (await full.locator(".toast").count()) === 0 &&
-        (await page
-          .locator(".toast")
-          .filter({ hasText: /1\.5/ })
-          .last()
-          .isVisible()),
+        (await toast.isVisible()),
       "new body toast",
     );
     await check(
       "old-host-gone",
       (await full.locator("#toast-stack").count()) === 0,
     );
-    await check(
-      "body-toast",
-      await page
-        .locator(".toast")
-        .filter({ hasText: /1\.5/ })
-        .last()
-        .isVisible(),
-    );
+    await check("body-toast", await toast.evaluate(mountedOnBody));
     await button.hover();
     await popover.waitFor();
-    await check("button-operable", await popover.isVisible());
+    await check(
+      "button-operable",
+      (await popover.isVisible()) && (await button.evaluate(mountedOnBody)),
+    );
     await check("initiator-visible", await button.isVisible());
   });
   await ops.operation(
@@ -119,7 +119,10 @@ export const pageUI = scenario("page-ui", ["REQ-F028"], async (s) => {
       await button.waitFor({ state: "detached" });
       await check("initiator-visible", (await button.count()) === 0);
       const p = await owner.open(service.url);
-      await check("setting-persisted", !(await p.setting()));
+      await check(
+        "setting-persisted",
+        !(await p.setting()) && (await p.savedButton(false)),
+      );
       await p.close();
     },
   );
