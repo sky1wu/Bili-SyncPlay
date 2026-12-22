@@ -198,21 +198,56 @@ export async function startServer(
   });
   registerSecret?.(password);
   registerSecret?.(token);
-  const trace = [];
+  const traffic = [];
   const peers = new Set();
   server.httpServer.prependListener("request", (req) => {
     if (req.url === "/" || req.url === "/api/connection-check")
-      trace.push(req.url);
+      traffic.push({ step: req.url, host: req.headers.host });
   });
   server.httpServer.prependListener("upgrade", (req, socket) => {
     peers.add(socket);
-    socket.once("close", () => peers.delete(socket));
-    trace.push(origins.includes(req.headers.origin) ? "upgrade" : "unknown");
+    const entry = {
+      step: origins.includes(req.headers.origin) ? "upgrade" : "unknown",
+      host: req.headers.host,
+      closed: false,
+    };
+    traffic.push(entry);
+    socket.once("close", () => {
+      peers.delete(socket);
+      entry.closed = true;
+    });
   });
   return {
     url,
     wsUrl,
-    trace,
+    get trace() {
+      return traffic.map((event) => event.step);
+    },
+    // The TLS proxy preserves Host, including its distinct loopback port.
+    // Check each probe and upgrade, and the lifetime of that exact socket.
+    matchesHandshakes(...expected) {
+      const steps = ["/api/connection-check", "/", "upgrade"];
+      return (
+        traffic.length === expected.length * steps.length &&
+        expected.every(({ url, closed = false }, i) => {
+          const host = new URL(url).host;
+          return steps.every((step, j) => {
+            const event = traffic[i * steps.length + j];
+            return (
+              event.host === host &&
+              event.step === step &&
+              (step !== "upgrade" || event.closed === closed)
+            );
+          });
+        })
+      );
+    },
+    holdLastClient() {
+      assert.equal(peers.size, 2);
+      const socket = Array.from(peers).at(-1);
+      socket.pause();
+      return () => socket.resume();
+    },
     holdOwnerUpdates() {
       // Keep one snapshot observable through the late join. Do not stall the joining connection.
       assert.equal(peers.size, 1);

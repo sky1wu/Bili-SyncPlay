@@ -63,6 +63,7 @@ export async function client(home, dist, ca, headed, clean, initial) {
   return {
     context,
     driver,
+    active,
     origin,
     page,
     stop: inspector.stop,

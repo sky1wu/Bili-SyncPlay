@@ -243,7 +243,68 @@ export async function observe(profile, dist, origin, clean) {
         "popupPorts.has(port) && popupPorts.size===1",
       );
       assert.ok(bp.locations.length);
+      async function inspectPopup(click, needle, label, expression) {
+        const start = signals.length;
+        const bp = await point(
+          sessionId,
+          "popup",
+          sourceLine(popup, needle),
+          label,
+          expression,
+        );
+        try {
+          assert.ok(bp.locations.length, "Missing popup logpoint: " + label);
+          await click();
+          const result = await until(
+            () => signals.slice(start).find((x) => x.label === "m0:" + label),
+            label,
+          );
+          return result.ok;
+        } finally {
+          await call("Debugger.removeBreakpoint", {
+            breakpointId: bp.breakpointId,
+          });
+        }
+      }
       return {
+        async inspectVideo(click) {
+          const value = await inspectPopup(
+            click,
+            "if (!activeVideo.ok || !activeVideo.payload)",
+            "m3-video",
+            "JSON.stringify(activeVideo.payload?.video ?? null)",
+          );
+          return JSON.parse(value);
+        },
+        async inspectAddress(click, expected) {
+          // Record only a boolean at the popup send boundary, before background normalization.
+          return inspectPopup(
+            click,
+            "await chrome.runtime.sendMessage(message)",
+            "m3-address",
+            'message.type==="popup:set-server-url" && message.serverUrl===' +
+              JSON.stringify(expected),
+          );
+        },
+        async confirm(click, accept) {
+          await call("Page.enable");
+          let prompt;
+          function onDialog(params, sid) {
+            if (sid === sessionId) prompt = params.type;
+          }
+          events.on("Page.javascriptDialogOpening", onDialog);
+          try {
+            await Promise.all([
+              click(),
+              until(() => prompt, "confirmation dialog").then(async (type) => {
+                await call("Page.handleJavaScriptDialog", { accept });
+                assert.equal(type, "confirm");
+              }),
+            ]);
+          } finally {
+            events.off("Page.javascriptDialogOpening", onDialog);
+          }
+        },
         call,
         read,
         documentId,

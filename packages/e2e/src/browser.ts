@@ -43,10 +43,7 @@ export class PopupPage {
     await this.operate("configure", async (popup) => {
       await popup.configure(url);
       // A reopened popup can still be served by the same worker's memory.
-      const persisted = await popup.read(
-        `chrome.storage.local.get("bili-syncplay-profile").then(data=>data["bili-syncplay-profile"]?.serverUrl===${JSON.stringify(url)})`,
-      );
-      if (!persisted) throw Error("server address not persisted");
+      if (!(await this.saved(url))) throw Error("server address not persisted");
     });
   }
   async code(): Promise<string> {
@@ -114,6 +111,138 @@ export class PopupPage {
       }
     })()`);
   }
+  private action() {
+    if (this.target.kind !== "action") throw Error("Needs an action popup");
+    return this.target.action;
+  }
+  async sharedTitle(): Promise<string> {
+    return this.action().read(
+      "document.querySelector('#shared-video-title').textContent",
+    );
+  }
+  async saved(url: string): Promise<boolean> {
+    return this.action().read(
+      `chrome.storage.local.get("bili-syncplay-profile").then(x=>x["bili-syncplay-profile"]?.serverUrl===${JSON.stringify(url)})`,
+    );
+  }
+  async beginCreate() {
+    await this.action().click("#create-room");
+  }
+  async setting(): Promise<boolean> {
+    return this.action().read(
+      "document.querySelector('#page-share-button-enabled').checked",
+    );
+  }
+  async savedButton(enabled: boolean): Promise<boolean> {
+    return this.action().read(
+      `chrome.storage.local.get("bili-syncplay-profile").then(x=>x["bili-syncplay-profile"]?.pageShareButtonEnabled===${enabled})`,
+    );
+  }
+  async advanced(open: boolean) {
+    const p = this.action();
+    const previous = await p.read("document.querySelector('details').open");
+    await p.click("summary");
+    await p.check(
+      `document.querySelector("details").open===${open} && ["server-url","debug-logs","page-share-button-enabled"].every(id=>document.getElementById(id).checkVisibility()===${open})`,
+      "advanced panel",
+    );
+    return previous !== open;
+  }
+  async advancedHidden(): Promise<boolean> {
+    return this.action().read(
+      "['server-url','page-share-button-enabled','debug-logs'].every(id=>!document.getElementById(id).checkVisibility())",
+    );
+  }
+  async setButton(enabled: boolean) {
+    const p = this.action();
+    await p.click("label.toggle-row");
+    await p.check(
+      `document.querySelector('#page-share-button-enabled').checked===${enabled}`,
+      "setting changed",
+    );
+  }
+  async save(input: string) {
+    const p = this.action();
+    await p.fill("#server-url", input);
+    const actual: string = await p.read(
+      "document.querySelector('#server-url').value",
+    );
+    const send = () => p.click("#save-server-url");
+    if (input === input.trim()) await send();
+    else if (!(await p.inspectAddress(send, input.trim())))
+      throw Error("Incorrect outgoing server URL");
+    return actual;
+  }
+  async addressValue(): Promise<string> {
+    return this.action().read("document.querySelector('#server-url').value");
+  }
+  async adjusted(value: string) {
+    const p = this.action();
+    await p.check(
+      `document.querySelector('#server-url').value===${JSON.stringify(value)} && document.querySelector('#status-message').textContent.includes(${JSON.stringify(value)})`,
+      "adjusted server address",
+    );
+    return p.read(
+      "document.querySelector('#status-message').checkVisibility() && /已调整|adjusted/i.test(document.querySelector('#status-message').textContent)",
+    );
+  }
+  async error(pattern: RegExp) {
+    const p = this.action();
+    await p.check(
+      `document.querySelector('#status-message').checkVisibility() && ${pattern}.test(document.querySelector('#status-message').textContent)`,
+      "error message",
+    );
+  }
+  async joinEnter(value: string) {
+    const p = this.action();
+    await p.fill("#room-code", value);
+    await p.call("Input.dispatchKeyEvent", {
+      type: "keyDown",
+      code: "Enter",
+      key: "Enter",
+      windowsVirtualKeyCode: 13,
+    });
+    await p.call("Input.dispatchKeyEvent", {
+      type: "keyUp",
+      code: "Enter",
+      key: "Enter",
+      windowsVirtualKeyCode: 13,
+    });
+  }
+  async copyLogs() {
+    const p = this.action();
+    await p.click("#copy-logs");
+    await p.check(
+      "document.querySelector('#copy-logs').classList.contains('success-button')",
+      "copy logs",
+    );
+    return p.read(
+      "navigator.clipboard.readText().then(text=>text.includes('Server URL updated')&&text.includes('[background]'))",
+    );
+  }
+  async expectUnavailable() {
+    const p = this.action();
+    return (
+      (await p.inspectVideo(() => p.click("#share-current-video"))) === null
+    );
+  }
+  async inspectShare(videoId: string, title: string) {
+    const p = this.action();
+    const video = await p.inspectVideo(() =>
+      p.confirm(() => p.click("#share-current-video"), false),
+    );
+    return video?.videoId === videoId && video.title === title;
+  }
+  async decideShare(accept: boolean) {
+    const p = this.action();
+    await p.confirm(() => p.click("#share-current-video"), accept);
+  }
+  async pending() {
+    return this.action().read(
+      "['create-room','join-room','room-code'].every(id=>document.getElementById(id).disabled)",
+    );
+  }
+
   async share() {
     await this.operate("share", (popup) => popup.click("#share-current-video"));
   }
@@ -157,6 +286,7 @@ export async function browserClient(
       ]);
       browser.page = page;
     },
+    active: browser.active,
     watchPlayback: browser.watchPlayback,
     open,
     async restart(url: string) {
