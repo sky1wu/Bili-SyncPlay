@@ -1,0 +1,382 @@
+import assert from "node:assert/strict";
+import type { RoomDetail } from "../../../server/src/admin/types.js";
+import { rejectionProbe } from "../../../bench/spike/media.mjs";
+import { sampleClip } from "../../../bench/spike/clip.mjs";
+import { until } from "../../../bench/spike/runtime.mjs";
+import { catalog } from "./catalog.js";
+import { buildExtension } from "./build.js";
+import { prepareServer } from "./server.js";
+import { launchPair } from "./pair.js";
+import { routeSite, BilibiliPage, videos } from "./site.js";
+import { converge, players } from "./playback.js";
+import { matchesRoom, timing, type Frame, type Pair } from "./oracles.js";
+import type { Scenario } from "./runner.js";
+import { Attempt, coverage } from "./evidence.js";
+
+const video = videos[0];
+const controls = [
+  { name: "play", button: "Play", rate: 1, playing: true },
+  { name: "seek", button: "Seek", rate: 1, playing: true },
+  { name: "set-rate", button: "Rate", rate: 1.5, playing: true },
+  { name: "pause", button: "Pause", rate: 1.5, playing: false },
+] as const;
+
+// Keep the contract independent of the action loop: removing a control must
+// produce an uncovered operation, even if every remaining assertion passes.
+export function smokeRequirements(late: boolean) {
+  const required = [
+    "room.create",
+    "room.copy-invite",
+    "room.join-button",
+    ...(late
+      ? ["room.late-join.shared-video", "room.late-join.playback-age"]
+      : [
+          "page.video.share",
+          "playback.user.play",
+          "playback.user.seek",
+          "playback.user.set-rate",
+          "playback.user.pause",
+          "room.leave",
+        ]),
+  ];
+  return required.map((key) => {
+    const op = catalog.find((o) => o.operationKey === key);
+    assert.ok(op, "Missing smoke requirement: " + key);
+    return op;
+  });
+}
+
+export function smoke(id: "journey" | "late-join" | "audible"): Scenario {
+  const late = id === "late-join",
+    audible = id === "audible";
+  return {
+    id,
+    sensitive: true,
+    async execute(run, output, metadata) {
+      const attempt = new Attempt({
+        runId: run.id,
+        attemptId: String(metadata.attemptId),
+        scenarioId: id,
+      });
+      async function operation<T>(
+        key: string,
+        act: (
+          check: (name: string, ok: boolean) => Promise<void>,
+        ) => Promise<T>,
+      ) {
+        const op = attempt.begin(key);
+        const previous = metadata.operationExecutionId;
+        metadata.operationExecutionId = op.id;
+        const result = await output.step(
+          key,
+          () => act((name, ok) => op.check(key + "/" + name, () => ok)),
+          op.id,
+        );
+        metadata.operationExecutionId = previous;
+        return result;
+      }
+      // Server snapshot age and the hold below must both advance through
+      // wall-clock steps on the host. No browser or system clock is changed.
+      const server = await prepareServer(
+        run,
+        true,
+        (v) => output.register(v),
+        late
+          ? () => Math.floor(performance.timeOrigin + performance.now())
+          : undefined,
+      );
+      const build = await buildExtension(run, "chrome", server.bootstrap);
+      const { owner, member, service } = await launchPair(
+        run,
+        output,
+        metadata,
+        server,
+        build,
+      );
+      const clip = await sampleClip(run.runtime, 45);
+      const frames: Frame[] = [],
+        samples: Pair[] = [];
+      const observations: Record<string, unknown> = {};
+      let release: (() => void) | undefined;
+      try {
+        for (const client of [owner, member]) {
+          await routeSite(client.context, clip, service.url, {
+            unmuted: audible && client === member,
+          });
+          await client.watchPlayback((f: Frame) =>
+            frames.push({ ...f, side: client === owner ? "owner" : "member" }),
+          );
+        }
+        const player = new BilibiliPage(owner.page);
+        await player.open(video);
+        const configure = async (client: typeof owner) => {
+          const p = await client.open(server.bootstrap);
+          await p.configure(service.url);
+          await p.close();
+          // Check the visible state independently after the storage check.
+          return client.open(service.url);
+        };
+        const a = await configure(owner);
+        const inspect: () => Promise<RoomDetail> = await operation(
+          "room.create",
+          async (check) => {
+            await a.create();
+            const code = await a.code();
+            const read = await service.inspect(code);
+            const detail = await read();
+            await check(
+              "initiator-visible",
+              matchesRoom(await a.view(), detail, null),
+            );
+            await check("server-result", detail.members.length === 1);
+            return read;
+          },
+        );
+        await owner.context.grantPermissions([
+          "clipboard-read",
+          "clipboard-write",
+        ]);
+        const invite = await operation("room.copy-invite", async (check) => {
+          const value = await a.copyInvite();
+          output.register(value);
+          output.register(value.split(":")[1]);
+          await check("initiator-visible", value.length > 0);
+          return value;
+        });
+        await a.close();
+        const b = await configure(member);
+        const join = () =>
+          operation("room.join-button", async (check) => {
+            if (late) await member.receive(() => b.join(invite));
+            else await b.join(invite);
+            if (late) await member.page.waitForURL(video.url);
+            const joined = late ? await member.open(service.url) : b;
+            const detail = await until(async () => {
+              const d = await inspect();
+              return d.members.length === 2 && d;
+            }, "second member");
+            await check("server-result", detail.members.length === 2);
+            await check(
+              "initiator-visible",
+              await until(
+                async () =>
+                  matchesRoom(
+                    await joined.view(),
+                    detail,
+                    late ? video.bvid : null,
+                  ),
+                "join UI",
+              ),
+            );
+            await joined.close();
+          });
+        const share = async () => {
+          const popup = await owner.open(service.url);
+          await popup.share();
+          await until(async () => {
+            const detail = await inspect();
+            return (
+              detail.room.sharedVideo?.url === video.url &&
+              matchesRoom(await popup.view(), detail, video.bvid)
+            );
+          }, "shared video and owner");
+          await popup.close();
+        };
+        const room = async () => {
+          const detail = await inspect();
+          const left = await owner.open(service.url),
+            right = await member.open(service.url);
+          try {
+            const views = await Promise.all([left.view(), right.view()]);
+            return views.map(
+              (v) =>
+                matchesRoom(v, detail, video.bvid) &&
+                detail.room.sharedVideo?.sharedByMemberId ===
+                  detail.room.ownerMemberId,
+            );
+          } finally {
+            await Promise.all([left.close(), right.close()]);
+          }
+        };
+        let afterShare: RoomDetail | undefined;
+        if (late) {
+          await share();
+          await player.verifyStart();
+          await player.control("Rate");
+          await player.control("Play");
+          await until(async () => {
+            const playback = (await inspect()).room.playback;
+            return (
+              playback?.playState === "playing" &&
+              playback.playbackRate === 1.5 &&
+              playback.currentTime > 0
+            );
+          }, "owner playing at 1.5x");
+          release = service.holdOwnerUpdates();
+          afterShare = await inspect();
+          const heldAt = performance.now();
+          await until(
+            () => performance.now() - heldAt >= timing.lateAge,
+            "age the snapshot",
+          );
+        } else {
+          await join();
+        }
+        const peer = await operation(
+          late ? "room.late-join.shared-video" : "page.video.share",
+          async (check) => {
+            if (late) await join();
+            else await member.receive(share);
+            await member.page.waitForURL(video.url);
+            const peer = new BilibiliPage(member.page);
+            await peer.ready(video, {
+              joiningPlayback: late,
+              unmuted: audible,
+            });
+            const [sender, receiver] = await room();
+            await check("initiator-visible", sender);
+            await check(
+              "peer-result",
+              receiver && member.page.url() === video.url,
+            );
+            return peer;
+          },
+        );
+        await server.closeBootstrapSink();
+        assert.equal(server.unexpectedRequests, 0);
+        const handshake = ["/api/connection-check", "/", "upgrade"];
+        assert.deepEqual(service.trace, [...handshake, ...handshake]);
+        const read = await players(owner.page, member.page);
+        if (audible) {
+          const initial = await read();
+          assert.ok(initial.owner.muted && !initial.member.muted);
+          const rejection = await rejectionProbe(member);
+          await player.control("Play");
+          const reason = await until(rejection, "unmuted rejection");
+          assert.equal(reason, "NotAllowedError");
+          const sample = await read();
+          assert.ok(!sample.owner.paused && sample.member.paused);
+          samples.push(initial, sample);
+          observations.autoplay = reason;
+          return;
+        }
+        if (late) {
+          const frame = frames.find(
+            (f) =>
+              f.side === "member" &&
+              f.direction === "in" &&
+              f.playState === "playing",
+          );
+          assert.ok(
+            frame && frame.age !== undefined && frame.age >= timing.lateAge,
+            "missing aged member snapshot",
+          );
+          const before = afterShare?.room.playback;
+          assert.ok(
+            before &&
+              before.currentTime === frame.currentTime &&
+              before.actorId === frame.actorId &&
+              before.seq === frame.seq &&
+              before.playbackRate === frame.playbackRate,
+            "late join snapshot changed",
+          );
+          observations.aged = {
+            time: before.currentTime,
+            rate: before.playbackRate,
+            age: frame.age,
+            arrival: frame.at,
+          };
+          await operation("room.late-join.playback-age", async (check) => {
+            const stats = await converge(
+              read,
+              { playing: true, rate: 1.5, url: video.url, late: frame },
+              frames,
+              frame.at,
+              samples,
+              "late join",
+            );
+            const last = samples.at(-1)!;
+            await check(
+              "initiator-visible",
+              last.owner.rate === 1.5 && !last.owner.paused,
+            );
+            await check(
+              "peer-result",
+              last.member.time > frame.currentTime + 1,
+            );
+            await check("stability-window", stats.snapshots >= 1);
+          });
+        } else {
+          await Promise.all([player.verifyStart(), peer.verifyStart()]);
+          for (const c of controls) {
+            await operation("playback.user." + c.name, async (check) => {
+              const prior = await read();
+              const start = performance.now();
+              await player.control(c.button);
+              const expected = {
+                ...c,
+                url: video.url,
+                minimum: c.name === "seek" ? prior.owner.time + 4 : undefined,
+              };
+              const stats = await converge(
+                read,
+                expected,
+                frames,
+                start,
+                samples,
+                c.name,
+              );
+              observations[c.name] = stats;
+              const last = samples.at(-1)!;
+              await check(
+                "initiator-visible",
+                last.owner.rate === c.rate && last.owner.paused !== c.playing,
+              );
+              await check(
+                "peer-result",
+                last.member.rate === c.rate && last.member.paused !== c.playing,
+              );
+              await check(
+                "stability-window",
+                stats.updates > 0 && stats.snapshots > 0,
+              );
+            });
+          }
+          await operation("room.leave", async (check) => {
+            const left = await owner.open(service.url),
+              right = await member.open(service.url);
+            assert.equal((await left.view()).members.length, 2);
+            await right.leave();
+            await check("initiator-visible", !(await right.view()).joined);
+            const detail = await until(async () => {
+              const d = await inspect();
+              return d.members.length === 1 && d;
+            }, "leave on server");
+            await check("server-result", detail.members.length === 1);
+            await until(
+              async () => matchesRoom(await left.view(), detail, video.bvid),
+              "owner received leave",
+            );
+            await Promise.all([left.close(), right.close()]);
+          });
+        }
+        metadata.coverage = coverage(
+          run.id,
+          attempt.executions,
+          attempt.evidence,
+          smokeRequirements(late),
+        );
+      } finally {
+        release?.();
+        await output.json("evidence", {
+          executions: attempt.executions,
+          evidence: attempt.evidence,
+        });
+        await output.json("playback", { samples, frames, observations });
+        await output.json("server", server.events);
+        await output.capture(owner.page, "owner");
+        await output.capture(member.page, "member");
+      }
+    },
+  };
+}

@@ -1,8 +1,8 @@
 # 自动化实机测试：技术设计
 
-**M0 已合入，M1 基础设施待评审。** [运行指南](../development.zh-CN.md#m1-基础设施自测)区分基础设施、可行性探针和后续完整套件。
+**M1 已合入，M2 双端冒烟测试待评审。** [运行指南](../development.zh-CN.md#m1-基础设施自测)区分基础设施、可行性探针和后续完整套件。
 
-**基线为 `fe3901d`（#336）。** `packages/e2e` 和 `test:e2e:infra` 已实现。`test:e2e:browser*` 和完整浏览器门禁仍属提案。
+**基线为 `a129311`（#339）。** 已有工作区、基础设施自测和[双端冒烟测试](../development.zh-CN.md#m2-双端冒烟测试)。完整门禁在 M5 实施。
 
 相关文档：
 
@@ -401,6 +401,12 @@ CI 无论成功或失败都上传已通过扫描的 `metadata.json` 和摘要；
 
 这条场景的时间目标为 5 分钟。它只覆盖 P0 中的主流程，完整 P0 还需要 M3 的各页面、反向控制和生命周期用例。
 
+[运行器](../../packages/e2e/src/smoke-run.ts)默认执行两个独立场景。每次操作分别记录发起端、接收端、服务器或稳定窗口证据，具体组合由需求表确定。动作前后通过扩展 worker 上的只读日志断点采集播放快照的必要字段，不记录完整消息。主动控制还要找到相同 actor 和 seq 的接收端广播。
+
+- 主流程用真实按钮改变播放器，核对位置、速率和状态。连续稳定 650 ms，采样跨度不超过 90 ms，样本间隔不超过 240 ms。跳转须在 3 秒内前进至少 4 秒并收敛，防止自然播放掩盖丢失的 5 秒快进。其他操作最多等待 9 秒。
+- 迟到成员的初始快照需单独观察。房主正常播放至 1.5 倍速后，只在本地服务端暂缓读取唯一旧连接的上行更新，避免下一次心跳覆盖被测快照。测试服务用固定纪元加单调经过时长计时，避免宿主校时缩短或延长快照年龄。入房后比较服务端保留的 actor、seq、位置和倍速，与成员首个播放快照逐项匹配。接收端目标位置由 `playbackAgeMs` 和记录接收后经过的单调时长共同计算，始终与真实房主的播放位置对照。
+- 旧弹窗在自动开页后可能关闭。先观察新标签页导航到约定 URL，再打开新的成员弹窗核实入房。此场景不能仅凭服务端已经收到加入消息判通过。
+
 ### 5.2 分域场景
 
 - Popup：输入、确认框、剪贴板、pending/错误和设置持久化、冷启动与初始化错误。
@@ -450,11 +456,11 @@ Ownership  = none | owner | peer
 - `docs/design/automated-real-browser-testing-requirements.zh-CN.md` 承载第 5.1 节权威操作/策略映射，不属于可跳过的纯文档：该文件有改动时必须运行完整 `browser-e2e` 和规格—catalog 漂移检查。其他文档/翻译是否跳过由经过表驱动测试的路径分类器决定，未知路径默认运行。
 - M1 先落地追踪基础设施：把需求规格第 5.1 节展开为机器可读 operation catalog；每项包含唯一 `operationKey`、所属 `requirementId`、priority、与权威表一致的独立 `assertionPolicy`、非空 `requiredAssertionKeys`、断言键到类别的固定映射和 `requiredAssertionCategories`。策略表达式必须让每个展开键恰好匹配一次；校验器不能从断言类别反推操作是否跨端。证据类别拆为发起端用户可见、真实接收端结果、服务端结果和稳定窗口；`local-stable` 必须包含发起端可见结果和稳定窗口，`server-observed-visible` 必须包含重启后的发起端可见结果、服务端结果和稳定窗口，`peer-sync` 必须包含真实接收端结果及另外一类，`peer-sync-strict` 必须同时包含发起端、真实接收端和稳定窗口，`server-result` 不得补 `peer-result` 的缺口。共享 helper 在每个 catalog 操作实例开始时分配本次尝试内唯一的 `operationExecutionId`，覆盖真实用户动作、自动加载/刷新、生命周期事件和 runner 驱动的后台终止、浏览器退出、reaper 等非手势操作；每条运行证据携带 `runId`、`scenarioId`、`attemptId`、`operationExecutionId`、本次尝试内唯一的 `evidenceId`、完全展开的 `operationKey`、`assertionKey`、requirement ID、断言类别、结果和时间。门禁以 `(runId, scenarioId, attemptId, operationExecutionId, operationKey)` 为执行组，对组内实际通过证据分别计算必需断言键和必要类别集合差，并校验证据类别等于 catalog 中该断言键的类别；只有至少一个执行组同时满足该操作的全部要求才计覆盖，不能跨执行组、场景或重试求并集。catalog 内重复键、把同一 `operationExecutionId` 分配给两个不同的 catalog 操作实例、同一次尝试内重复 `evidenceId`、未知键、花括号/通配键、策略或类别错配、空测试、未执行断言及只声明 ID 的场景都失败。不同场景或尝试可各自完整核验同一操作：报告保留全部执行组；首次失败或 skip 仍由测试运行器独立使 job 失败，不能被后续完整执行组覆盖。
 
-拟议根命令（实现前不可用）：
+根命令按阶段开放。第一条已可运行，第二条等待 E2E-501。
 
 ```bash
 npm run test:e2e:browser:smoke
-npm run test:e2e:browser
+# npm run test:e2e:browser  # M5
 ```
 
 ### 7.2 受保护 Windows runner

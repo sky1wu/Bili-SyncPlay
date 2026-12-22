@@ -96,7 +96,30 @@ npm test -w @bili-syncplay/e2e
 
 命令打印 `.tmp/e2e-artifacts/<runId>/`，运行目录在清理后删除。查看 `metadata.json`、`steps.json` 和 `summary.md` 判断结果。敏感场景保留遮罩截图、双端采样、事件类别、`catalog.json` 和 `evidence.json`。扫描失败时不要上传该目录。根测试和类型检查包括工作区的自测代码，运行浏览器仍需显式调用基础设施命令。
 
-目录直接来自[需求规格](./design/automated-real-browser-testing-requirements.zh-CN.md#51-用户操作优先级与稳定键)。变更操作后复核键、优先级和策略，再更新 `test/catalog.test.ts` 的摘要。当前只对建房核验完整真实证据，不能据此宣称所有页面分享、同步或管理操作已覆盖。
+目录直接来自[需求规格](./design/automated-real-browser-testing-requirements.zh-CN.md#51-用户操作优先级与稳定键)。变更操作后复核键、优先级和策略，再更新 `test/catalog.test.ts` 的摘要。基础设施自测只对建房核验完整真实证据。
+
+## M2 双端冒烟测试
+
+在 Linux 或 WSL 仓库根运行，需 Node 22.22 以上、OpenSSL、`libnss3-tools` 和带 VP8、Opus 的系统 FFmpeg。使用两个隔离的无头 Chromium、内存服务、临时 WSS 证书和本地生成的普通视频页。无需 Redis、B 站账号或线上服务。
+
+```bash
+npm ci
+node node_modules/playwright-core/cli.js install --no-shell chromium
+npm run test:e2e:browser:smoke
+npm run test:e2e:browser:smoke -- --scenario journey
+npm run test:e2e:browser:smoke -- --scenario late-join
+npm run test:e2e:browser:smoke -- --scenario audible
+```
+
+默认顺序执行前两个场景。未知选择、空执行、缺少必要断言、清理失败和超出 5 分钟预算都会返回非零。原先只打印计划的 `test:e2e:smoke:plan` 已移除。
+
+- `journey` 从真实扩展弹窗设置并重读服务地址、建房、复制和输入邀请串、加入及分享。成员自动打开目标页面后，房主依次播放、跳转、切到 1.5 倍速、暂停，最后成员离开。核对两端 UI、管理 API、视频元素及播放消息。
+- `late-join` 在房主 1.5 倍速播放时暂停服务端读取该连接的更新，保留至少 1.6 秒的旧快照，成员此时加入。按接收端记录的快照年龄与本地单调经过时长预测目标位置，并同时核对实际房主进度。观察结束后恢复读取。
+- `audible` 是独立的有声负向对照，只去掉成员端静音。页面必须成功绑定，随后观察到原生 `NotAllowedError` 和接收端仍暂停才通过，不计入正向覆盖。
+
+两条默认流程合计核验 11 个不同操作键。稳定窗口为 650 ms，播放位置差不超过 450 ms，暂停不超过 150 ms。中途卡住、错速或采样间隔过大会重新计时。每个主动操作最多 16 条上行更新，拒绝反向回声、序号回退和反复切换播放状态。详见[判定代码](../packages/e2e/src/oracles.ts)。
+
+诊断保存在 `.tmp/e2e-artifacts/<runId>/`，包括 `playback.json`、`steps.json`、`evidence.json` 和遮罩截图。独立的 `browser-e2e-smoke` CI 任务仅上传本次扫描通过的文件，保留 7 天。日志中的 CPU 和峰值内存只统计 Node 编排进程。完整的 P0/P1 门禁留待后续阶段。
 
 ## 双端弱网测试
 

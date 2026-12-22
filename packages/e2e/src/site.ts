@@ -67,7 +67,11 @@ export const videos: Video[] = pages.map((kind, i) => {
   };
 });
 
-type Options = { unmuted?: boolean; delayMetadata?: boolean };
+type Options = {
+  joiningPlayback?: boolean;
+  unmuted?: boolean;
+  delayMetadata?: boolean;
+};
 export function markup(video: Video, clip: string, options: Options = {}) {
   const muted = !options.unmuted;
   // Only generated data belongs in this page. The extension reads these
@@ -152,7 +156,7 @@ export class BilibiliPage {
         const state = result.value;
         if (!state || state.title !== video.title) return false;
         if (
-          state.plays !== 0 ||
+          (!options.joiningPlayback && state.plays !== 0) ||
           state.muted === !!options.unmuted ||
           !state.mounts.every(
             (m: { muted: boolean; attribute: boolean; activated: boolean }) =>
@@ -166,6 +170,20 @@ export class BilibiliPage {
       }, "bridge, media and share button on " + video.kind);
     } finally {
       await session.detach();
+    }
+  }
+  async verifyStart() {
+    const cdp = await this.page.context().newCDPSession(this.page);
+    try {
+      const { result } = await cdp.send("Runtime.evaluate", {
+        expression: `audit.plays===0 && audit.mounts.length>0 && document.querySelector('video').muted && !navigator.userActivation.hasBeenActive`,
+        userGesture: false,
+        returnByValue: true,
+      });
+      if (result.value !== true)
+        throw Error("Unmuted or pre-activated before play");
+    } finally {
+      await cdp.detach();
     }
   }
   async control(name: "Play" | "Pause" | "Seek" | "Rate") {

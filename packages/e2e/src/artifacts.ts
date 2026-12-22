@@ -193,9 +193,7 @@ export class Diagnostics {
       await this.json("console", this.messages);
       await writeFile(
         this.path("summary.md"),
-        ok
-          ? "Infrastructure checks passed\n"
-          : "Infrastructure checks failed\n",
+        ok ? "Scenario checks passed\n" : "Scenario checks failed\n",
         { flag: "wx" },
       );
       const entries = await readdir(dir);

@@ -96,7 +96,30 @@ The first command runs both scenarios. Unknown selections fail. The credential-f
 
 The runner prints the retained `.tmp/e2e-artifacts/<runId>/` path and removes runtime files. Inspect `metadata.json`, `steps.json` and `summary.md`. Sensitive runs include masked screenshots, playback samples, event categories, `catalog.json` and `evidence.json`. Never upload a rejected run. Root tests and type checking include the workspace tests. Browser checks run separately.
 
-The [requirements table](./design/automated-real-browser-testing-requirements.zh-CN.md#51-用户操作优先级与稳定键) drives the catalog. Review key, priority and policy changes before updating the digest in `test/catalog.test.ts`. Only room creation currently contributes real operation evidence.
+The [requirements table](./design/automated-real-browser-testing-requirements.zh-CN.md#51-用户操作优先级与稳定键) drives the catalog. Review key, priority and policy changes before updating the digest in `test/catalog.test.ts`. The infrastructure check validates real evidence for room creation only.
+
+## M2 two-browser smoke test
+
+Run at the repository root on Linux or WSL with Node 22.22+, OpenSSL, `libnss3-tools` and system FFmpeg with VP8 and Opus. Two isolated headless Chromium instances use local media, a temporary WSS certificate and an in-memory server. No Redis, account or live site is needed.
+
+```bash
+npm ci
+node node_modules/playwright-core/cli.js install --no-shell chromium
+npm run test:e2e:browser:smoke
+npm run test:e2e:browser:smoke -- --scenario journey
+npm run test:e2e:browser:smoke -- --scenario late-join
+npm run test:e2e:browser:smoke -- --scenario audible
+```
+
+The default command runs the first two scenarios. Unknown selections, missing evidence, cleanup errors and exceeding five minutes fail the command. This replaces the old plan-only script.
+
+- `journey` saves and reopens server settings in both action popups, creates a room, copies and enters an invitation, joins, shares and checks automatic navigation. The owner plays, seeks, switches to 1.5× and pauses. The member leaves. Both popups, admin API, real players and playback traffic are checked.
+- `late-join` holds incoming owner updates at the server while playback continues at 1.5×. The joining browser must catch up from a snapshot at least 1.6 seconds old. Check the age-adjusted position using local monotonic elapsed time and compare it with the owner's actual position before resuming reads.
+- `audible` is a separate negative control. Only the receiver starts unmuted. Binding must succeed before native playback rejects with `NotAllowedError` and leaves the receiver paused.
+
+The two default scenarios verify 11 distinct operation keys. The [oracles](../packages/e2e/src/oracles.ts) require 650 ms of stability, 450 ms playing or 150 ms paused position tolerance, and at most 16 outgoing updates per control. Stalls, rate mismatches and sample gaps reset the window. Unexpected feedback, regressing sequence numbers and oscillation fail the test.
+
+Inspect `playback.json`, `steps.json`, `evidence.json` and masked screenshots under `.tmp/e2e-artifacts/<runId>/`. The separate `browser-e2e-smoke` CI job uploads only files approved by this run's scanner for seven days. CPU and peak memory refer to the Node coordinator. The complete P0/P1 gate remains a later milestone.
 
 ## Two-browser playback under network delay
 
