@@ -40,7 +40,14 @@ export class PopupPage {
     }
   }
   async configure(url: string) {
-    await this.operate("configure", (popup) => popup.configure(url));
+    await this.operate("configure", async (popup) => {
+      await popup.configure(url);
+      // A reopened popup can still be served by the same worker's memory.
+      const persisted = await popup.read(
+        `chrome.storage.local.get("bili-syncplay-profile").then(data=>data["bili-syncplay-profile"]?.serverUrl===${JSON.stringify(url)})`,
+      );
+      if (!persisted) throw Error("server address not persisted");
+    });
   }
   async code(): Promise<string> {
     if (this.target.kind !== "action") throw Error("Requires action popup");

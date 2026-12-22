@@ -1,3 +1,5 @@
+import { smokeRequirements } from "../src/smoke.js";
+import { Attempt, coverage } from "../src/evidence.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { RoomDetail } from "../../../server/src/admin/types.js";
@@ -185,5 +187,26 @@ test("a synchronized final frame does not excuse duplicate broadcasts, feedback 
         }),
       ),
     /oscillation/,
+  );
+});
+
+test("removing seek from the journey cannot shrink the smoke contract", async () => {
+  const required = smokeRequirements(false);
+  assert.equal(required.length, 9);
+  assert.equal(smokeRequirements(true).length, 5);
+  const attempt = new Attempt({
+    runId: "run",
+    scenarioId: "journey",
+    attemptId: "one",
+  });
+  for (const op of required) {
+    if (op.operationKey === "playback.user.seek") continue;
+    const execution = attempt.begin(op.operationKey);
+    for (const key of op.requiredAssertionKeys)
+      await execution.check(key, () => true);
+  }
+  assert.throws(
+    () => coverage("run", attempt.executions, attempt.evidence, required),
+    /Uncovered: playback.user.seek/,
   );
 });

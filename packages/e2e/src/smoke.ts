@@ -21,9 +21,9 @@ const controls = [
   { name: "pause", button: "Pause", rate: 1.5, playing: false },
 ] as const;
 
-export function smoke(id: "journey" | "late-join" | "audible"): Scenario {
-  const late = id === "late-join",
-    audible = id === "audible";
+// Keep the contract independent of the action loop: removing a control must
+// produce an uncovered operation, even if every remaining assertion passes.
+export function smokeRequirements(late: boolean) {
   const required = [
     "room.create",
     "room.copy-invite",
@@ -32,10 +32,23 @@ export function smoke(id: "journey" | "late-join" | "audible"): Scenario {
       ? ["room.late-join.shared-video", "room.late-join.playback-age"]
       : [
           "page.video.share",
-          ...controls.map((c) => "playback.user." + c.name),
+          "playback.user.play",
+          "playback.user.seek",
+          "playback.user.set-rate",
+          "playback.user.pause",
           "room.leave",
         ]),
   ];
+  return required.map((key) => {
+    const op = catalog.find((o) => o.operationKey === key);
+    assert.ok(op, "Missing smoke requirement: " + key);
+    return op;
+  });
+}
+
+export function smoke(id: "journey" | "late-join" | "audible"): Scenario {
+  const late = id === "late-join",
+    audible = id === "audible";
   return {
     id,
     sensitive: true,
@@ -100,7 +113,7 @@ export function smoke(id: "journey" | "late-join" | "audible"): Scenario {
           const p = await client.open(server.bootstrap);
           await p.configure(service.url);
           await p.close();
-          // A new popup must read back this run's persisted address.
+          // Check the visible state independently after the storage check.
           return client.open(service.url);
         };
         const a = await configure(owner);
@@ -347,14 +360,11 @@ export function smoke(id: "journey" | "late-join" | "audible"): Scenario {
             await Promise.all([left.close(), right.close()]);
           });
         }
-        assert.ok(
-          required.every((k) => catalog.some((op) => op.operationKey === k)),
-        );
         metadata.coverage = coverage(
           run.id,
           attempt.executions,
           attempt.evidence,
-          catalog.filter((op) => required.includes(op.operationKey)),
+          smokeRequirements(late),
         );
       } finally {
         release?.();
