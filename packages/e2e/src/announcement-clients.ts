@@ -390,7 +390,9 @@ export const announcementClients: Scenario = {
         );
         const fullBanner = await until(async () => {
           const state = await pageBanner(page1);
-          return state.inFullscreen && state.message === message
+          return state.visible &&
+            state.inFullscreen &&
+            state.message === message
             ? state
             : false;
         }, "warning banner follows fullscreen");
@@ -398,7 +400,9 @@ export const announcementClients: Scenario = {
         await page1.waitForFunction(() => document.fullscreenElement === null);
         const restored = await until(async () => {
           const state = await pageBanner(page1);
-          return state.parentIsBody && state.message === message
+          return state.visible &&
+            state.parentIsBody &&
+            state.message === message
             ? state
             : false;
         }, "warning banner restored to body");
@@ -424,7 +428,9 @@ export const announcementClients: Scenario = {
             color.toLowerCase() === "#ea580c" &&
             bodyBanner.visible &&
             bodyBanner.parentIsBody &&
+            fullBanner.visible &&
             fullBanner.inFullscreen &&
+            restored.visible &&
             restored.parentIsBody,
         );
       });
@@ -639,6 +645,8 @@ export const announcementClients: Scenario = {
         });
         await waitPopup(popup1, { message, level: "warning" });
         const late = await lab.addClient();
+        await routeSite(late.context, clip, lab.network.url);
+        await new BilibiliPage(late.page).open(videos[0]);
         const latePopup = await late.open(lab.network.url);
         try {
           await latePopup.join(invite);
@@ -651,6 +659,7 @@ export const announcementClients: Scenario = {
             level: "warning",
           });
           await waitBadge(latePopup, "!");
+          await waitPage(late.page, message);
           await check(
             "initiator-visible",
             request.status === 200 &&
@@ -684,15 +693,9 @@ export const announcementClients: Scenario = {
         requests: adminSession.requests,
         tokenCaptured: adminSession.token.length > 0,
       });
-      await output.json("server", {
-        events: await lab.service.collectEvents(),
-      });
+      await lab.service.saveEvents();
       if (!adminSession.page.isClosed())
         await output.capture(adminSession.page, "admin");
-      if (!lab.client.page.isClosed())
-        await output.capture(lab.client.page, "member-page");
-      if (!second.page.isClosed())
-        await output.capture(second.page, "member2-page");
     }
   },
 };

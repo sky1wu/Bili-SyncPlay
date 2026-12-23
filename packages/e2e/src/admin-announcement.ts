@@ -1,3 +1,4 @@
+import { withStaleAnnouncement } from "./admin-race.js";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { until } from "../../../bench/spike/runtime.mjs";
@@ -189,8 +190,20 @@ export const adminAnnouncement: Scenario = {
       date.setHours(23, 59, 59, 0);
       return date.getTime();
     };
-    let lastPublishedId = "";
-    let pollChangeId = "";
+    const refresh = () => admin.refreshButton().click();
+    const race = (
+      oldId: string,
+      change: () => Promise<AdminRequest>,
+      visible: () => Promise<boolean>,
+    ) =>
+      withStaleAnnouncement(
+        session,
+        oldId,
+        refresh,
+        change,
+        visible,
+        STABILITY_MS,
+      );
 
     try {
       await admin.openAdmin();
@@ -217,7 +230,7 @@ export const adminAnnouncement: Scenario = {
           response.data as { announcement?: StoredAnnouncement } | undefined
         )?.announcement?.id;
         if (!id) throw Error("Poll change id missing");
-        pollChangeId = id;
+
         const poll = await until(
           () =>
             settled(
@@ -235,69 +248,46 @@ export const adminAnnouncement: Scenario = {
           (await admin.isVisible(message)) &&
           (await admin.announcementText()).includes(message);
 
-        // Race: hold an older GET carrying the current announcement, publish a
-        // newer one, obtain it through another refresh, then release the stale
-        // response and prove the page keeps the newer state.
-        const hold = session.holdNext("/api/admin/announcement");
-        const oldMark = session.mark();
-        await admin.refreshButton().click();
-        await hold.captured;
         const nextMessage = "poll stale race " + randomUUID();
-        const nextResponse = await service.api(fixtureToken, "announcement", {
-          method: "POST",
-          body: {
-            level: "info",
-            message: nextMessage,
-            expiresAt: Date.now() + 3_600_000,
+        await race(
+          id,
+          async () => {
+            const response = await service.api(fixtureToken, "announcement", {
+              method: "POST",
+              body: {
+                level: "info",
+                message: nextMessage,
+                expiresAt: Date.now() + 3_600_000,
+              },
+            });
+            if (response.status !== 200)
+              throw Error("Poll race publish failed");
+            const freshMark = session.mark();
+            await refresh();
+            const fresh = await waitOne(
+              freshMark,
+              (item) => isAnnouncementGet(item) && item.status === 200,
+              "fresh announcement GET",
+            );
+            await waitUiMessage(nextMessage);
+            return fresh;
           },
-        });
-        if (nextResponse.status !== 200)
-          throw Error("Poll race publish failed");
-        const nextId = (
-          nextResponse.data as { announcement?: StoredAnnouncement } | undefined
-        )?.announcement?.id;
-        if (!nextId) throw Error("Poll race announcement id missing");
-        const freshMark = session.mark();
-        await admin.refreshButton().click();
-        const fresh = await waitOne(
-          freshMark,
-          (item) => isAnnouncementGet(item) && item.status === 200,
-          "fresh announcement GET",
+          async () => {
+            const text = await admin.announcementText();
+            return text.includes(nextMessage) && !text.includes(message);
+          },
         );
-        await waitUiMessage(nextMessage);
-        const uiBeforeRelease = await admin.announcementText();
-        hold.release();
-        const stale = await until(
-          () =>
-            session
-              .since(oldMark)
-              .find(
-                (item) => isAnnouncementGet(item) && item.status !== undefined,
-              ),
-          "stale announcement GET settled",
-        );
-        await delay(350);
-        const uiAfterRelease = await admin.announcementText();
         const state = await getCurrent();
-        const staleArrivedLate =
-          stale.status === 200 &&
-          stale.settledAt !== undefined &&
-          fresh.at < stale.settledAt;
         await check(
           "initiator-visible",
-          fixedPollVisible &&
-            uiBeforeRelease.includes(nextMessage) &&
-            uiAfterRelease.includes(nextMessage) &&
-            !uiAfterRelease.includes(message) &&
-            staleArrivedLate,
+          fixedPollVisible && (await admin.isVisible(nextMessage)),
         );
         await check(
           "server-result",
           poll.status === 200 &&
             poll.bearer === "same" &&
-            stale.status === 200 &&
-            fresh.status === 200 &&
-            state?.id === nextId &&
+            !!state?.id &&
+            state.id !== id &&
             state.message === nextMessage,
         );
       });
@@ -338,7 +328,7 @@ export const adminAnnouncement: Scenario = {
         );
         await waitUiMessage(message);
         const state = await getCurrent();
-        lastPublishedId = state?.id ?? "";
+
         await check(
           "server-result",
           request.status === 200 &&
@@ -368,7 +358,7 @@ export const adminAnnouncement: Scenario = {
         const toast = await admin.visible("公告已发布，各节点约 15 秒内推送。");
         await waitUiMessage(message);
         const state = await getCurrent();
-        lastPublishedId = state?.id ?? "";
+
         await check(
           "initiator-visible",
           toast && (await admin.announcementText()).includes(message),
@@ -426,7 +416,7 @@ export const adminAnnouncement: Scenario = {
           await waitUiMessage(message);
           const state = await getCurrent();
           if (!state) throw Error("Published announcement missing");
-          lastPublishedId = state.id;
+
           const audit = await auditForPublish(state.id);
           const requestRecord = audit.request ?? {};
           const ui = await admin.announcementText();
@@ -437,9 +427,11 @@ export const adminAnnouncement: Scenario = {
             "initiator-visible",
             ui.includes(message) &&
               ui.includes(expectedTag) &&
-              (options.withSchedule
-                ? ui.includes("计划时间")
-                : !ui.includes("计划时间")),
+              (await admin.announcementTimeMatches(
+                "计划时间",
+                expectedSchedule,
+              )) &&
+              (await admin.announcementTimeMatches("到期时间", expiresAt)),
           );
           await check(
             "server-result",
@@ -448,6 +440,9 @@ export const adminAnnouncement: Scenario = {
               state.message === message &&
               state.level === options.level &&
               state.scheduledAt === expectedSchedule &&
+              // GET reconstructs expiry from remaining TTL across separate clock reads.
+              // Compare at the picker's precision. The audit below retains the exact input.
+              Math.floor(state.expiresAt / 1000) === expiresAt / 1000 &&
               requestRecord.level === options.level &&
               requestRecord.message === message &&
               requestRecord.scheduledAt === expectedSchedule &&
@@ -483,55 +478,68 @@ export const adminAnnouncement: Scenario = {
             await waitUiMessage(previous.message);
             const message = "replace " + variant + " " + randomUUID();
             await fillForm({ message, expiresAt: expire() });
-            const mark = session.mark();
-            await admin.submitAnnouncementForm();
-            await until(
-              async () => (await admin.announcementConfirmState(true)).visible,
-              "replace confirm modal",
-            );
-            const confirm = await admin.announcementConfirmState(true);
-            await admin.confirmAnnouncement(true);
-            const request = await waitOne(
-              mark,
-              (item) => isAnnouncementWrite(item) && item.status !== undefined,
-              "replace response " + variant,
-            );
-            const toast = await admin.visible(
-              "公告已发布，各节点约 15 秒内推送。",
-            );
-            await until(
-              async () =>
-                !(await admin
-                  .announcementConfirmModal(true)
-                  .isVisible()
-                  .catch(() => false)),
-              "replace modal closed",
-            );
-            await waitUiMessage(message);
-            const ui = await admin.announcementText();
-            const state = await getCurrent();
-            lastPublishedId = state?.id ?? "";
-            await check(
-              "initiator-visible",
-              variant === "confirm"
-                ? confirm.visible &&
-                    confirm.text.includes("替换当前公告？") &&
-                    confirm.text.includes(message) &&
-                    confirm.okText.includes("发布并替换") &&
-                    ui.includes(message) &&
-                    !ui.includes(previous.message)
-                : toast &&
-                    ui.includes(message) &&
-                    !ui.includes(previous.message),
-            );
-            await check(
-              "server-result",
-              request.status === 200 &&
-                request.bearer === "same" &&
-                state !== null &&
-                state.id !== previous.id &&
-                state.message === message,
-            );
+            const perform = async () => {
+              const mark = session.mark();
+              await admin.submitAnnouncementForm();
+              await until(
+                async () =>
+                  (await admin.announcementConfirmState(true)).visible,
+                "replace confirm modal",
+              );
+              const confirm = await admin.announcementConfirmState(true);
+              await admin.confirmAnnouncement(true);
+              const request = await waitOne(
+                mark,
+                (item) =>
+                  isAnnouncementWrite(item) && item.status !== undefined,
+                "replace response " + variant,
+              );
+              const toast = await admin.visible(
+                "公告已发布，各节点约 15 秒内推送。",
+              );
+              await until(
+                async () =>
+                  !(await admin
+                    .announcementConfirmModal(true)
+                    .isVisible()
+                    .catch(() => false)),
+                "replace modal closed",
+              );
+              await waitUiMessage(message);
+              const ui = await admin.announcementText();
+              const state = await getCurrent();
+
+              await check(
+                "initiator-visible",
+                variant === "confirm"
+                  ? confirm.visible &&
+                      confirm.text.includes("替换当前公告？") &&
+                      confirm.text.includes(message) &&
+                      confirm.okText.includes("发布并替换") &&
+                      ui.includes(message) &&
+                      !ui.includes(previous.message)
+                  : toast &&
+                      ui.includes(message) &&
+                      !ui.includes(previous.message),
+              );
+              await check(
+                "server-result",
+                request.status === 200 &&
+                  request.bearer === "same" &&
+                  state !== null &&
+                  state.id !== previous.id &&
+                  state.message === message,
+              );
+              return request;
+            };
+            if (variant === "success")
+              await race(previous.id, perform, async () => {
+                const text = await admin.announcementText();
+                return (
+                  text.includes(message) && !text.includes(previous.message)
+                );
+              });
+            else await perform();
           },
         );
       }
@@ -545,54 +553,63 @@ export const adminAnnouncement: Scenario = {
             );
             await resetAnnouncementPage();
             await waitUiMessage(existing.message);
-            const mark = session.mark();
-            await admin.clickWithdrawAnnouncement();
-            await admin.waitReasonModal("撤回当前公告");
-            const modal = await admin.reasonModalState("撤回当前公告");
-            const typedReason =
-              variant === "reason"
-                ? "withdraw typed reason " + randomUUID()
-                : variant === "success"
-                  ? "withdraw success reason"
+            const perform = async () => {
+              const mark = session.mark();
+              await admin.clickWithdrawAnnouncement();
+              await admin.waitReasonModal("撤回当前公告");
+              const modal = await admin.reasonModalState("撤回当前公告");
+              const typedReason =
+                variant === "reason"
+                  ? "withdraw typed reason " + randomUUID()
+                  : variant === "success"
+                    ? "withdraw success reason"
+                    : undefined;
+              if (typedReason !== undefined)
+                await admin.fillReason("撤回当前公告", typedReason);
+              const filled =
+                typedReason === undefined
+                  ? modal
+                  : await admin.reasonModalState("撤回当前公告");
+              await admin.confirmReason("撤回当前公告");
+              const request = await waitOne(
+                mark,
+                (item) => isWithdraw(item) && item.status !== undefined,
+                "withdraw response " + variant,
+              );
+              const toast = await admin.visible("公告已撤回。");
+              await admin.waitReasonModalGone("撤回当前公告");
+              await admin.visible("当前没有公告");
+              const state = await getCurrent();
+              const audit =
+                variant === "reason"
+                  ? await auditForWithdrawReason(typedReason!)
                   : undefined;
-            if (typedReason !== undefined)
-              await admin.fillReason("撤回当前公告", typedReason);
-            const filled =
-              typedReason === undefined
-                ? modal
-                : await admin.reasonModalState("撤回当前公告");
-            await admin.confirmReason("撤回当前公告");
-            const request = await waitOne(
-              mark,
-              (item) => isWithdraw(item) && item.status !== undefined,
-              "withdraw response " + variant,
-            );
-            const toast = await admin.visible("公告已撤回。");
-            await admin.waitReasonModalGone("撤回当前公告");
-            await admin.visible("当前没有公告");
-            const state = await getCurrent();
-            const audit =
-              variant === "reason"
-                ? await auditForWithdrawReason(typedReason!)
-                : undefined;
-            await check(
-              "initiator-visible",
-              modal.visible &&
-                modal.title === "撤回当前公告" &&
-                (typedReason === undefined || filled.reason === typedReason) &&
-                toast &&
-                (await admin.isVisible("当前没有公告")),
-            );
-            await check(
-              "server-result",
-              request.status === 200 &&
-                request.bearer === "same" &&
-                state === null &&
-                (variant !== "reason" ||
-                  (audit !== undefined &&
-                    (audit.reason === typedReason ||
-                      audit.request?.reason === typedReason))),
-            );
+              await check(
+                "initiator-visible",
+                modal.visible &&
+                  modal.title === "撤回当前公告" &&
+                  (typedReason === undefined ||
+                    filled.reason === typedReason) &&
+                  toast &&
+                  (await admin.isVisible("当前没有公告")),
+              );
+              await check(
+                "server-result",
+                request.status === 200 &&
+                  request.bearer === "same" &&
+                  state === null &&
+                  (variant !== "reason" ||
+                    (audit !== undefined &&
+                      (audit.reason === typedReason ||
+                        audit.request?.reason === typedReason))),
+              );
+              return request;
+            };
+            if (variant === "success")
+              await race(existing.id, perform, () =>
+                admin.isVisible("当前没有公告"),
+              );
+            else await perform();
           },
         );
       }
@@ -798,15 +815,13 @@ export const adminAnnouncement: Scenario = {
           )
           .map((item) => item.operationKey),
       );
-      void lastPublishedId;
-      void pollChangeId;
     } finally {
       await ops.save();
       await output.json("admin", {
         requests: session.requests,
         tokenCaptured: session.token.length > 0,
       });
-      await output.json("server", { events: await service.collectEvents() });
+      await service.saveEvents();
       if (!session.page.isClosed()) await output.capture(session.page, "admin");
     }
   },

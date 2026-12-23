@@ -764,7 +764,7 @@ export const adminRooms: Scenario = {
         })),
         expiredRoom: seeded.expired.code,
       });
-      await output.json("server", { events: await service.collectEvents() });
+      await service.saveEvents();
       if (!session.page.isClosed()) await output.capture(session.page, "admin");
     }
   },

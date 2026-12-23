@@ -1,3 +1,4 @@
+import { isRoomState } from "@bili-syncplay/protocol";
 import { until } from "../../../bench/spike/runtime.mjs";
 import type {
   AuditLogListResult,
@@ -5,6 +6,7 @@ import type {
   RoomDetail,
   RoomListResult,
   RoomSummary,
+  RuntimeEventRecord,
 } from "../../admin-ui/src/api/types.js";
 import type { prepareAdminServer } from "./admin-server.js";
 import { connectSeed, type SeedClient, type SeedIdentity } from "./seed.js";
@@ -59,19 +61,55 @@ function isRecord(value: unknown): value is UnknownRecord {
 function isNullableString(value: unknown): value is string | null {
   return value === null || typeof value === "string";
 }
+const optionalString = (value: unknown) =>
+  value === undefined || typeof value === "string";
+const count = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+function hasPagination(value: unknown): value is UnknownRecord {
+  return (
+    isRecord(value) &&
+    count(value.page) &&
+    value.page > 0 &&
+    count(value.pageSize) &&
+    value.pageSize > 0
+  );
+}
+function isEvent(value: unknown): value is RuntimeEventRecord {
+  return (
+    isRecord(value) &&
+    optionalString(value.instanceId) &&
+    typeof value.id === "string" &&
+    typeof value.timestamp === "string" &&
+    typeof value.event === "string" &&
+    isNullableString(value.roomCode) &&
+    isNullableString(value.sessionId) &&
+    isNullableString(value.remoteAddress) &&
+    isNullableString(value.origin) &&
+    isNullableString(value.result) &&
+    isRecord(value.details)
+  );
+}
 export function isRoomSummary(value: unknown): value is RoomSummary {
   return (
     isRecord(value) &&
-    typeof value.roomCode === "string" &&
-    typeof value.createdAt === "number" &&
-    typeof value.lastActiveAt === "number" &&
-    typeof value.memberCount === "number" &&
+    optionalString(value.instanceId) &&
+    Array.isArray(value.instanceIds) &&
+    value.instanceIds.every((id) => typeof id === "string") &&
+    Number.isFinite(value.createdAt) &&
+    Number.isFinite(value.lastActiveAt) &&
+    count(value.memberCount) &&
     typeof value.isActive === "boolean" &&
-    (value.expiresAt === null || typeof value.expiresAt === "number") &&
+    (value.expiresAt === null || Number.isFinite(value.expiresAt)) &&
     isNullableString(value.ownerDisplayName) &&
     (value.ownerMemberId === null || typeof value.ownerMemberId === "string") &&
-    (value.sharedVideo === null || isRecord(value.sharedVideo)) &&
-    (value.playback === null || isRecord(value.playback))
+    // The server can assign a 36-character UUID to the sharer. The client
+    // submission guard has a tighter limit. Admin members are checked separately.
+    isRoomState({
+      roomCode: value.roomCode,
+      sharedVideo: value.sharedVideo,
+      playback: value.playback,
+      members: [],
+    })
   );
 }
 export function isRoomListResult(value: unknown): value is RoomListResult {
@@ -79,15 +117,14 @@ export function isRoomListResult(value: unknown): value is RoomListResult {
     isRecord(value) &&
     Array.isArray(value.items) &&
     value.items.every(isRoomSummary) &&
-    isRecord(value.pagination) &&
-    typeof value.pagination.page === "number" &&
-    typeof value.pagination.pageSize === "number" &&
-    typeof value.pagination.total === "number"
+    hasPagination(value.pagination) &&
+    count(value.pagination.total)
   );
 }
 export function isRoomDetail(value: unknown): value is RoomDetail {
   return (
     isRecord(value) &&
+    optionalString(value.instanceId) &&
     isRoomSummary(value.room) &&
     Array.isArray(value.members) &&
     value.members.every(
@@ -95,28 +132,23 @@ export function isRoomDetail(value: unknown): value is RoomDetail {
         isRecord(member) &&
         typeof member.sessionId === "string" &&
         typeof member.memberId === "string" &&
-        typeof member.displayName === "string",
+        typeof member.displayName === "string" &&
+        optionalString(member.instanceId) &&
+        Number.isFinite(member.joinedAt) &&
+        isNullableString(member.remoteAddress) &&
+        isNullableString(member.origin),
     ) &&
-    Array.isArray(value.recentEvents)
+    Array.isArray(value.recentEvents) &&
+    value.recentEvents.every(isEvent)
   );
 }
 export function isEventListResult(value: unknown): value is EventListResult {
   return (
     isRecord(value) &&
-    typeof value.total === "number" &&
+    hasPagination(value.pagination) &&
+    count(value.total) &&
     Array.isArray(value.items) &&
-    value.items.every(
-      (item) =>
-        isRecord(item) &&
-        typeof item.id === "string" &&
-        typeof item.event === "string" &&
-        isNullableString(item.roomCode) &&
-        isNullableString(item.sessionId) &&
-        isNullableString(item.remoteAddress) &&
-        isNullableString(item.origin) &&
-        isNullableString(item.result) &&
-        isRecord(item.details),
-    )
+    value.items.every(isEvent)
   );
 }
 export function isAuditLogListResult(
@@ -124,21 +156,39 @@ export function isAuditLogListResult(
 ): value is AuditLogListResult {
   return (
     isRecord(value) &&
-    typeof value.total === "number" &&
+    hasPagination(value.pagination) &&
+    count(value.total) &&
     Array.isArray(value.items) &&
     value.items.every(
       (item) =>
         isRecord(item) &&
         typeof item.id === "string" &&
         typeof item.action === "string" &&
-        typeof item.targetType === "string" &&
+        ["room", "session", "member", "config", "block", "announcement"].some(
+          (t) => t === item.targetType,
+        ) &&
         typeof item.targetId === "string" &&
         typeof item.timestamp === "string" &&
-        typeof item.result === "string" &&
+        ["ok", "rejected", "error"].some((t) => t === item.result) &&
         isRecord(item.actor) &&
         typeof item.actor.adminId === "string" &&
         typeof item.actor.username === "string" &&
-        typeof item.actor.role === "string" &&
+        (item.actor.role === "viewer" ||
+          item.actor.role === "operator" ||
+          item.actor.role === "admin") &&
+        [
+          item.instanceId,
+          item.targetInstanceId,
+          item.executorInstanceId,
+          item.commandRequestId,
+          item.commandCode,
+        ].every(optionalString) &&
+        (item.commandStatus === undefined ||
+          ["ok", "not_found", "stale_target", "error"].some(
+            (t) => t === item.commandStatus,
+          )) &&
+        (item.commandConfirmation === undefined ||
+          item.commandConfirmation === "unconfirmed") &&
         isRecord(item.request) &&
         (item.reason === undefined || typeof item.reason === "string"),
     )

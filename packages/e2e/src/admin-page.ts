@@ -667,6 +667,24 @@ export class AdminPage {
       .first()
       .innerText();
   }
+  async announcementTimeMatches(
+    label: "计划时间" | "到期时间",
+    value: number | null,
+  ) {
+    const row = this.page
+      .locator(".ant-descriptions-row")
+      .filter({ has: this.page.getByText(label, { exact: true }) });
+    if (value === null) return (await row.count()) === 0;
+    const cell = row.locator(".ant-descriptions-item-content");
+    const expected = await this.page.evaluate(
+      (ms) => new Date(ms).toLocaleString("zh-CN", { hour12: false }),
+      value,
+    );
+    return (
+      (await cell.isVisible()) &&
+      (await cell.innerText()).trim().startsWith(expected)
+    );
+  }
   async fillAnnouncementMessage(message: string) {
     const input = this.page.locator("textarea").first();
     await input.fill(message);

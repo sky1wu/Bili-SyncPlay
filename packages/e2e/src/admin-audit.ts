@@ -568,7 +568,7 @@ export const adminAudit: Scenario = {
         tokenCaptured: session.token.length > 0,
         auditSeed: { targetId, records: 26 },
       });
-      await output.json("server", { events: await service.collectEvents() });
+      await service.saveEvents();
       if (!session.page.isClosed()) await output.capture(session.page, "admin");
     }
   },

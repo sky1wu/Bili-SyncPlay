@@ -551,12 +551,8 @@ export const adminGovernanceCancel: Scenario = {
         requests: session.requests,
         tokenCaptured: session.token.length > 0,
       });
-      await output.json("server", {
-        events: await lab.service.collectEvents(),
-      });
+      await lab.service.saveEvents();
       if (!session.page.isClosed()) await output.capture(session.page, "admin");
-      if (!lab.client.page.isClosed())
-        await output.capture(lab.client.page, "member-page");
     }
   },
 };

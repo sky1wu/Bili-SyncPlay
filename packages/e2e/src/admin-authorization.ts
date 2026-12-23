@@ -261,7 +261,7 @@ function roleScenario(role: AdminRole): Scenario {
           role,
           roomCode: identity.roomCode,
         });
-        await output.json("server", { events: await service.collectEvents() });
+        await service.saveEvents();
         if (!session.page.isClosed())
           await output.capture(session.page, "admin");
       }

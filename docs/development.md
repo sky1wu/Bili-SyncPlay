@@ -187,6 +187,10 @@ The full suite runs 14 scenarios sequentially and verifies 147 operation keys fo
 
 Admin-side fixed polling keeps the production 15-second interval. Announcement delivery scenarios shorten only the server's broadcast poll interval so the same production path is observable deterministically. `admin-governance-cancel`, `admin-governance-clients` and `announcement-clients` run real extension members through a loopback proxy; Node fixture clients only establish rooms, members and messages and never substitute for extension UI evidence. Inspect `admin.json`, `evidence.json`, `metadata.json` and masked screenshots under `.tmp/e2e-artifacts/<runId>/`; the server event list never stores raw payloads.
 
+Announcement tests hold an old query until a refresh, replacement or withdrawal completes. They wait for that exact response and verify the newer state throughout a stability window. Warning text must remain visible on fullscreen entry and exit. Each extension context has its own masked screenshot, including `member3-page-masked.png` for the late joiner.
+
+In `server.json`, `collection.status` reports `complete`, `partial` or `failed`. Incomplete reports include a page number and a sanitized reason. Only a complete report with an empty event list establishes that there were no events.
+
 ## Two-browser playback under network delay
 
 On Linux or WSL, install the project dependencies, then run `npm run bench:weak-network:setup` once from the repository root. This installs Playwright Core in `bench/node_modules` and prepares Chromium and FFmpeg. Set `FFMPEG_PATH` to use a system FFmpeg.

@@ -1,3 +1,5 @@
+import { isEventListResult } from "./admin-fixtures.js";
+import type { RuntimeEventRecord } from "../../admin-ui/src/api/types.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import {
@@ -11,6 +13,37 @@ import type { AdminRole } from "../../../server/src/admin/types.js";
 import { dispose, listen } from "../../../bench/spike/runtime.mjs";
 import type { Diagnostics } from "./artifacts.js";
 import type { Run } from "./run.js";
+
+// Do not copy API errors, exception messages or unfiltered event details to disk.
+// A failed read can still leave useful evidence from earlier pages.
+export async function collectAdminEvents(
+  load: (page: number) => Promise<unknown>,
+) {
+  const events: Pick<
+    RuntimeEventRecord,
+    "event" | "timestamp" | "roomCode" | "result"
+  >[] = [];
+  const incomplete = (page: number, reason: string) => ({
+    events,
+    collection: { status: events.length ? "partial" : "failed", page, reason },
+  });
+  for (let page = 1; page <= 10; page++) {
+    let data: unknown;
+    try {
+      data = await load(page);
+    } catch {
+      return incomplete(page, "request-failed");
+    }
+    if (!isEventListResult(data) || data.pagination.page !== page)
+      return incomplete(page, "invalid-response");
+    for (const { event, timestamp, roomCode, result } of data.items)
+      events.push({ event, timestamp, roomCode, result });
+    if (events.length >= data.total)
+      return { events, collection: { status: "complete", page } };
+    if (!data.items.length) return incomplete(page, "empty-page");
+  }
+  return incomplete(10, "page-limit");
+}
 
 type Disposer = () => void | Promise<void>;
 
@@ -196,49 +229,18 @@ export async function prepareAdminServer(
      * Reads the server's structured event store through the public admin API
      * and returns only allowlisted, non-sensitive fields for artifacts.
      */
-    async collectEvents() {
-      if (!service.httpUrl) return [];
-      try {
-        const token = await service.apiLogin();
-        const collected: Array<{
-          event: string;
-          timestamp: string;
-          roomCode: string | null;
-          result: string | null;
-        }> = [];
-        for (let page = 1; page <= 10; page++) {
-          const result = await service.api(
-            token,
-            "events?includeSystem=true&pageSize=100&page=" + page,
-          );
-          if (result.status !== 200 || !result.data) break;
-          const items = result.data.items;
-          const total = result.data.total;
-          if (!Array.isArray(items)) break;
-          for (const item of items) {
-            if (typeof item !== "object" || item === null) continue;
-            const record = item as Record<string, unknown>;
-            if (typeof record.event !== "string") continue;
-            collected.push({
-              event: record.event,
-              timestamp:
-                typeof record.timestamp === "string" ? record.timestamp : "",
-              roomCode:
-                typeof record.roomCode === "string" ? record.roomCode : null,
-              result: typeof record.result === "string" ? record.result : null,
-            });
-          }
-          if (
-            typeof total !== "number" ||
-            items.length === 0 ||
-            collected.length >= total
-          )
-            break;
-        }
-        return collected;
-      } catch {
-        return [];
-      }
+    async saveEvents() {
+      let token: string | undefined;
+      const report = await collectAdminEvents(async (page) => {
+        token ??= await service.apiLogin();
+        const result = await service.api(
+          token,
+          "events?includeSystem=true&pageSize=100&page=" + page,
+        );
+        if (result.status !== 200) throw Error("Event collection failed");
+        return result.data;
+      });
+      await output.json("server", report);
     },
     get unexpectedRequests() {
       return sinkRequests;

@@ -28,14 +28,25 @@ export async function createAdminExtensionLab(
     ...options,
   });
   const build = await buildExtension(run, "chrome", service.bootstrap);
-  const client = await browserClient(
-    run,
-    build,
-    service.bootstrap,
-    undefined,
-    "member",
-    output,
-  );
+  let memberCount = 0;
+  async function launchMember() {
+    const member = await browserClient(
+      run,
+      build,
+      service.bootstrap,
+      undefined,
+      "member",
+      output,
+    );
+    const index = ++memberCount;
+    const label = index === 1 ? "member-page" : "member" + index + "-page";
+    // Register before any setup or popup can fail, while the profile is live.
+    run.defer(async () => {
+      if (!member.page.isClosed()) await output.capture(member.page, label);
+    });
+    return member;
+  }
+  const client = await launchMember();
   metadata.browser = client.context.browser()?.version();
   metadata.extensionId = client.origin.slice("chrome-extension://".length);
   metadata.extensionOrigin = client.origin;
@@ -114,14 +125,7 @@ export async function createAdminExtensionLab(
   }
 
   async function addClient() {
-    const extra = await browserClient(
-      run,
-      build,
-      service.bootstrap,
-      undefined,
-      "member",
-      output,
-    );
+    const extra = await launchMember();
     const popup = await extra.open(service.bootstrap);
     await popup.configure(network.url);
     await popup.close();

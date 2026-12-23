@@ -194,6 +194,10 @@ npm run test:e2e:browser:admin -- --scenario admin-announcement
 
 管理端固定轮询保持生产配置的 15 秒间隔；公告接收场景仅缩短服务端向扩展广播的轮询间隔，以便稳定观察同一生产路径。`admin-governance-cancel`、`admin-governance-clients` 与 `announcement-clients` 通过回环代理运行真实扩展成员，Node 夹具客户端只负责建立房间、成员和消息，不代替扩展 UI 证据。查看 `.tmp/e2e-artifacts/<runId>/` 下的 `admin.json`、`evidence.json`、`metadata.json` 和遮罩截图；服务端事件数组不记录原始载荷。
 
+公告场景会暂缓旧查询，分别在刷新、替换、撤回完成后再交付原响应，并验证页面在稳定窗口内保留新状态。全屏进退均检查警告正文是否可见。每个扩展上下文有独立的遮罩截图，晚加入客户端对应 `member3-page-masked.png`。
+
+`server.json` 中的 `collection.status` 区分采集完整（`complete`）、仅部分页可用（`partial`）和采集失败（`failed`）。后两种状态记录页码和脱敏原因。只有采集完整时，空数组才能证明没有事件。
+
 ## 双端弱网测试
 
 在 Linux 或 WSL 的项目根目录运行。先安装项目依赖，再执行一次 `npm run bench:weak-network:setup`，它将 Playwright Core 安装到 `bench/node_modules`，并准备 Chromium 和 FFmpeg。使用系统 FFmpeg 时可指定 `FFMPEG_PATH`。
