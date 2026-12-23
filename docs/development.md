@@ -191,6 +191,21 @@ Announcement tests hold an old query until a refresh, replacement or withdrawal 
 
 In `server.json`, `collection.status` reports `complete`, `partial` or `failed`. Incomplete reports include a page number and a sanitized reason. Only a complete report with an empty event list establishes that there were no events.
 
+## M5 full browser check
+
+Run from the repository root on Linux or WSL with the M0–M2 prerequisites. The command builds the protocol and admin UI once. Managed mode needs Redis 7.x and its CLI.
+
+```bash
+npm run test:e2e:browser
+```
+
+- With `REDIS_URL` unset, each persistent scenario starts its own temporary Redis instance. For external mode set `REDIS_URL` to a dedicated Redis 7 test instance. Connection and cleanup failures fail the check. Each scenario removes only its own `bsp:e2e:<runId>:` keys.
+- `npm run test:e2e` runs the Node server suite only. The full browser command takes no filters. Two smoke scenarios run first. Admin scenarios then run alongside the extension lane, which runs pages followed by resilience. Use the M2–M4 domain commands for individual scenarios.
+- Look in `.tmp/e2e-artifacts/<suiteId>/` for `summary.md`, `traceability.json` and one subdirectory per scenario run. The check requires 53 scenarios, 94 P0 keys and 218 P1 keys. It retains separate execution groups for repeated operations. Review the requirements §5.1 table, catalog and tests before updating the contract fingerprint in `suite-coverage.ts`.
+- The trace records observed page families and lists the `memory-restart` control under REQ-F033 without counting it as successful recovery. On failure, `complete: false` preserves earlier verified groups for diagnosis. Check the summary for missing diagnostics or scan failures. The job rejects scenario files if the runtime directory remains.
+- The GitHub `browser-e2e` job has its own pinned Redis service, independent of `redis-integration`. Only explicitly recognized documentation changes can skip the matrix. The authoritative requirements file always runs it. The upload step rechecks the manifest, digests and sensitive data. It includes reports and metadata on success and verified diagnostics on failure. Cleanup targets only that suite after upload.
+- Compare the full Actions job duration against the 10-minute target. The summary separately records active step time, CPU, peak process RSS and artifact size. The job stays non-required alongside `browser-e2e-smoke` pending 100 hosted runs and traceability sign-off.
+
 ## Two-browser playback under network delay
 
 On Linux or WSL, install the project dependencies, then run `npm run bench:weak-network:setup` once from the repository root. This installs Playwright Core in `bench/node_modules` and prepares Chromium and FFmpeg. Set `FFMPEG_PATH` to use a system FFmpeg.

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import type { RoomDetail } from "../../../server/src/admin/types.js";
 import { rejectionProbe } from "../../../bench/spike/media.mjs";
 import { sampleClip } from "../../../bench/spike/clip.mjs";
-import { until } from "../../../bench/spike/runtime.mjs";
+import { bounded, until } from "../../../bench/spike/runtime.mjs";
 import { catalog } from "./catalog.js";
 import { buildExtension } from "./build.js";
 import { prepareServer } from "./server.js";
@@ -12,6 +12,12 @@ import { converge, players } from "./playback.js";
 import { matchesRoom, timing, type Frame, type Pair } from "./oracles.js";
 import type { Scenario } from "./runner.js";
 import { operations } from "./operations.js";
+
+async function captureBoth(first: Promise<void>, second: Promise<void>) {
+  const results = await Promise.allSettled([first, second]);
+  for (const result of results)
+    if (result.status === "rejected") throw result.reason;
+}
 
 const video = videos[0];
 const controls = [
@@ -343,10 +349,49 @@ export function smoke(id: "journey" | "late-join" | "audible"): Scenario {
       } finally {
         release?.();
         await save();
+        // Before sharing, the member can still be on its initial empty tab.
+        // Record absence explicitly instead of inventing a second player.
+        const snapshot = async (page: typeof owner.page) =>
+          bounded(
+            page.evaluate(() => {
+              const v = document.querySelector("video");
+              const at = performance.now();
+              if (!v) return { at, media: false };
+              return {
+                at,
+                media: true,
+                url: location.origin + location.pathname,
+                time: v.currentTime,
+                rate: v.playbackRate,
+                paused: v.paused,
+                ready: v.readyState,
+                seeking: v.seeking,
+                muted: v.muted,
+              };
+            }),
+            "early media sample",
+            3000,
+          ).catch(() => ({ unavailable: true }));
+        if (!samples.length) {
+          const start = performance.now();
+          const [left, right] = await Promise.all([
+            snapshot(owner.page),
+            snapshot(member.page),
+          ]);
+          const duration = performance.now() - start;
+          observations.beforeShare = {
+            at: start + duration / 2,
+            duration,
+            owner: left,
+            member: right,
+          };
+        }
         await output.json("playback", { samples, frames, observations });
         await output.json("server", server.events);
-        await output.capture(owner.page, "owner");
-        await output.capture(member.page, "member");
+        await captureBoth(
+          output.capture(owner.page, "owner"),
+          output.capture(member.page, "member"),
+        );
       }
     },
   };

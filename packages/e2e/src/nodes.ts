@@ -89,7 +89,10 @@ export async function cluster(l: Lab, mode: "memory" | "redis" | "pair") {
     mode === "memory"
       ? undefined
       : await redisRuntime(l.run, process.env.REDIS_URL);
-  if (store) l.output.register(store.url);
+  if (store) {
+    l.output.register(store.url);
+    l.metadata.redis = store.mode;
+  }
   const a = await node(l, "primary", store);
   const b = mode === "pair" ? await node(l, "secondary", store) : a;
   l.links.owner.backend = a.url;

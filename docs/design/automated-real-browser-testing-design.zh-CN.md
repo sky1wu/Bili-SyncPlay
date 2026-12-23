@@ -1,8 +1,8 @@
 # 自动化实机测试：技术设计
 
-**M3 已合入；M4 管理后台 E2E 已实现，待评审。** 运行指南见[弹窗和导航](../development.zh-CN.md#m3-弹窗页面和导航)、[播放和故障恢复](../development.zh-CN.md#m3-播放与故障恢复)与[管理后台与公告](../development.zh-CN.md#m4-管理后台与公告)。
+**M4 已合入，M5 首批接入非必需的完整浏览器检查。** 参见[运行指南](../development.zh-CN.md#m5-完整浏览器检查)。
 
-**基线为 `240dafd`（#342）。** 工作区已接入基础设施自测、双端冒烟测试、页面/播放/故障恢复场景以及管理后台与公告场景。完整门禁在 M5 实施。
+**基线为 `14b5cfb`（#343）。** 首批保留阶段性冒烟，尚未进行托管 100 轮验证或变更分支保护。
 
 相关文档：
 
@@ -458,11 +458,11 @@ Ownership  = none | owner | peer
 - `docs/design/automated-real-browser-testing-requirements.zh-CN.md` 承载第 5.1 节权威操作/策略映射，不属于可跳过的纯文档：该文件有改动时必须运行完整 `browser-e2e` 和规格—catalog 漂移检查。其他文档/翻译是否跳过由经过表驱动测试的路径分类器决定，未知路径默认运行。
 - M1 先落地追踪基础设施：把需求规格第 5.1 节展开为机器可读 operation catalog；每项包含唯一 `operationKey`、所属 `requirementId`、priority、与权威表一致的独立 `assertionPolicy`、非空 `requiredAssertionKeys`、断言键到类别的固定映射和 `requiredAssertionCategories`。策略表达式必须让每个展开键恰好匹配一次；校验器不能从断言类别反推操作是否跨端。证据类别拆为发起端用户可见、真实接收端结果、服务端结果和稳定窗口；`local-stable` 必须包含发起端可见结果和稳定窗口，`server-observed-visible` 必须包含重启后的发起端可见结果、服务端结果和稳定窗口，`peer-sync` 必须包含真实接收端结果及另外一类，`peer-sync-strict` 必须同时包含发起端、真实接收端和稳定窗口，`server-result` 不得补 `peer-result` 的缺口。共享 helper 在每个 catalog 操作实例开始时分配本次尝试内唯一的 `operationExecutionId`，覆盖真实用户动作、自动加载/刷新、生命周期事件和 runner 驱动的后台终止、浏览器退出、reaper 等非手势操作；每条运行证据携带 `runId`、`scenarioId`、`attemptId`、`operationExecutionId`、本次尝试内唯一的 `evidenceId`、完全展开的 `operationKey`、`assertionKey`、requirement ID、断言类别、结果和时间。门禁以 `(runId, scenarioId, attemptId, operationExecutionId, operationKey)` 为执行组，对组内实际通过证据分别计算必需断言键和必要类别集合差，并校验证据类别等于 catalog 中该断言键的类别；只有至少一个执行组同时满足该操作的全部要求才计覆盖，不能跨执行组、场景或重试求并集。catalog 内重复键、把同一 `operationExecutionId` 分配给两个不同的 catalog 操作实例、同一次尝试内重复 `evidenceId`、未知键、花括号/通配键、策略或类别错配、空测试、未执行断言及只声明 ID 的场景都失败。不同场景或尝试可各自完整核验同一操作：报告保留全部执行组；首次失败或 skip 仍由测试运行器独立使 job 失败，不能被后续完整执行组覆盖。
 
-根命令按阶段开放。第一条已可运行，第二条等待 E2E-501。
+以下两条根命令分别运行冒烟和完整矩阵。
 
 ```bash
 npm run test:e2e:browser:smoke
-# npm run test:e2e:browser  # M5
+npm run test:e2e:browser
 ```
 
 ### 7.2 受保护 Windows runner

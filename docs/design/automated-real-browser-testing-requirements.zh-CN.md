@@ -1,6 +1,6 @@
 # 自动化实机测试：需求规格
 
-**M3 首批已合入，第二批待评审。** 运行指南见[弹窗和导航](../development.zh-CN.md#m3-弹窗页面和导航)与[播放和故障恢复](../development.zh-CN.md#m3-播放与故障恢复)。
+**M4 已合入，M5 首批接入非必需的完整浏览器检查。** 参见[运行指南](../development.zh-CN.md#m5-完整浏览器检查)。
 
 **基线：`7e43f0f`（#335）。** 本文描述目标测试能力，不表示当前仓库已经具备这些能力。实现前后都应对照当前源码、浏览器支持范围和 CI 配置复核本文中的路径与命令。
 
@@ -21,8 +21,10 @@
 - `npm run bench:browser-spike` 执行隔离的 Chromium 可行性验证，见[实测范围](./automated-real-browser-testing-design.zh-CN.md#m0-验证结果)。
 - `npm run test:e2e:infra` 校验基础设施与 `room.create` 的实际执行证据。312 个操作键是目录总数。M2 两个场景合计核验 11 个不同的操作键。
 - `npm run test:e2e:browser:pages` 运行弹窗、九类页面与导航场景。105 个键与 M2 有交集，跨套件汇总时须按操作键去重。
-- `npm run test:e2e:browser:resilience` 运行双向控制、弱网、并发、重连和双节点故障场景。58 个键中有 4 个与 M2 重叠。三套合计 165 个不同操作键，完整 CI 门禁尚未启用。
-- GitHub Actions 的 `verify` 构建 Chrome/Edge 与 Firefox 目标。实际加载 Chromium 扩展由独立的 `browser-e2e-smoke` 和 `browser-spike` 任务负责。
+- `npm run test:e2e:browser:resilience` 运行双向控制、弱网、并发、重连和双节点故障场景。58 个键中有 4 个与 M2 重叠。前三套合计 165 个不同操作键。
+- `npm run test:e2e:browser:admin` 验证另外 147 个管理端与公告操作键。
+- `npm run test:e2e:browser` 统一运行四套场景并按本次执行组核验完整目录。
+- GitHub Actions 的 `verify` 构建 Chrome/Edge 与 Firefox 目标。实际加载 Chromium 扩展的任务包括 `browser-e2e-smoke`、`browser-spike` 和非必需的 `browser-e2e`。
 
 本提案要让以下链路从真实用户入口跑通，并在接收端未收敛或产生反向回声时自动判失败。
 

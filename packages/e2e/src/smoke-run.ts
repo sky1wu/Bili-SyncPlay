@@ -2,19 +2,20 @@ import { appendFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { execute } from "./runner.js";
+import { suites } from "./suites.js";
 import { smoke } from "./smoke.js";
 
 const { values } = parseArgs({ options: { scenario: { type: "string" } } });
 const scenarios =
-  values.scenario === "audible"
-    ? [smoke("audible")]
-    : [smoke("journey"), smoke("late-join")];
+  values.scenario === "audible" ? [smoke("audible")] : suites.smoke;
 const approved: string[] = [];
 const started = performance.now(),
   usage = process.cpuUsage();
 try {
-  await execute(scenarios, values.scenario, (root, files) => {
-    for (const name of files) approved.push(join(root, name));
+  await execute(scenarios, values.scenario, {
+    verified: (root, files) => {
+      for (const name of files) approved.push(join(root, name));
+    },
   });
 } finally {
   const cpu = process.cpuUsage(usage);

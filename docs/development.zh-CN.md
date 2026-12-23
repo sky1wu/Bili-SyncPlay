@@ -198,6 +198,21 @@ npm run test:e2e:browser:admin -- --scenario admin-announcement
 
 `server.json` 中的 `collection.status` 区分采集完整（`complete`）、仅部分页可用（`partial`）和采集失败（`failed`）。后两种状态记录页码和脱敏原因。只有采集完整时，空数组才能证明没有事件。
 
+## M5 完整浏览器检查
+
+在仓库根使用 Linux 或 WSL，按 M0～M2 准备 Node、Chromium、FFmpeg、OpenSSL、NSS 工具和项目依赖。管理端与协议在测试前统一构建。默认模式需要 Redis 7.x 的服务和命令行工具。
+
+```bash
+npm run test:e2e:browser
+```
+
+- 未设置 `REDIS_URL` 时，需要持久化的场景各自启动临时 Redis。使用外部模式时，把 `REDIS_URL` 指向专用的 Redis 7 测试实例。连接或清理失败会使检查失败。只清理各场景自己的 `bsp:e2e:<runId>:` 前缀。
+- `npm run test:e2e` 只跑 Node 服务端。完整浏览器入口不接受筛选，先跑两个冒烟场景，再并行运行管理端及扩展两组。扩展组按顺序跑页面和故障恢复。定位单个场景继续使用 M2～M4 的分域命令。
+- 查看 `.tmp/e2e-artifacts/<suiteId>/summary.md` 和 `traceability.json`。每个场景的独立子目录记录实际执行证据。汇总保留重复覆盖同一操作的完整执行组，强制检查 53 个场景、94 个 P0 和 218 个 P1 键。修改操作或断言合同时，先审查需求 §5.1、目录和单测的差异，再核对 `suite-coverage.ts` 的指纹。
+- 追踪报告记录实际访问的页面类型。内存重启对照 `memory-restart` 归属 REQ-F033，不计入恢复成功。失败报告以 `complete: false` 标记，保留此前通过核验的执行组。诊断缺失或扫描失败时查看摘要。运行目录仍存在时禁止上传该场景的文件。
+- GitHub 的 `browser-e2e` 作业使用自己的固定版本 Redis 服务，独立于 `redis-integration`。只有明确允许的文档改动才跳过，权威需求表变动仍跑全套。上传前校验本次清单、文件摘要与敏感信息。成功时上传汇总与元数据，失败时增加通过扫描的诊断。上传步骤结束后只清理对应套件目录。
+- 当前作业以 10 分钟为完整检查目标。查看 Actions 作业的实际起止时间，步骤摘要另列执行时间、CPU、峰值进程内存和产物大小。100 轮托管稳定性验证和追踪验收完成前，保持非必需检查，并保留 `browser-e2e-smoke`。
+
 ## 双端弱网测试
 
 在 Linux 或 WSL 的项目根目录运行。先安装项目依赖，再执行一次 `npm run bench:weak-network:setup`，它将 Playwright Core 安装到 `bench/node_modules`，并准备 Chromium 和 FFmpeg。使用系统 FFmpeg 时可指定 `FFMPEG_PATH`。
