@@ -57,7 +57,19 @@ export async function connectSeed(
   const send = (message: unknown) => socket.send(JSON.stringify(message));
   async function waitFor(type: string, timeout = 5000) {
     return until(
-      () => messages.find((message) => message.type === type),
+      () => {
+        const error = messages.find((message) => message.type === "error");
+        if (error)
+          throw Error(
+            "seed " +
+              type +
+              " failed: " +
+              error.payload?.code +
+              " " +
+              error.payload?.message,
+          );
+        return messages.find((message) => message.type === type);
+      },
       "seed " + type,
       timeout,
     );
@@ -92,8 +104,21 @@ export async function connectSeed(
         },
       });
       const message = await until(
-        () =>
-          messages.slice(before).find((entry) => entry.type === "room:joined"),
+        () => {
+          const error = messages
+            .slice(before)
+            .find((entry) => entry.type === "error");
+          if (error)
+            throw Error(
+              "seed room:joined failed: " +
+                error.payload?.code +
+                " " +
+                error.payload?.message,
+            );
+          return messages
+            .slice(before)
+            .find((entry) => entry.type === "room:joined");
+        },
         "seed room:joined",
         5000,
       );

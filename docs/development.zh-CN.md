@@ -165,6 +165,35 @@ npm run test:e2e:browser:resilience -- --scenario hold
 
 场景只访问本地服务。每个浏览器的代理独立转发 HTTP 预检和 WebSocket 数据。缓冲夹具触发媒体事件，`superseded` 暂缓真实建页调用的返回，`resync` 和 `reaper` 仅在隔离的服务子进程内拒绝首次目标发布。按运行 ID 查看 `.tmp/e2e-artifacts/` 下的 `server.json`（消息类型中的冒号记作斜杠）、`playback.json` 和 `evidence.json`。内存重启对照不计入恢复成功。
 
+## M4 管理后台与公告
+
+沿用 M2 的 Chromium 与 Linux/WSL 环境；`announcement-clients` 需要 FFmpeg（VP8/Opus）。命令会自动构建 protocol 与 admin-ui，然后从真实构建的管理页和真实扩展取证，无需线上 B 站、管理员账号或 Redis。
+
+```bash
+npm run test:e2e:browser:admin
+npm run test:e2e:browser:admin -- --scenario admin-auth
+npm run test:e2e:browser:admin -- --scenario admin-announcement
+```
+
+全套串行执行 14 个场景，按需求表独立核验 F040～F045 的 147 个操作键。单选场景只检查本场景证据，最后比较操作集合。`admin-*` 场景使用隔离的管理员浏览器与内存管理员配置；密码、会话和令牌只在测试进程内存生成与比较，敏感场景不保留原始 trace/HAR/网络正文，产物只记录 `sameBearer=true` 等布尔结果，截图在采集时遮罩。
+
+| 场景                                                           | 验证内容                                                                                                                                                                                                                           |
+| -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `admin-auth`                                                   | 登录失败与成功、会话过期、退出、已有 token 的重载恢复：首次 `/api/admin/me` 返回 503 后只点击错误页的“重试”，核对新请求携带同一 bearer 且未重新登录                                                                                |
+| `admin-navigation`                                             | 从真实侧栏点击进入六个菜单，逐项核对 path、页头标题、唯一选中项与页面可见内容                                                                                                                                                      |
+| `admin-pages`                                                  | overview、config、announcement 的加载、手动刷新、错误重试，以及 overview 的自动刷新开关；overview 同时核对 overview 与 readyz 查询                                                                                                 |
+| `admin-rooms`                                                  | 房间列表加载/刷新/错误重试/自动刷新开关（详情抽屉保持打开并同时核对列表与详情查询）、keyword/status/include-expired 筛选、三种字段升降序（查询参数、排序指示与可区分行序）、分页与页大小、选择与取消选择、详情打开/关闭            |
+| `admin-events`                                                 | 运行事件的加载/刷新/错误重试/自动刷新开关、八种筛选、分页与页大小、事件详情 JSON 打开/关闭                                                                                                                                         |
+| `admin-audit`                                                  | 审计日志的加载/刷新/错误重试/自动刷新开关、六种筛选、分页与页大小、请求 JSON 打开/关闭                                                                                                                                             |
+| `admin-role-viewer`、`admin-role-operator`、`admin-role-admin` | 三种角色分别启动独立管理员服务：viewer 隐藏写入口且直接写接口被 403 拒绝；operator 与 admin 各自证明写入口可见并通过真实 UI 调用治理成功                                                                                           |
+| `admin-governance-single`                                      | 关闭房间、提前过期、清空共享视频、踢出成员、断开会话及批量关闭/批量过期的确认、原因、成功、部分失败与结果框关闭；原因写入审计日志由服务端记录核对                                                                                  |
+| `admin-governance-cancel`                                      | 七个单项/批量取消操作逐一从真实按钮取消、重开检查表单与提交状态重置，并跨稳定窗口证明无治理请求、房间与真实扩展客户端状态不变                                                                                                      |
+| `admin-governance-clients`                                     | 治理结果由真实扩展观察：关闭房间、清空视频、踢出成员、断开会话（清房、停止重连、专用错误）、批量关闭，以及提前过期/批量过期后离线客户端恢复连接观察到房间不存在                                                                    |
+| `admin-announcement`                                           | 公告页固定轮询发现另一管理会话的变更，发布/替换/撤回的确认、原因、成功与取消，通知/警告、带/不带计划时间、四种表单拒绝条件及无写入的稳定窗口                                                                                       |
+| `announcement-clients`                                         | 两个独立扩展与第三个晚加入扩展验证通知/警告（popup 与徽标、警告页内横幅并随真实全屏迁移）、替换、撤回、过期、晚加入；分别从 popup 和页内关闭，核对同客户端其他入口同步隐藏、同 ID 重入房不再出现、另一客户端不受影响、新 ID 仍显示 |
+
+管理端固定轮询保持生产配置的 15 秒间隔；公告接收场景仅缩短服务端向扩展广播的轮询间隔，以便稳定观察同一生产路径。`admin-governance-cancel`、`admin-governance-clients` 与 `announcement-clients` 通过回环代理运行真实扩展成员，Node 夹具客户端只负责建立房间、成员和消息，不代替扩展 UI 证据。查看 `.tmp/e2e-artifacts/<runId>/` 下的 `admin.json`、`evidence.json`、`metadata.json` 和遮罩截图；服务端事件数组不记录原始载荷。
+
 ## 双端弱网测试
 
 在 Linux 或 WSL 的项目根目录运行。先安装项目依赖，再执行一次 `npm run bench:weak-network:setup`，它将 Playwright Core 安装到 `bench/node_modules`，并准备 Chromium 和 FFmpeg。使用系统 FFmpeg 时可指定 `FFMPEG_PATH`。

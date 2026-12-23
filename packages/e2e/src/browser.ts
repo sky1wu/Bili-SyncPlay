@@ -123,6 +123,42 @@ export class PopupPage {
       "document.querySelector('#status-message').hidden",
     );
   }
+  async errorText(): Promise<string> {
+    return this.action().read(
+      "(()=>{const e=document.querySelector('#status-message');return e&&!e.hidden?e.textContent||'':''})()",
+    );
+  }
+  async announcement(): Promise<{
+    visible: boolean;
+    message: string;
+    meta: string;
+    warning: boolean;
+    info: boolean;
+  }> {
+    return this.action().read(`(()=>{
+      const banner=document.querySelector('#announcement-banner');
+      const message=document.querySelector('#announcement-message');
+      const meta=document.querySelector('#announcement-meta');
+      return {
+        visible: !!banner && !banner.hidden && banner.checkVisibility(),
+        message: message?.textContent ?? '',
+        meta: !!meta && !meta.hidden ? meta.textContent ?? '' : '',
+        warning: !!banner && banner.classList.contains('is-warning'),
+        info: !!banner && banner.classList.contains('is-info'),
+      };
+    })()`);
+  }
+  async dismissAnnouncement() {
+    await this.action().click("#announcement-dismiss");
+  }
+  async badgeText(): Promise<string> {
+    return this.action().read("chrome.action.getBadgeText({})");
+  }
+  async badgeColor(): Promise<string> {
+    return this.action().read(
+      "chrome.action.getBadgeBackgroundColor({}).then(c=>Array.isArray(c)?'#'+[c[0],c[1],c[2]].map(x=>Number(x).toString(16).padStart(2,'0')).join(''):String(c))",
+    );
+  }
   async retried(): Promise<boolean> {
     return this.action().read(
       "(document.querySelector('#debug-logs').textContent.match(/Reconnect scheduled/g)||[]).length>=2",

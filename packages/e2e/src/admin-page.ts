@@ -482,4 +482,237 @@ export class AdminPage {
         .innerText()
     ).trim();
   }
+  async roomsRow(code: string): Promise<Locator> {
+    const table = await this.roomsTable();
+    return table
+      .locator('.ant-table-tbody tr.ant-table-row[data-row-key="' + code + '"]')
+      .first();
+  }
+  async openRowGovernance(code: string, itemLabel: string) {
+    const row = await this.roomsRow(code);
+    await row
+      .locator("button.ant-btn")
+      .filter({ hasText: spaced("治理") })
+      .click();
+    const item = this.page
+      .locator(".ant-dropdown-menu-item")
+      .filter({ hasText: itemLabel })
+      .first();
+    await item.waitFor({ state: "visible" });
+    await item.click();
+  }
+  reasonModal(title: string): Locator {
+    return this.page.locator(".ant-modal").filter({ hasText: title }).first();
+  }
+  async waitReasonModal(title: string) {
+    const modal = this.reasonModal(title);
+    await modal.waitFor({ state: "visible" });
+    await until(
+      () =>
+        modal
+          .locator(".ant-modal-title")
+          .innerText()
+          .then((text) => text.trim() === title)
+          .catch(() => false),
+      "reason modal title " + title,
+    );
+    return modal;
+  }
+  async reasonModalState(title: string) {
+    const modal = this.reasonModal(title);
+    const visible = await modal.isVisible().catch(() => false);
+    if (!visible)
+      return {
+        visible: false,
+        title: "",
+        reason: "",
+        error: false,
+        loading: false,
+        disabled: false,
+      };
+    const confirm = modal
+      .locator(".ant-modal-footer button.ant-btn")
+      .filter({ hasText: spaced("确认执行") })
+      .first();
+    return {
+      visible: true,
+      title: (await modal.locator(".ant-modal-title").innerText()).trim(),
+      reason: await modal.locator("textarea").inputValue(),
+      error: (await modal.locator(".ant-alert").count()) > 0,
+      loading: (await confirm.getAttribute("class"))?.includes(
+        "ant-btn-loading",
+      )
+        ? true
+        : false,
+      disabled: await confirm.isDisabled(),
+    };
+  }
+  async fillReason(title: string, reason: string) {
+    const modal = await this.waitReasonModal(title);
+    const input = modal.locator("textarea");
+    await input.fill(reason);
+    await until(
+      async () => (await input.inputValue()) === reason,
+      "reason input",
+    );
+    await this.page.waitForTimeout(100);
+  }
+  async confirmReason(title: string) {
+    const modal = await this.waitReasonModal(title);
+    await modal
+      .locator(".ant-modal-footer button.ant-btn")
+      .filter({ hasText: spaced("确认执行") })
+      .click();
+  }
+  async cancelReason(title: string) {
+    const modal = await this.waitReasonModal(title);
+    await modal
+      .locator(".ant-modal-footer button.ant-btn")
+      .filter({ hasText: spaced("取消") })
+      .click();
+  }
+  async waitReasonModalGone(title: string) {
+    await until(
+      async () =>
+        !(await this.reasonModal(title)
+          .isVisible()
+          .catch(() => false)),
+      "reason modal closed " + title,
+    );
+    return true;
+  }
+  async closeBatchResult(title: string) {
+    await this.closeModal(title);
+  }
+  async clickRoomDetailFor(code: string) {
+    const row = await this.roomsRow(code);
+    await row
+      .locator("button.ant-btn")
+      .filter({ hasText: spaced("详情") })
+      .click();
+  }
+  async selectRoomRow(code: string) {
+    const row = await this.roomsRow(code);
+    await row.locator(".ant-checkbox-wrapper").click();
+  }
+  async drawerRow(sessionId: string): Promise<Locator> {
+    return this.page
+      .locator(
+        '.ant-drawer-body tr.ant-table-row[data-row-key="' + sessionId + '"]',
+      )
+      .first();
+  }
+  async batchButton(label: string) {
+    const card = this.page.locator(".rooms-filter-card");
+    await card
+      .locator("button.ant-btn")
+      .filter({ hasText: label })
+      .first()
+      .click();
+  }
+  async drawerTitleText() {
+    return (await this.page.locator(".ant-drawer-title").innerText()).trim();
+  }
+  async announcementText() {
+    return this.page
+      .locator(".ant-card")
+      .filter({ hasText: "当前公告" })
+      .first()
+      .innerText();
+  }
+  async fillAnnouncementMessage(message: string) {
+    const input = this.page.locator("textarea").first();
+    await input.fill(message);
+    await until(
+      async () => (await input.inputValue()) === message,
+      "announcement message input",
+    );
+    await this.page.waitForTimeout(100);
+  }
+  async selectAnnouncementLevel(level: "info" | "warning") {
+    await this.page
+      .locator(".ant-radio-wrapper")
+      .filter({ hasText: level === "warning" ? "警告" : "通知" })
+      .first()
+      .click();
+  }
+  async fillAnnouncementDate(kind: "scheduled" | "expires", value: string) {
+    const input = this.page
+      .locator(".ant-picker input")
+      .nth(kind === "scheduled" ? 0 : 1);
+    await input.click();
+    await input.fill(value);
+    // Tab commits the typed value without submitting the enclosing form.
+    await input.press("Tab");
+    await this.page.waitForTimeout(250);
+  }
+  async announcementDateValues() {
+    return this.page
+      .locator(".ant-picker input")
+      .evaluateAll((inputs) =>
+        inputs.map((input) => (input as HTMLInputElement).value),
+      );
+  }
+  async submitAnnouncementForm() {
+    await this.page
+      .locator("button.ant-btn-primary")
+      .filter({ hasText: /发布公告|发布并替换当前公告/ })
+      .first()
+      .click();
+  }
+  announcementConfirmModal(replace: boolean) {
+    return this.modalTitle(replace ? "替换当前公告？" : "发布公告？");
+  }
+  async announcementConfirmState(replace: boolean) {
+    const modal = this.announcementConfirmModal(replace);
+    const visible = await modal.isVisible().catch(() => false);
+    if (!visible)
+      return { visible: false, text: "", okText: "", cancelVisible: false };
+    const ok = modal
+      .locator("button.ant-btn")
+      .filter({ hasText: /确认发布|发布并替换/ })
+      .first();
+    const cancel = modal
+      .locator("button.ant-btn")
+      .filter({ hasText: spaced("取消") })
+      .first();
+    return {
+      visible: true,
+      text: await modal.innerText(),
+      okText: (await ok.innerText()).trim(),
+      cancelVisible: await cancel.isVisible(),
+    };
+  }
+  async confirmAnnouncement(replace: boolean) {
+    const modal = this.announcementConfirmModal(replace);
+    await modal
+      .locator("button.ant-btn")
+      .filter({ hasText: replace ? "发布并替换" : "确认发布" })
+      .click();
+  }
+  async cancelAnnouncement(replace: boolean) {
+    const modal = this.announcementConfirmModal(replace);
+    await modal
+      .locator("button.ant-btn")
+      .filter({ hasText: spaced("取消") })
+      .click();
+    await until(
+      async () => !(await modal.isVisible().catch(() => false)),
+      "announcement confirm cancelled",
+    );
+  }
+  async clickWithdrawAnnouncement() {
+    await this.page
+      .locator("button.ant-btn-dangerous")
+      .filter({ hasText: spaced("撤回") })
+      .first()
+      .click();
+  }
+  async validationErrors() {
+    return (
+      await this.page.locator(".ant-form-item-explain-error").allInnerTexts()
+    )
+      .map((text) => text.trim())
+      .filter(Boolean);
+  }
 }

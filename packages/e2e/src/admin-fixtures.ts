@@ -52,6 +52,7 @@ export type RoomItem = {
   isActive: boolean;
   expiresAt: number | null;
   ownerDisplayName: string | null;
+  sharedVideo: unknown | null;
 };
 
 export async function listRooms(
@@ -82,7 +83,11 @@ export async function roomDetail(
     detail: result.data as unknown as
       | {
           room: RoomItem;
-          members: Array<{ sessionId: string; displayName: string }>;
+          members: Array<{
+            sessionId: string;
+            memberId: string;
+            displayName: string;
+          }>;
           recentEvents: unknown[];
         }
       | undefined,
@@ -133,6 +138,8 @@ export async function auditList(
       targetType: string;
       targetId: string;
       result: string;
+      reason?: string;
+      request?: Record<string, unknown>;
     }>;
     total: number;
   };
