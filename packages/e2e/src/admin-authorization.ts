@@ -1,7 +1,7 @@
 import { until } from "../../../bench/spike/runtime.mjs";
 import { launchAdminSession, type AdminRequest } from "./admin-browser.js";
 import { SEED_SERVER_OPTIONS } from "./admin-fixtures.js";
-import { AdminPage } from "./admin-page.js";
+import { AdminPage, spaced } from "./admin-page.js";
 import { prepareAdminServer } from "./admin-server.js";
 import { catalog } from "./catalog.js";
 import { operations } from "./operations.js";
@@ -60,45 +60,60 @@ function roleScenario(role: AdminRole): Scenario {
         )
           .locator(".ant-table-tbody tr.ant-table-row .ant-checkbox-wrapper")
           .count();
-        if (role === "viewer") {
-          await operation(prefix + ".ui-visibility", async (check) => {
-            const governanceCount = await rowGovernance.count();
-            await admin.clickRoomDetail(0);
-            await admin.waitDrawer(true);
-            const drawer = admin.page.locator(".ant-drawer-body");
-            const drawerTitle = await admin.page
-              .locator(".ant-drawer-title")
-              .innerText();
-            await admin.visible("在线成员（1）");
-            const drawerButtons = await drawer
-              .locator("button.ant-btn")
-              .allInnerTexts();
-            const hiddenGovernance = [
-              "关闭房间",
-              "提前过期",
-              "清空共享视频",
-              "踢出",
-              "断开会话",
-            ].every(
-              (label) =>
-                !drawerButtons.some(
-                  (text) => text.replace(/\s+/g, "") === label,
-                ),
-            );
-            await admin.clickDrawerClose();
-            await admin.waitDrawer(false);
-            await admin.clickMenu("announcement");
-            await admin.waitNav("announcement");
-            const publishVisible = await admin.isVisible("发布公告");
-            const hidden =
-              governanceCount === 0 &&
-              rowCheckboxes === 0 &&
-              hiddenGovernance &&
-              drawerTitle === "房间 " + identity.roomCode &&
-              !publishVisible;
-            await check("initiator-visible", hidden);
-          });
+        await operation(prefix + ".ui-visibility", async (check) => {
+          const viewer = role === "viewer";
+          const account = await admin.page
+            .locator(".admin-layout__account")
+            .innerText();
+          const rowMatches = viewer
+            ? (await rowGovernance.count()) === 0 && rowCheckboxes === 0
+            : (await rowGovernance.first().isVisible()) && rowCheckboxes > 0;
 
+          await admin.clickRoomDetailFor(identity.roomCode);
+          await admin.waitDrawer(true);
+          const drawer = admin.page.locator(".ant-drawer-body");
+          // The drawer opens on a spinner. Wait for read-only content in every role.
+          await admin.visible("在线成员（1）");
+          await drawer
+            .locator("tr.ant-table-row")
+            .getByText("RoleOwner", { exact: true })
+            .waitFor({ state: "visible", timeout: 6000 });
+          const drawerTitle = await admin.drawerTitleText();
+          const controls = await Promise.all(
+            ["关闭房间", "提前过期", "清空共享视频", "踢出", "断开会话"].map(
+              async (label) => {
+                const button = drawer
+                  .locator("button.ant-btn")
+                  .filter({ hasText: new RegExp(`^${spaced(label).source}$`) });
+                return viewer
+                  ? (await button.count()) === 0
+                  : button.isVisible();
+              },
+            ),
+          );
+          await admin.clickDrawerClose();
+          await admin.waitDrawer(false);
+          await admin.clickMenu("announcement");
+          await admin.waitNav("announcement");
+          await admin.visible("当前没有公告");
+          const publishMatches = viewer
+            ? !(await admin.isVisible("发布公告"))
+            : await admin.page
+                .locator("button.ant-btn")
+                .filter({ hasText: /发布公告/ })
+                .isVisible();
+          await check(
+            "initiator-visible",
+            account.includes(service.username) &&
+              account.includes(role) &&
+              rowMatches &&
+              drawerTitle === "房间 " + identity.roomCode &&
+              controls.every(Boolean) &&
+              publishMatches,
+          );
+        });
+
+        if (role === "viewer") {
           await operation(prefix + ".server-rejection", async (check) => {
             await admin.clickMenu("rooms");
             await admin.waitNav("rooms");
@@ -140,48 +155,6 @@ function roleScenario(role: AdminRole): Scenario {
             );
           });
         } else {
-          await operation(prefix + ".ui-visibility", async (check) => {
-            const account = await admin.page
-              .locator(".admin-layout__account")
-              .innerText();
-            const rowHasGovernance =
-              (await rowGovernance.count()) > 0 &&
-              (await rowGovernance.first().isVisible());
-            await admin.clickRoomDetail(0);
-            await admin.waitDrawer(true);
-            const drawer = admin.page.locator(".ant-drawer-body");
-            const drawerButtons = (
-              await drawer.locator("button.ant-btn").allInnerTexts()
-            ).map((text) => text.replace(/\s+/g, ""));
-            const drawerWrites = [
-              "关闭房间",
-              "提前过期",
-              "清空共享视频",
-              "踢出",
-              "断开会话",
-            ].every((label) => drawerButtons.includes(label));
-            await admin.clickDrawerClose();
-            await admin.waitDrawer(false);
-            await admin.clickMenu("announcement");
-            await admin.waitNav("announcement");
-            const publishVisible =
-              (await admin.isVisible("发布公告")) &&
-              (await admin.page
-                .locator("button.ant-btn")
-                .filter({ hasText: /发布公告/ })
-                .first()
-                .isVisible());
-            await check(
-              "initiator-visible",
-              account.includes(service.username) &&
-                account.includes(role) &&
-                rowCheckboxes > 0 &&
-                rowHasGovernance &&
-                drawerWrites &&
-                publishVisible,
-            );
-          });
-
           await operation(prefix + ".server-success", async (check) => {
             await admin.clickMenu("rooms");
             await admin.waitNav("rooms");

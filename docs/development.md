@@ -206,6 +206,16 @@ npm run test:e2e:browser
 - The GitHub `browser-e2e` job has its own pinned Redis service, independent of `redis-integration`. Only explicitly recognized documentation changes can skip the matrix. The authoritative requirements file always runs it. The upload step rechecks the manifest, digests and sensitive data. It includes reports and metadata on success and verified diagnostics on failure. Cleanup targets only that suite after upload.
 - Compare the full Actions job duration against the 10-minute target. The summary separately records active step time, CPU, peak process RSS and artifact size. The job stays non-required alongside `browser-e2e-smoke` pending 100 hosted runs and traceability sign-off.
 
+### Browser stability runs
+
+Manually dispatch **Browser E2E soak** in Actions. The default is a two-round pilot. Obtain explicit maintainer confirmation before selecting 100 rounds. To pilot the workflow before it lands, a same-repository PR that changes `.github/workflows/browser-e2e-soak.yml` can include `<!-- browser-e2e:pilot -->` in its opening description. This runs two rounds on opening only. The ordinary PR check runs separately.
+
+Each round calls `browser-e2e.yml` with its own runner and Redis service. Up to four rounds run concurrently. All scenarios run regardless of changed paths. A final read-only check rejects leftover test keys. Only the first attempt counts. Start a separate batch for a new measurement.
+
+Read `soak.md` and `soak.json` in the `browser-soak-report` artifact. The 600-second budget uses each GitHub job's start and end timestamps, including setup, upload and cleanup. CPU and peak process RSS refer to the matrix command. Verified bytes exclude the metrics file itself. Each round rechecks the operation evidence, Redis restart, two-node cleanup, admin scenarios and the memory control. Missing jobs and missing evidence count as failures.
+
+A pilot cannot qualify the check for branch protection. Investigate each `needs-triage` result using the linked first-attempt job and diagnostics. Record the product or infrastructure root cause. A full batch allows at most one infrastructure failure, subject to individual diagnosis and the time budget. Promotion stays manual.
+
 ## Two-browser playback under network delay
 
 On Linux or WSL, install the project dependencies, then run `npm run bench:weak-network:setup` once from the repository root. This installs Playwright Core in `bench/node_modules` and prepares Chromium and FFmpeg. Set `FFMPEG_PATH` to use a system FFmpeg.

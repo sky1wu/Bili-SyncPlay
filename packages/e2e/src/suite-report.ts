@@ -20,7 +20,9 @@ export async function readVerified(
     requireRunId(parts[0]);
     if (!diagnostic.test(parts[1]) || (sensitive && parts[1].endsWith(".zip")))
       throw Error("Unapproved diagnostic");
-  } else if (!["traceability.json", "summary.md"].includes(file.name))
+  } else if (
+    !["traceability.json", "summary.md", "round.json"].includes(file.name)
+  )
     throw Error("Unapproved report");
   const path = join(dir, file.name);
   const info = await lstat(path);

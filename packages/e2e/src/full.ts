@@ -33,6 +33,7 @@ const summary: string[] = [
 const files: Upload[] = [];
 const results: Result[] = [];
 const issues: string[] = [];
+const failedScenarios: Record<string, string> = {};
 let bytes = 0;
 console.log("Browser E2E suite", root);
 
@@ -56,6 +57,7 @@ async function run(domain: Domain) {
   for (const receipt of receipts) {
     if (receipt.rejection) {
       const { kind, step, browser } = receipt.rejection;
+      failedScenarios[receipt.scenarioId] = kind;
       issues.push(
         receipt.scenarioId +
           " (" +
@@ -73,6 +75,7 @@ async function run(domain: Domain) {
       const report = await collectRun(root, suite.id, commit, receipt);
       files.push(...report.approved);
       bytes += report.bytes;
+      if (!report.result) failedScenarios[receipt.scenarioId] = report.kind;
       if (report.result) rows.push(report.result);
       else
         issues.push(
@@ -89,6 +92,7 @@ async function run(domain: Domain) {
               : ""),
         );
     } catch {
+      failedScenarios[receipt.scenarioId] = "invalid-evidence";
       issues.push(
         receipt.scenarioId +
           " rejected: missing or invalid diagnostic, execution or coverage evidence",
@@ -151,7 +155,12 @@ try {
       await writeReport(
         root,
         "traceability.json",
-        JSON.stringify({ suiteId: suite.id, commit, ...partial }),
+        JSON.stringify({
+          suiteId: suite.id,
+          commit,
+          ...partial,
+          failedScenarios,
+        }),
       ),
     );
   } catch {

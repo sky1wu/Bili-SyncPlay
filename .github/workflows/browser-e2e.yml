@@ -1,5 +1,10 @@
 name: Browser E2E
 on:
+  workflow_call:
+    inputs:
+      soak_round:
+        type: number
+        required: true
   pull_request:
   push:
     branches: [main]
@@ -11,6 +16,7 @@ jobs:
   # Non-required until hosted soak and traceability sign-off. Keep the
   # separate browser-e2e-smoke check in ci.yml throughout this phase.
   browser-e2e:
+    name: ${{ inputs.soak_round && format('soak-round-{0}', inputs.soak_round) || 'browser-e2e' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 18
     services:
@@ -36,10 +42,15 @@ jobs:
       - name: Classify changed paths
         id: changes
         env:
+          SOAK_ROUND: ${{ inputs.soak_round }}
           BROWSER_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           node --test scripts/browser-changes.test.mjs
-          node scripts/browser-changes.mjs
+          if [[ -n "$SOAK_ROUND" && "$SOAK_ROUND" != 0 ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            node scripts/browser-changes.mjs
+          fi
       - name: Install dependencies and Chromium
         if: steps.changes.outputs.run == 'true'
         run: |
@@ -60,11 +71,20 @@ jobs:
           BROWSER_REQUIRE_EXTERNAL_REDIS: "1"
         run: |
           /usr/bin/time -o "$RUNNER_TEMP/browser-time" -f 'Matrix elapsed %e s, CPU user %U s, system %S s, peak process RSS %M KiB' npm run test:e2e:browser
+      - name: Check isolated Redis after teardown
+        id: residue
+        if: always() && steps.matrix.outputs.suite_id != ''
+        run: |
+          test "$(redis-cli -h 127.0.0.1 -p 6379 ping)" = PONG
+          redis-cli -h 127.0.0.1 -p 6379 --scan --pattern 'bsp:e2e:*' > "$RUNNER_TEMP/redis-residue"
+          test ! -s "$RUNNER_TEMP/redis-residue"
       - name: Recheck exact upload manifest
         id: scan
         if: always() && steps.matrix.outputs.suite_id != ''
         env:
           SUITE_ID: ${{ steps.matrix.outputs.suite_id }}
+          SOAK_ROUND: ${{ inputs.soak_round }}
+          REDIS_CHECK: ${{ steps.residue.outcome }}
           MANIFEST_HASH: ${{ steps.matrix.outputs.manifest_hash }}
         run: node --import tsx packages/e2e/src/ci-artifacts.ts verify
       - name: Upload verified reports and failure diagnostics
@@ -72,7 +92,7 @@ jobs:
         if: always() && steps.scan.outcome == 'success' && steps.scan.outputs.files != ''
         uses: actions/upload-artifact@v4
         with:
-          name: browser-e2e-${{ github.run_attempt }}
+          name: ${{ inputs.soak_round && format('browser-soak-{0}-{1}', github.run_attempt, inputs.soak_round) || format('browser-e2e-{0}', github.run_attempt) }}
           path: ${{ steps.scan.outputs.files }}
           include-hidden-files: true
           if-no-files-found: error
@@ -86,6 +106,7 @@ jobs:
       - name: Record timing and outcomes
         if: always() && steps.changes.outputs.run != 'false'
         env:
+          REDIS_CHECK: ${{ steps.residue.outcome }}
           MATRIX: ${{ steps.matrix.outcome }}
           SCAN: ${{ steps.scan.outcome }}
           UPLOAD: ${{ steps.upload.outcome }}
@@ -94,10 +115,10 @@ jobs:
         run: |
           elapsed=$(( $(date +%s) - BROWSER_STARTED ))
           {
-            echo "Matrix $MATRIX · validation $SCAN · upload $UPLOAD · cleanup $CLEANUP"
+            echo "Matrix $MATRIX · Redis $REDIS_CHECK · validation $SCAN · upload $UPLOAD · cleanup $CLEANUP"
             echo "Active steps ${elapsed}s / 600s target. Upload ${UPLOAD_BYTES:-0} bytes."
             if [[ -f "$RUNNER_TEMP/browser-time" ]]; then cat "$RUNNER_TEMP/browser-time"; fi
             if [[ "$SCAN" == failure ]]; then echo "Upload blocked by missing attestation, unsafe or changed diagnostics."; fi
             if ((elapsed > 600)); then echo "Over budget. Do not promote this check."; fi
           } >> "$GITHUB_STEP_SUMMARY"
-          test "$MATRIX/$SCAN/$UPLOAD/$CLEANUP" = success/success/success/success
+          test "$MATRIX/$REDIS_CHECK/$SCAN/$UPLOAD/$CLEANUP" = success/success/success/success/success

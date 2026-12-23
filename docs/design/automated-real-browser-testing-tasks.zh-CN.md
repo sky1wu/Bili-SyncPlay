@@ -459,6 +459,10 @@ M3 和 M4 可在 M2 合并后并行开发，但会同时修改 `packages/e2e` �
 - **验收**：附上 100 个实际 GitHub Actions run/job ID 与链接；100 次完整套件运行中 harness failure 不超过 1 次，且每个失败有根因。缺少证据的轮次保留失败状态并计入统计，不能以重跑代替。每个成功轮次的 operation coverage 的操作键、断言策略、必要断言键和必要类别集合差均为空，并包含 `reaper.failed-first-announcement.retry-converge` 的实际 `peer-result` 及稳定窗口证据；逐轮记录从检查开始到结束的 GitHub-hosted 总耗时并验证当前已批准的 `REQ-N001` 目标，预算结论未通过时不得进入 E2E-506。结束后无 run 前缀残留。不能用本地或 self-hosted 机器、只跑 P0 smoke、跳过 Redis 场景或与 E2E-501 不同的 runner/安装/service 配置代替。稳定性或预算未达标时先修基础设施，不启用 required check。
 - **估算**：2～4 天，取决于完整套件耗时和失败轮次
 
+[试跑和报告说明](../development.zh-CN.md#浏览器稳定性验证)。两轮试跑只验证编排、证据复核和报告链路。E2E-504 仍需单独执行并评估 100 轮。
+
+[首次试跑](https://github.com/sky1wu/Bili-SyncPlay/actions/runs/51322960002)通过 1/2 轮。第 1 轮耗时 596 秒，覆盖 53 个场景、312 个操作键，距 600 秒预算仅余 4 秒。第 2 轮耗时 590 秒，失败于 `admin.authorization.operator.ui-visibility`。本地将房间详情响应延迟 750 毫秒可复现：抽屉已打开，测试在加载期间读到了空按钮列表。三个角色现统一等待目标房间的成员显示后再检查权限。保留第 2 轮的原始失败，未以重跑替换。
+
 ### E2E-505：完成需求—场景追踪汇总
 
 - **依赖**：E2E-111、M3、M4
