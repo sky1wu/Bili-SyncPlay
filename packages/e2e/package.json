@@ -9,6 +9,7 @@
     "test": "tsx --test test/*.test.ts",
     "coverage": "tsx --test --experimental-test-coverage --test-coverage-include='src/**/*.ts' test/*.test.ts",
     "resilience": "tsx src/resilience.ts",
+    "admin": "tsx src/admin.ts",
     "pages": "tsx src/pages.ts",
     "smoke": "tsx src/smoke-run.ts",
     "infra": "tsx src/infra.ts"
