@@ -12,6 +12,10 @@ export function verifyResilienceScope(executed: Iterable<string>) {
   return verifyScope(executed, /^REQ-F0(2[1239]|3[1-7])$/, "resilience");
 }
 
+export function verifyAdminScope(executed: Iterable<string>) {
+  return verifyScope(executed, /^REQ-F04[0-5]$/, "admin");
+}
+
 function verifyScope(executed: Iterable<string>, ids: RegExp, label: string) {
   const required = catalog
     .filter((o) => ids.test(o.requirementId))
