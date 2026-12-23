@@ -1,3 +1,4 @@
+import { roundFile } from "./soak-metrics.js";
 import { appendFile } from "node:fs/promises";
 import { verifyUpload, cleanupSuite } from "./suite-files.js";
 
@@ -12,12 +13,18 @@ if (command === "cleanup") {
     throw Error("Missing artifact attestation");
   try {
     const { paths, bytes } = await verifyUpload(id, MANIFEST_HASH, GITHUB_SHA);
+    let uploadBytes = bytes;
+    if (Number(process.env.SOAK_ROUND) > 0) {
+      const metrics = await roundFile(id, GITHUB_SHA, bytes);
+      paths.push(metrics.path);
+      uploadBytes += metrics.bytes;
+    }
     await appendFile(
       GITHUB_OUTPUT,
       "files<<END_VERIFIED_E2E\n" +
         paths.join("\n") +
         "\nEND_VERIFIED_E2E\nbytes=" +
-        bytes +
+        uploadBytes +
         "\n",
     );
   } catch {
