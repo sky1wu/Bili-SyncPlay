@@ -61,6 +61,7 @@ export const bootstrap: Scenario = {
     metadata.port = new URL(service.url).port;
     await output.watch(c.context, "owner");
     const initial = await c.popup(server.bootstrap);
+    output.notePopup();
     await initial.configure(service.url);
     await initial.click("summary");
     await initial.click("label.toggle-row");

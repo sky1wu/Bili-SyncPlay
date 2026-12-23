@@ -3,6 +3,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import {
+  mkdir,
+  rmdir,
   mkdtemp,
   readFile,
   rm,
@@ -18,6 +20,7 @@ import { catalog } from "../src/catalog.js";
 import { schedule } from "../src/coordinator.js";
 import {
   checkContract,
+  partialTraceability,
   verifyRun,
   verifyDomain,
   traceability,
@@ -26,7 +29,7 @@ import {
 import { verifyUpload, markSuite, cleanupSuite } from "../src/suite-files.js";
 import { readVerified, writeReport, collectRun } from "../src/suite-report.js";
 import { createRun, suiteDirectory } from "../src/run.js";
-import { Diagnostics, digest } from "../src/artifacts.js";
+import { Diagnostics, digest, pageTag } from "../src/artifacts.js";
 
 test("smoke must succeed in budget before either long lane starts", async () => {
   for (const failure of ["assertion", "timeout"]) {
@@ -65,7 +68,17 @@ test("an empty, incomplete or repeated domain cannot pass", () => {
     attemptId: randomUUID(),
     runId: randomUUID(),
   };
-  const item = { ...control, browser: "test", operations: [] };
+  const item = {
+    ...control,
+    browser: "test",
+    pages: ["popup", "video"],
+    operations: [],
+  };
+  const partial = partialTraceability([item]);
+  assert.equal(partial.complete, false);
+  assert.deepEqual(partial.scenarios[0].requirementIds, ["REQ-F033"]);
+  assert.equal(partial.controls[0].runId, control.runId);
+  assert.equal(partial.totals.operations, 0);
   assert.throws(() => traceability([item, item]), /Duplicate run/);
   assert.deepEqual(
     verifyRun(control, { executions: [], evidence: [] }, undefined),
@@ -95,7 +108,18 @@ test("a valid operation needs complete evidence bound to its original attempt", 
   for (const name of rule.requiredAssertionKeys)
     await op.check(name, () => true);
   const counts = { operations: 1, groups: 1 };
-  assert.equal(verifyRun(receipt, attempt, counts).length, 1);
+  const operations = verifyRun(receipt, attempt, counts);
+  const partial = partialTraceability([
+    { ...receipt, browser: "test", pages: ["video", "popup"], operations },
+  ]);
+  assert.equal(partial.complete, false);
+  assert.equal(
+    partial.operations.find((o) => o.operationKey === rule.operationKey)
+      ?.groups[0].operationExecutionId,
+    op.id,
+  );
+  assert.deepEqual(partial.scenarios[0].pages, ["video", "popup"]);
+  assert.equal(operations.length, 1);
   assert.throws(
     () => verifyRun({ ...receipt, attemptId: randomUUID() }, attempt, counts),
     /Mixed/,
@@ -144,9 +168,32 @@ test("one suite uploads only its sealed list and cleans only its own root", asyn
     attemptId: receipt.attemptId,
     commit: "ref",
     suiteId: suite.id,
+    browser: "153.1",
+    failureKind: "browser",
   });
   receipt.files = d.verifiedDigests;
-  const failure = await collectRun(suite.artifacts, suite.id, "ref", receipt);
+  const incomplete = await collectRun(
+    suite.artifacts,
+    suite.id,
+    "ref",
+    receipt,
+    base,
+  );
+  assert.ok(incomplete.incomplete);
+  assert.equal(incomplete.browser, "153.1");
+  assert.equal(incomplete.kind, "browser");
+  assert.equal(incomplete.failure, "room.create");
+  assert.deepEqual(
+    incomplete.approved.map((f) => f.name.split("/")[1]).sort(),
+    ["metadata.json", "summary.md"],
+  );
+  const failure = await collectRun(
+    suite.artifacts,
+    suite.id,
+    "ref",
+    { ...receipt, domain: "pages" },
+    base,
+  );
   assert.equal(failure.failure, "room.create");
   await assert.rejects(collectRun(suite.artifacts, suite.id, "other", receipt));
   const summary = await writeReport(suite.artifacts, "summary.md", "Safe");
@@ -161,6 +208,13 @@ test("one suite uploads only its sealed list and cleans only its own root", asyn
   );
   await writeFile(join(suite.artifacts, "not-approved.txt"), "unrelated");
   const verify = () => verifyUpload(suite.id, manifest.hash, "ref", base);
+  await mkdir(run.runtime);
+  await assert.rejects(verify(), /Runtime root remains/);
+  await assert.rejects(
+    collectRun(suite.artifacts, suite.id, "ref", receipt, base),
+    /Runtime root remains/,
+  );
+  await rmdir(run.runtime);
   const { paths } = await verify();
   assert.equal(paths.length, failure.approved.length + 1);
   assert.ok(!paths.some((p) => p.includes("not-approved")));
@@ -230,26 +284,27 @@ test("failure reports survive teardown, and rejected artifacts never produce a r
     "artifact",
   ]) {
     const scenario: Scenario = {
-      id: "journey",
+      id: "addresses",
       sensitive: true,
-      async execute(run, output) {
+      async execute(run, output, metadata) {
+        metadata.browser = "153.1";
         output.register("private-test-value");
         if (failure === "cleanup")
           run.defer(() => {
             throw Error("cleanup failed");
           });
         if (failure === "browser") throw Error("Browser page crashed");
-        if (failure === "assertion")
+        if (failure !== "cleanup")
           await output.step("room.create", async () => {
+            if (failure === "scan")
+              await output.json("server", { marker: "private-test-value" });
+            if (failure === "artifact") await output.json("metadata", {});
             throw Error("Failed assertion private-test-value");
           });
-        if (failure === "scan")
-          await output.json("server", { marker: "private-test-value" });
-        if (failure === "artifact") await output.json("metadata", {});
       },
     };
     const receipt: Receipt = {
-      domain: "smoke",
+      domain: "pages",
       scenarioId: scenario.id,
       runId: "",
       attemptId: "",
@@ -260,6 +315,9 @@ test("failure reports survive teardown, and rejected artifacts never produce a r
         started(_scenario, runId, attemptId) {
           Object.assign(receipt, { runId, attemptId });
         },
+        rejected(info) {
+          receipt.rejection = info;
+        },
         verified(_dir, _files, hashes) {
           receipt.files = hashes;
         },
@@ -267,6 +325,11 @@ test("failure reports survive teardown, and rejected artifacts never produce a r
     );
     if (failure === "scan" || failure === "artifact") {
       assert.equal(receipt.files, undefined);
+      assert.deepEqual(receipt.rejection, {
+        kind: failure,
+        browser: "153.1",
+        step: "room.create",
+      });
       continue;
     }
     const meta = JSON.parse(
@@ -292,4 +355,18 @@ test("failure reports survive teardown, and rejected artifacts never produce a r
     );
     assert.ok(!JSON.stringify(record).includes("private-test-value"));
   }
+});
+
+test("route tags come from browser visits without query or room identifiers", () => {
+  assert.equal(
+    pageTag("http://127.0.0.1:3456/admin-next/rooms/ABC123?token=test"),
+    "rooms",
+  );
+  assert.equal(
+    pageTag("http://127.0.0.1:3456/admin-next/announcement"),
+    "announcement",
+  );
+  assert.equal(pageTag("https://www.bilibili.com/video/BV1govclient"), "video");
+  assert.equal(pageTag("https://example.invalid/admin-next/login"), undefined);
+  assert.equal(pageTag("about:blank"), undefined);
 });

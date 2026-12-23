@@ -37,6 +37,23 @@ export async function suiteDirectory(id: string, base = workspace) {
   return dir;
 }
 
+export async function requireRemoved(runId: string, base = workspace) {
+  const path = join(
+    await realpath(base),
+    ".tmp",
+    "e2e-runtime",
+    requireRunId(runId),
+  );
+  try {
+    await lstat(path);
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT")
+      return;
+    throw error;
+  }
+  throw Error("Runtime root remains after cleanup");
+}
+
 export interface Run {
   readonly id: string;
   readonly runtime: string;

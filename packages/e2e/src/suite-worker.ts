@@ -12,6 +12,9 @@ async function run(name: Domain) {
     started(scenarioId, runId, attemptId) {
       process.send?.({ scenarioId, runId, attemptId });
     },
+    rejected(rejection) {
+      process.send?.({ rejection });
+    },
     verified(_root, _files, digests) {
       process.send?.({ files: digests });
     },
@@ -20,13 +23,7 @@ async function run(name: Domain) {
 
 try {
   await run(domain);
-} catch (error) {
-  // Raw Playwright failures can contain form input, an invite or headers.
-  const blocked =
-    error instanceof Error &&
-    error.message.startsWith("Blocked unsafe diagnostic");
-  process.send({
-    failure: blocked ? "diagnostic-rejected" : "scenario-failed",
-  });
+} catch {
+  // Raw failures may contain credentials. The receipt supplies safe details.
   process.exitCode = 1;
 }

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { digest, scan } from "./artifacts.js";
-import { suiteDirectory, workspace } from "./run.js";
+import { requireRemoved, suiteDirectory, workspace } from "./run.js";
 import { readVerified, type Upload } from "./suite-report.js";
 
 export async function verifyUpload(
@@ -25,6 +25,8 @@ export async function verifyUpload(
   const approved = new Set<string>();
   let bytes = 0;
   for (const file of manifest.files as Upload[]) {
+    if (file.name.includes("/"))
+      await requireRemoved(file.name.split("/")[0], base);
     if (approved.has(file.name)) throw Error("Duplicate artifact");
     // No wildcard expansion. Re-open exactly the bytes approved in the worker.
     bytes += (await readVerified(dir, file)).length;

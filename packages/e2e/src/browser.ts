@@ -337,8 +337,11 @@ export async function browserClient(
   run.defer(() => dispose(clean));
   const browser = await client(home, build.dir, ca, false, clean, bootstrap);
   await diagnostics.watch(browser.context, role);
-  const open = async (url: string) =>
-    new PopupPage({ kind: "action", action: await browser.popup(url) });
+  const open = async (url: string) => {
+    const action = await browser.popup(url);
+    diagnostics.notePopup();
+    return new PopupPage({ kind: "action", action });
+  };
   return {
     origin: browser.origin,
     context: browser.context,

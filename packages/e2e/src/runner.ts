@@ -4,7 +4,14 @@ import { parseArgs } from "node:util";
 import { execFileSync } from "node:child_process";
 import { platform, release } from "node:os";
 import { randomUUID } from "node:crypto";
-import { createRun, withRun, workspace, type Run } from "./run.js";
+import { catalog } from "./catalog.js";
+import {
+  createRun,
+  requireRemoved,
+  withRun,
+  workspace,
+  type Run,
+} from "./run.js";
 import { Diagnostics } from "./artifacts.js";
 
 function failureKind(error: unknown, crashed: boolean) {
@@ -23,6 +30,23 @@ function failureKind(error: unknown, crashed: boolean) {
   return "scenario";
 }
 
+export interface Rejection {
+  kind: "runtime-cleanup" | "artifact" | "scan";
+  step: string;
+  browser: string;
+}
+export function safeFailureStep(name?: string) {
+  if (!name) return "setup-or-cleanup";
+  return ["owner", "member", "scenario"].includes(name) ||
+    catalog.some((o) => o.operationKey === name)
+    ? name
+    : "scenario";
+}
+export function browserVersion(value: unknown) {
+  return typeof value === "string" && /^[0-9.]{1,40}$/.test(value)
+    ? value
+    : "unknown";
+}
 export interface Scenario {
   id: string;
   sensitive: boolean;
@@ -37,6 +61,7 @@ export async function execute(
   selection?: string,
   observer?: {
     suiteId?: string;
+    rejected?: (failure: Rejection) => void;
     started?: (scenario: string, runId: string, attemptId: string) => void;
     verified?: (
       dir: string,
@@ -66,7 +91,7 @@ export async function execute(
       operationExecutionId: null,
       started: new Date().toISOString(),
     };
-    let failed = false;
+    let failure: { error: unknown } | undefined;
     try {
       await withRun(run, async () => {
         observer?.started?.(scenario.id, run.id, String(metadata.attemptId));
@@ -80,19 +105,33 @@ export async function execute(
       });
       if (output.crashed) throw Error("Browser page crashed");
     } catch (error) {
-      failed = true;
+      failure = { error };
       metadata.failureKind = failureKind(error, output.crashed);
       metadata.failure =
         error instanceof AggregateError
           ? "cleanup or multiple failures"
           : "scenario failed";
-      throw error;
-    } finally {
-      metadata.ended = new Date().toISOString();
-      const files = await output.finish(!failed, metadata);
-      observer?.verified?.(run.artifacts, files, output.verifiedDigests);
-      console.log(scenario.id, run.artifacts);
     }
+    metadata.ended = new Date().toISOString();
+    let removed = false;
+    try {
+      await requireRemoved(run.id);
+      removed = true;
+      const files = await output.finish(!failure, metadata);
+      observer?.verified?.(run.artifacts, files, output.verifiedDigests);
+    } catch (error) {
+      // Diagnostics could not be trusted. Send only fixed labels over IPC.
+      observer?.rejected?.({
+        kind: removed ? output.failureStage : "runtime-cleanup",
+        step: output.firstFailedStep
+          ? safeFailureStep(output.firstFailedStep)
+          : "finalize",
+        browser: browserVersion(metadata.browser),
+      });
+      throw error;
+    }
+    console.log(scenario.id, run.artifacts);
+    if (failure) throw failure.error;
     paths.push(run.artifacts);
   }
   return paths;

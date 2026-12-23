@@ -25,15 +25,12 @@ export async function runDomain(
   let index = 0,
     active: Receipt | undefined,
     problem: string | undefined;
-  child.on("message", (msg: Partial<Receipt> & { failure?: string }) => {
-    if (msg.failure) {
-      problem =
-        msg.failure === "diagnostic-rejected"
-          ? "diagnostic-rejected"
-          : "scenario-failed";
-      return;
-    }
-    if (msg.files && active && !active.files) {
+  child.on("message", (msg: Partial<Receipt>) => {
+    if (msg.rejection && active) {
+      active.rejection = msg.rejection;
+      active = undefined;
+      problem = "diagnostics-rejected";
+    } else if (msg.files && active && !active.files) {
       active.files = msg.files;
       active = undefined;
     } else if (

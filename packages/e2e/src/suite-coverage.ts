@@ -9,6 +9,7 @@ import {
 import { smokeRequirements } from "./smoke.js";
 import { domains, suites, type Domain } from "./suites.js";
 import { requireRunId } from "./run.js";
+import type { Rejection } from "./runner.js";
 import { digest } from "./artifacts.js";
 
 // Pin the entire contract, including mandatory assertions and categories.
@@ -39,6 +40,7 @@ export interface Receipt {
   attemptId: string;
   runId: string;
   files?: Record<string, string>;
+  rejection?: Rejection;
 }
 interface Records {
   executions: Execution[];
@@ -105,33 +107,16 @@ export function verifyDomain(domain: Domain, results: Result[]) {
   if (domain === "admin") verifyAdminScope(keys);
 }
 
-export type Result = Omit<Receipt, "files"> & {
+export type Result = Omit<Receipt, "files" | "rejection"> & {
   browser: string;
+  pages: string[];
   redis?: string;
   operations: ReturnType<typeof verifyRun>;
 };
 
-function pageTags(result: Result) {
-  const tags = new Set<string>();
-  for (const { operationKey: key } of result.operations) {
-    const route =
-      /^(?:page|navigation\.identity|admin\.page|admin\.navigation)\.([a-z-]+)/.exec(
-        key,
-      );
-    if (route) tags.add(route[1]);
-    if (key.startsWith("admin.auth.")) tags.add("login");
-    if (/^admin\.(governance|client-observe|authorization)\./.test(key))
-      tags.add("rooms");
-    if (key.includes("announcement.")) tags.add("announcement");
-    if (key.startsWith("popup.")) tags.add("popup");
-  }
-  if (!tags.size)
-    tags.add(result.domain === "pages" ? result.scenarioId : "video");
-  return [...tags];
-}
-
-export function traceability(results: Result[]) {
-  checkContract();
+// Partial reports never grant coverage. Keep verified groups for diagnosis even
+// when a later scenario fails and the CI workspace is removed.
+function report(results: Result[], complete: boolean) {
   const byKey = new Map<
     string,
     Array<{
@@ -155,30 +140,66 @@ export function traceability(results: Result[]) {
       byKey.set(operationKey, list);
     }
   }
-  for (const domain of domains) verifyDomain(domain, results);
-  assert.deepEqual(
-    [...byKey.keys()].sort(),
-    catalog.map((r) => r.operationKey).sort(),
-    "Incomplete browser coverage",
-  );
+  if (complete) {
+    checkContract();
+    for (const domain of domains) verifyDomain(domain, results);
+    assert.deepEqual(
+      [...byKey.keys()].sort(),
+      catalog.map((r) => r.operationKey).sort(),
+      "Incomplete browser coverage",
+    );
+  }
+  const controls = results
+    .filter((r) => r.scenarioId === "memory-restart")
+    .map((r) => ({
+      scenarioId: r.scenarioId,
+      runId: r.runId,
+      attemptId: r.attemptId,
+      requirementId: "REQ-F033",
+      outcome: "passed",
+    }));
   return {
+    complete,
+    controls,
     scenarios: results.map((r) => ({
       ...r,
       engine: "chromium",
       outcome: "passed",
       owner: "packages/e2e",
-      pages: pageTags(r),
+      requirementIds: [
+        ...new Set([
+          ...r.operations.map(
+            (op) =>
+              catalog.find((c) => c.operationKey === op.operationKey)!
+                .requirementId,
+          ),
+          ...controls
+            .filter((c) => c.runId === r.runId)
+            .map((c) => c.requirementId),
+        ]),
+      ],
     })),
     operations: catalog.map((rule) => ({
       ...rule,
-      groups: byKey.get(rule.operationKey),
+      groups: byKey.get(rule.operationKey) ?? [],
     })),
     totals: {
       scenarios: results.length,
       groups: seen.size,
       operations: byKey.size,
-      P0: catalog.filter((o) => o.priority === "P0").length,
-      P1: catalog.filter((o) => o.priority === "P1").length,
+      P0: catalog.filter(
+        (o) => byKey.has(o.operationKey) && o.priority === "P0",
+      ).length,
+      P1: catalog.filter(
+        (o) => byKey.has(o.operationKey) && o.priority === "P1",
+      ).length,
     },
   };
+}
+
+export function traceability(results: Result[]) {
+  return report(results, true);
+}
+export function partialTraceability(results: Result[]) {
+  return report(results, false);
 }

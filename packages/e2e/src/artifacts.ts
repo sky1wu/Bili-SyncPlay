@@ -1,3 +1,5 @@
+import { videos } from "./site.js";
+import { routedVideo } from "./routes.js";
 import { createHash } from "node:crypto";
 import {
   readFile,
@@ -81,7 +83,35 @@ export function scan(
 export function digest(data: Uint8Array) {
   return createHash("sha256").update(data).digest("hex");
 }
+// Persist route families only. Never copy query strings or room identifiers.
+export function pageTag(raw: string) {
+  const url = URL.parse(raw);
+  if (!url) return;
+  if (url.protocol === "chrome-extension:" && url.pathname === "/popup.html")
+    return "popup";
+  if (url.hostname === "127.0.0.1") {
+    const target =
+      /^\/admin-next\/(login|overview|rooms|events|audit-logs|config|announcement)(?:\/|$)/.exec(
+        url.pathname,
+      );
+    return target?.[1];
+  }
+  if (url.origin === "https://www.bilibili.com")
+    return (
+      routedVideo(raw, videos)?.kind ??
+      (url.pathname.startsWith("/video/") ? "video" : undefined)
+    );
+}
+
 export class Diagnostics {
+  private readonly pages = new Set<string>();
+  notePopup() {
+    this.pages.add("popup");
+  }
+  get firstFailedStep() {
+    return this.steps.find((step) => !step.passed)?.name;
+  }
+  failureStage: "artifact" | "scan" = "artifact";
   readonly verifiedDigests: Record<string, string> = {};
   private files = new Set<string>();
   private pageCrashed = false;
@@ -132,11 +162,20 @@ export class Diagnostics {
     return join(this.run.artifacts, name);
   }
   async watch(context: BrowserContext, role: string) {
-    const watchPage = (page: Page) =>
+    const watchPage = (page: Page) => {
+      const visit = (raw: string) => {
+        const tag = pageTag(raw);
+        if (tag) this.pages.add(tag);
+      };
+      visit(page.url());
+      page.on("framenavigated", (frame) => {
+        if (frame === page.mainFrame()) visit(frame.url());
+      });
       page.once("crash", () => {
         this.pageCrashed = true;
         this.messages.push({ role, type: "crash" });
       });
+    };
     context.pages().forEach(watchPage);
     context.on("page", watchPage);
     // Never record console arguments. They may contain credentials even on a failed join.
@@ -197,10 +236,11 @@ export class Diagnostics {
   async finish(ok: boolean, metadata: Record<string, unknown>) {
     const dir = this.run.artifacts;
     if ((await realpath(dir)) !== dir) reject();
-    let phase = "metadata";
+
     try {
       await this.json("metadata", {
         ...metadata,
+        pages: [...this.pages].sort(),
         runId: this.run.id,
         sensitive: this.sensitive,
         ok,
@@ -213,6 +253,7 @@ export class Diagnostics {
         { flag: "wx" },
       );
       const entries = await readdir(dir);
+      this.failureStage = "scan";
       for (const name of entries) {
         const path = join(dir, name);
         const info = await lstat(path);
@@ -223,7 +264,7 @@ export class Diagnostics {
           info.size > maxSize
         )
           reject();
-        phase = name;
+
         const data = await readFile(path);
         if (name.endsWith(".png")) {
           if (!this.captures.get(name)?.equals(data)) reject();
@@ -243,7 +284,11 @@ export class Diagnostics {
         "Diagnostic validation failed. Do not upload this run.\n",
         { flag: "wx" },
       );
-      throw Error("Blocked unsafe diagnostic material: " + phase);
+      throw Error(
+        this.failureStage === "scan"
+          ? "Blocked unsafe diagnostic material"
+          : "Diagnostic generation failed",
+      );
     }
   }
 }

@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { lstat, readFile, realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { digest, scan } from "./artifacts.js";
-import { requireRunId, workspace } from "./run.js";
+import { browserVersion, safeFailureStep } from "./runner.js";
+import { requireRemoved, requireRunId, workspace } from "./run.js";
 import { verifyRun, type Receipt, type Result } from "./suite-coverage.js";
 
 export type Upload = { name: string; hash: string };
@@ -53,10 +54,12 @@ export async function collectRun(
   suiteId: string,
   commit: string,
   receipt: Receipt,
+  base = workspace,
 ) {
   const { runId, attemptId, scenarioId, domain, files } = receipt;
   const prefix = requireRunId(runId) + "/";
   requireRunId(attemptId);
+  await requireRemoved(runId, base);
   if (!files) throw Error("Missing diagnostic receipt");
   const approved: Upload[] = [];
   const json = new Map<string, Buffer>();
@@ -85,17 +88,37 @@ export async function collectRun(
     operationExecutionId: string | null;
   }[] = parse("steps.json");
   const first = steps.find((s) => s.passed !== true);
-  const browser =
-    typeof meta.browser === "string" && /^[0-9.]+$/.test(meta.browser)
-      ? meta.browser
-      : "unknown";
+  const browser = browserVersion(meta.browser);
   if (meta.ok !== true || first || meta.failure) {
-    const step =
-      first && /^[\w.-]{1,120}$/.test(first.name)
-        ? first.name
-        : "setup-or-cleanup";
+    const step = safeFailureStep(first?.name);
+    let incomplete = false;
+    if (
+      domain === "smoke" &&
+      (step === "room.create" || step === "room.join-button")
+    ) {
+      const playback = json.has("playback.json")
+        ? parse("playback.json")
+        : null;
+      const sample =
+        playback?.samples?.[0] ?? playback?.observations?.beforeShare;
+      incomplete = !(
+        sample?.owner &&
+        sample.member &&
+        Number.isFinite(sample.at) &&
+        Number.isFinite(sample.owner.time) &&
+        (sample.member.media === false ||
+          Number.isFinite(sample.member.time)) &&
+        json.has("console.json") &&
+        json.has("server.json") &&
+        files["owner-masked.png"] &&
+        files["member-masked.png"]
+      );
+    }
     return {
-      approved,
+      approved: incomplete
+        ? approved.filter((f) => /\/(metadata\.json|summary\.md)$/.test(f.name))
+        : approved,
+      incomplete,
       bytes,
       browser,
       failure: step,
@@ -107,14 +130,10 @@ export async function collectRun(
       steps.some((s) => s.name === "scenario" && s.passed === true),
     "Missing execution",
   );
-  // Only ENOENT proves cleanup. Permission or I/O failures are not absence.
-  const runtime = await lstat(
-    join(workspace, ".tmp", "e2e-runtime", runId),
-  ).catch((error: NodeJS.ErrnoException) => {
-    if (error.code !== "ENOENT") throw error;
-    return null;
-  });
-  assert.equal(runtime, null, "Runtime root remains after cleanup");
+  assert.ok(
+    Array.isArray(meta.pages) && meta.pages.length > 0,
+    "Missing observed page tags",
+  );
   if (["restart", "resync", "reaper"].includes(scenarioId)) {
     assert.equal(
       meta.redis,
@@ -145,6 +164,7 @@ export async function collectRun(
     attemptId,
     browser,
     redis: meta.redis,
+    pages: meta.pages,
     operations,
   };
   return {

@@ -7,6 +7,7 @@ import { runDomain, schedule } from "./coordinator.js";
 import {
   checkContract,
   traceability,
+  partialTraceability,
   verifyDomain,
   type Receipt,
   type Result,
@@ -48,18 +49,26 @@ async function run(domain: Domain) {
   let failed = false;
   try {
     await runDomain(suite.id, domain, receipts);
-  } catch (error) {
-    issues.push(
-      domain +
-        " " +
-        (error instanceof Error &&
-        error.message === domain + " diagnostic-rejected"
-          ? "diagnostic rejected by scanner"
-          : "worker failed"),
-    );
+  } catch {
+    issues.push(domain + " worker failed");
     failed = true;
   }
   for (const receipt of receipts) {
+    if (receipt.rejection) {
+      const { kind, step, browser } = receipt.rejection;
+      issues.push(
+        receipt.scenarioId +
+          " (" +
+          kind +
+          ") rejected at " +
+          step +
+          " (Chromium " +
+          browser +
+          ")",
+      );
+      failed = true;
+      continue;
+    }
     try {
       const report = await collectRun(root, suite.id, commit, receipt);
       files.push(...report.approved);
@@ -74,7 +83,10 @@ async function run(domain: Domain) {
             report.failure +
             " (Chromium " +
             report.browser +
-            ")",
+            ")" +
+            (report.incomplete
+              ? " — incomplete smoke diagnostics, details withheld"
+              : ""),
         );
     } catch {
       issues.push(
@@ -132,6 +144,19 @@ try {
 } catch {
   issues.push("Browser E2E failed during " + phase);
   process.exitCode = 1;
+  // Keep earlier verified groups available even if a later worker failed.
+  try {
+    const partial = partialTraceability(results);
+    files.push(
+      await writeReport(
+        root,
+        "traceability.json",
+        JSON.stringify({ suiteId: suite.id, commit, ...partial }),
+      ),
+    );
+  } catch {
+    issues.push("Partial traceability rejected");
+  }
 } finally {
   const elapsed = Math.round(performance.now() - started);
   const browsers = [...new Set(results.map((r) => r.browser))];
