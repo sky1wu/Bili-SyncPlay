@@ -11,9 +11,17 @@ import type { Scenario } from "./runner.js";
 type Client = Awaited<ReturnType<typeof launchPair>>["owner"];
 export type PageSession = Awaited<ReturnType<typeof setup>>;
 export async function setup(
-  ...[run, output, metadata]: Parameters<Scenario["execute"]>
+  run: Parameters<Scenario["execute"]>[0],
+  output: Parameters<Scenario["execute"]>[1],
+  metadata: Parameters<Scenario["execute"]>[2],
+  options?: { seconds: number; now?: () => number },
 ) {
-  const server = await prepareServer(run, true, (v) => output.register(v));
+  const server = await prepareServer(
+    run,
+    true,
+    (v) => output.register(v),
+    options?.now,
+  );
   const build = await buildExtension(run, "chrome", server.bootstrap);
   const { owner, member, pair, service } = await launchPair(
     run,
@@ -23,7 +31,13 @@ export async function setup(
     build,
   );
   const kind = metadata.scenarioId;
-  const clip = await sampleClip(run.runtime, kind === "auto-next" ? 12 : 30);
+  const clip = await sampleClip(
+    run.runtime,
+    options?.seconds ?? (kind === "auto-next" ? 12 : 30),
+  );
+  const additional = [service.wsUrl, server.bootstrap].map(
+    (u) => new URL(u.replace("ws:", "http:")).origin,
+  );
   for (const client of pair)
     await routeSite(
       client.context,
@@ -34,9 +48,7 @@ export async function setup(
       {
         delayMetadata: kind === "metadata" && client === member,
         delayCanplay: kind === "canplay" && client === member,
-        additional: [service.wsUrl, server.bootstrap].map(
-          (u) => new URL(u.replace("ws:", "http:")).origin,
-        ),
+        additional,
       },
     );
   const player = new BilibiliPage(owner.page);
@@ -45,11 +57,13 @@ export async function setup(
   const { operation } = ops;
   const visible = async (key: string, action: () => Promise<boolean>) =>
     operation(key, async (check) => check("initiator-visible", await action()));
+  const endpoints = new Map(pair.map((c) => [c, service.url]));
   const configure = async (c: Client) => {
     const p = await c.open(server.bootstrap);
-    await p.configure(service.url);
+    const url = endpoints.get(c)!;
+    await p.configure(url);
     await p.close();
-    return c.open(service.url);
+    return c.open(url);
   };
   async function room(video: Video = videos[0]) {
     await player.open(video);
@@ -68,6 +82,10 @@ export async function setup(
     return inspect;
   }
   return {
+    run,
+    build,
+    additional,
+    endpoints,
     output,
     metadata,
     ops,

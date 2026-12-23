@@ -37,6 +37,8 @@
     "audit": "node scripts/audit-gate.mjs",
     "test:audit-gate": "node --test scripts/audit-gate.test.mjs",
     "test:e2e": "npm run --ignore-scripts test:e2e -w @bili-syncplay/server",
+    "pretest:e2e:browser:resilience": "npm run build -w @bili-syncplay/protocol",
+    "test:e2e:browser:resilience": "npm run resilience -w @bili-syncplay/e2e --",
     "pretest:e2e:browser:pages": "npm run build -w @bili-syncplay/protocol",
     "test:e2e:browser:pages": "npm run pages -w @bili-syncplay/e2e --",
     "pretest:e2e:browser:smoke": "npm run build -w @bili-syncplay/protocol",

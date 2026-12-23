@@ -115,6 +115,29 @@ export class PopupPage {
     if (this.target.kind !== "action") throw Error("Needs an action popup");
     return this.target.action;
   }
+  documentId() {
+    return this.action().documentId;
+  }
+  async clearError(): Promise<boolean> {
+    return this.action().read(
+      "document.querySelector('#status-message').hidden",
+    );
+  }
+  async retried(): Promise<boolean> {
+    return this.action().read(
+      "(document.querySelector('#debug-logs').textContent.match(/Reconnect scheduled/g)||[]).length>=2",
+    );
+  }
+  async superseded(): Promise<boolean> {
+    return this.action().read(
+      "document.querySelector('#debug-logs').textContent.includes('Dropped superseded room state')",
+    );
+  }
+  async bindingCleared(): Promise<boolean> {
+    return this.action().read(
+      "document.querySelector('#debug-logs').textContent.includes('Cleared shared tab binding for closed tab')",
+    );
+  }
   async sharedTitle(): Promise<string> {
     return this.action().read(
       "document.querySelector('#shared-video-title').textContent",
@@ -287,6 +310,18 @@ export async function browserClient(
       browser.page = page;
     },
     active: browser.active,
+    stop: browser.stop,
+    async reopenProfile(url: string) {
+      await browser.context.close();
+      const fresh = await client(home, build.dir, undefined, false, clean, url);
+      return new PopupPage({ kind: "action", action: await fresh.popup(url) });
+    },
+    async closeShared() {
+      const ordinary = await browser.context.newPage();
+      await browser.page.close();
+      browser.page = ordinary;
+    },
+    activePopup: browser.popup.bind(browser),
     watchPlayback: browser.watchPlayback,
     open,
     async restart(url: string) {

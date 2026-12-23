@@ -171,7 +171,7 @@ export async function routeMedia(context, clip, muted, endpoint) {
   });
 }
 
-export async function openOwner(client, dist) {
+export async function observeContent(client, dist) {
   const { context, page } = client;
   const session = await context.newCDPSession(page);
   await session.send("Runtime.enable");
@@ -196,8 +196,13 @@ export async function openOwner(client, dist) {
       sourceLine(source, "if (response?.ok && response.roomState) {") + 1,
     condition: '(console.debug("m0:content","hydrated"),false)',
   });
-  await page.goto(videoUrl);
-  await confirmMedia(page, true);
+  return signals;
+}
+
+export async function openOwner(client, dist) {
+  const signals = await observeContent(client, dist);
+  await client.page.goto(videoUrl);
+  await confirmMedia(client.page, true);
   return signals;
 }
 

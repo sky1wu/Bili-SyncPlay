@@ -1,3 +1,6 @@
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { parseArgs } from "node:util";
 import { execFileSync } from "node:child_process";
 import { platform, release } from "node:os";
 import { randomUUID } from "node:crypto";
@@ -65,4 +68,27 @@ export async function execute(
     paths.push(run.artifacts);
   }
   return paths;
+}
+
+export async function matrix(
+  scenarios: Scenario[],
+  verify: (keys: Iterable<string>) => number,
+) {
+  const { values } = parseArgs({ options: { scenario: { type: "string" } } });
+  const paths = await execute(scenarios, values.scenario);
+  if (values.scenario) return;
+  const keys = new Set<string>();
+  for (const path of paths) {
+    const records = JSON.parse(
+      await readFile(join(path, "evidence.json"), "utf8"),
+    );
+    for (const op of records.executions) keys.add(op.operationKey);
+  }
+  console.log(
+    "Verified",
+    verify(keys),
+    "distinct operations across",
+    paths.length,
+    "scenarios",
+  );
 }
