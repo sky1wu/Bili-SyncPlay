@@ -14,11 +14,11 @@ export const restart = experiment("restart", [restartKey], async (l) => {
     await drive(l, "owner", "Seek", false, 1);
     await a.stop();
     await p.error(/maintenance|维护/);
-    await check(
-      "maintenance",
+    assert.ok(
       member.closes.some((c) => c.maintenance) &&
         host.closes.some((c) => c.maintenance),
     );
+    await check("maintenance", !(await p.clearError()));
     const b = await node(l, "replacement", store, a.port);
     await check("new-process", b.pid !== a.pid && b.url === a.url);
     const frame = await until(
@@ -33,7 +33,19 @@ export const restart = experiment("restart", [restartKey], async (l) => {
       "fresh full room",
       20000,
     );
-    await check("fresh-room", frame.sent > 0);
+    assert.ok(frame.sent > 0);
+    await check(
+      "fresh-room",
+      await until(async () => {
+        const current = await p.view();
+        return (
+          current.connected &&
+          current.joined &&
+          current.video === video.bvid &&
+          current.members.length === 2
+        );
+      }, "restored room in popup"),
+    );
     await check("redis-retained", !!store && frame.position >= 4.9);
     await check(
       "identity-reused",
@@ -89,6 +101,7 @@ export const retries = [false, true].map((reap) => {
       const { a, b, original, owner } = await cluster(l, "pair");
       const { member, owner: host } = l.links;
       const p = await l.panel("member");
+      const initiator = await l.panel("owner");
       const initial = await p.view();
       assert.equal(initial.members.length, 2);
       const trigger = reap ? b : a;
@@ -123,8 +136,8 @@ export const retries = [false, true].map((reap) => {
         );
         assert.equal(snapshot.members, count);
         assert.deepEqual(trigger.attempts.slice(-2), [
-          { attempt: 1, seats: count },
-          { attempt: 2, seats: count },
+          { attempt: 1, seats: count, primaryPurged: false },
+          { attempt: 2, seats: count, primaryPurged: reap },
         ]);
         assert.ok(
           member.packets
@@ -154,18 +167,32 @@ export const retries = [false, true].map((reap) => {
         });
         await check(
           "initiator-visible",
-          remaining.members.length === 1 && remaining.owner !== initial.owner,
+          await until(
+            async () => !(await initiator.view()).connected,
+            "originating browser disconnected",
+          ),
         );
         if (!reap) {
           await l.ops.operation("ownership.owner-reconnect", async (proof) => {
             const back = await transition(owner, 2, async () => {
               host.offline = false;
             });
-            await proof(
-              "initiator-visible",
+            assert.ok(
               host.packets.some(
                 (f) => f.type === "room:joined" && f.id === owner,
               ),
+            );
+            await proof(
+              "initiator-visible",
+              await until(async () => {
+                const current = await initiator.view();
+                return (
+                  current.connected &&
+                  current.joined &&
+                  current.members.length === 2 &&
+                  current.owner === back.owner
+                );
+              }, "returning owner in popup"),
             );
             await proof(
               "peer-result",
@@ -173,9 +200,14 @@ export const retries = [false, true].map((reap) => {
             );
           });
         }
-        await check("peer-result", trigger.attempts.length === (reap ? 2 : 4));
+        assert.equal(trigger.attempts.length, reap ? 2 : 4);
+        await check(
+          "peer-result",
+          remaining.members.length === 1 && remaining.owner !== initial.owner,
+        );
         await check("idle-convergence", member.connections === 1);
       });
+      await initiator.close();
       await p.close();
     },
   );

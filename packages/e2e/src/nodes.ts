@@ -21,7 +21,8 @@ export async function node(
   let ended = false,
     armed = false,
     listener = 0;
-  const attempts: { attempt: number; seats: number }[] = [];
+  const attempts: { attempt: number; seats: number; primaryPurged: boolean }[] =
+    [];
   const stop = async (crash = false) => {
     if (ended) return;
     ended = true;
@@ -46,11 +47,16 @@ export async function node(
       armed: boolean;
       attempt: number;
       seats: number;
+      primaryPurged: boolean;
     }) => {
       if (message.port) listener = message.port;
       if (message.armed) armed = true;
       if (message.attempt)
-        attempts.push({ attempt: message.attempt, seats: message.seats });
+        attempts.push({
+          attempt: message.attempt,
+          seats: message.seats,
+          primaryPurged: message.primaryPurged,
+        });
     },
   );
   const options: Launch = {

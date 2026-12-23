@@ -22,6 +22,7 @@ export type Launch = {
 let server: SyncServer | undefined;
 let armed = false;
 let attempts = 0;
+let primaryPurged = false;
 const reply = (data: object) => process.send?.(data);
 async function start({ instanceId, origins, port, store }: Launch) {
   const config = getDefaultPersistenceConfig();
@@ -57,7 +58,7 @@ async function start({ instanceId, origins, port, store }: Launch) {
                 event.roomCode +
                 ":sessions",
             );
-            reply({ attempt: n, seats });
+            reply({ attempt: n, seats, primaryPurged });
             if (n === 1) throw Error("injected first room-state refusal");
             armed = false;
           }
@@ -69,7 +70,19 @@ async function start({ instanceId, origins, port, store }: Launch) {
   server = await createSyncServer(
     { ...getDefaultSecurityConfig(), allowedOrigins: origins },
     config,
-    { logEvent: () => {} },
+    {
+      logEvent: (event, data) => {
+        // This production event occurs after the sweep's final flush and
+        // after purgeNodeStatus. Only a subsequent sweep can see it.
+        if (
+          event === "runtime_index_sessions_reaped" &&
+          data.cleanedSessions === 1 &&
+          Array.isArray(data.purgedInstanceIds) &&
+          data.purgedInstanceIds.includes("primary")
+        )
+          primaryPurged = true;
+      },
+    },
   );
   server.httpServer.listen(port, "127.0.0.1");
   await once(server.httpServer, "listening");

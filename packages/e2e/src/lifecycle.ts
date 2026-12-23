@@ -3,7 +3,7 @@ import { until } from "../../../bench/spike/runtime.mjs";
 import { observeContent } from "../../../bench/spike/browser.mjs";
 import { drive } from "./control.js";
 import { experiment, scope, video, type Lab } from "./lab.js";
-import { matchesRoom, timing } from "./oracles.js";
+import { matchesRoom, timing, stableWindow } from "./oracles.js";
 import type {
   RoomDetail,
   RoomDetailMember,
@@ -34,6 +34,26 @@ export async function steadyFor(test: () => Promise<boolean>, name: string) {
     assert.ok(await test(), name);
     return performance.now() - start >= timing.window;
   }, name);
+}
+async function restoredPause(l: Lab, since: number) {
+  const read = await l.reader();
+  const steady = stableWindow({ url: video.url, rate: 1, playing: false });
+  const pair = await until(async () => {
+    const sample = await read();
+    return (
+      steady(sample) &&
+      Math.abs(sample.owner.time - 5) <= timing.paused &&
+      Math.abs(sample.member.time - 5) <= timing.paused &&
+      sample
+    );
+  }, "paused at restored seek position before play");
+  assert.ok(
+    !l.links.owner.packets.some(
+      (f) => f.up && f.at >= since && f.type === "playback:update",
+    ),
+    "hydration echoed playback",
+  );
+  return pair;
 }
 async function reload(l: Lab) {
   const signals = await observeContent(l.owner, l.build.dir);
@@ -75,7 +95,7 @@ export const background = experiment("worker", scope("REQ-F032"), async (l) => {
   const url = l.links.owner.url;
   const old = await l.panel("owner");
   const previous = old.documentId();
-  await old.close();
+  const closed = await old.close();
   const wake = await l.owner.stop();
   const fresh = await l.owner.activePopup(url);
   const proof = await wake(fresh.signals[0]);
@@ -83,9 +103,9 @@ export const background = experiment("worker", scope("REQ-F032"), async (l) => {
   await l.ops.operation("background.terminate.recover-popup", async (check) => {
     await check(
       "old-document-gone",
-      !!previous && previous !== fresh.documentId,
+      !!previous && closed?.closedDocument === previous,
     );
-    await check("port-closed", proof.old !== proof.next);
+    await check("port-closed", closed?.portClosed === true);
     await check(
       "new-document",
       !!fresh.documentId && fresh.documentId !== previous,
@@ -134,6 +154,7 @@ export const background = experiment("worker", scope("REQ-F032"), async (l) => {
     "background.terminate.recover-message",
     async (check) => {
       const fromPage = await l.owner.stop();
+      const since = performance.now();
       const signals = await trigger();
       const result = await fromPage(signals[0]);
       l.observations.content = result;
@@ -146,17 +167,30 @@ export const background = experiment("worker", scope("REQ-F032"), async (l) => {
         signals.some((s) => s.label === "hydrated"),
       );
       const restored = await rejoined(inspect, second);
+      assert.ok(
+        Math.abs((restored.room.playback?.currentTime ?? 0) - 5) <=
+          timing.paused,
+      );
+      const hydrated = await restoredPause(l, since);
       await check(
         "initiator-visible",
-        (restored.room.playback?.currentTime ?? 0) >= 4.8,
+        hydrated.owner.paused &&
+          Math.abs(hydrated.owner.time - 5) <= timing.paused,
       );
       const action = await drive(l, "owner", "Play", true, 1);
       await check("peer-result", action.end.member.time >= 5);
       await check(
         "no-echo",
-        !l.links.member.packets.some(
-          (f) => f.up && f.at >= action.start && f.type === "playback:update",
-        ),
+        !l.links.owner.packets.some(
+          (f) =>
+            f.up &&
+            f.at >= since &&
+            f.at < action.start &&
+            f.type === "playback:update",
+        ) &&
+          !l.links.member.packets.some(
+            (f) => f.up && f.at >= action.start && f.type === "playback:update",
+          ),
       );
     },
   );
@@ -170,16 +204,15 @@ export const tabReload = experiment(
     await drive(l, "member", "Seek", false, 1);
     const trigger = await reload(l);
     await l.ops.operation("recovery.tab-reload", async (check) => {
+      const since = performance.now();
       const signals = await trigger();
       await check("new-document", signals.length >= 4);
       await check("bound-url", l.owner.page.url() === video.url);
-      const read = await l.reader();
+      const hydrated = await restoredPause(l, since);
       await check(
         "hydration",
-        await until(
-          async () => Math.abs((await read()).owner.time - 5) < timing.paused,
-          "hydrated position",
-        ),
+        hydrated.owner.paused &&
+          Math.abs(hydrated.owner.time - 5) <= timing.paused,
       );
       const action = await drive(l, "owner", "Play", true, 1);
       await check("initiator-visible", action.end.owner.time > 5);

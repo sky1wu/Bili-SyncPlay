@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { until } from "../../../bench/spike/runtime.mjs";
 import { experiment, video } from "./lab.js";
 import { drive } from "./control.js";
@@ -39,16 +40,13 @@ export const membership = experiment(
         ),
       );
     });
-    await l.ops.operation("room.member.join", async (check) => {
+    const member = await l.ops.operation("room.member.join", async (check) => {
       await peer.join(invite);
-      await check(
-        "initiator-visible",
-        await until(
-          () =>
-            l.links.member.packets.filter((p) => p.type === "room:joined")
-              .length === 2,
-          "member rejoined",
-        ),
+      await until(
+        () =>
+          l.links.member.packets.filter((p) => p.type === "room:joined")
+            .length === 2,
+        "member rejoined",
       );
       await check(
         "peer-result",
@@ -57,10 +55,18 @@ export const membership = experiment(
           "membership updated",
         ),
       );
+      const current = await l.panel("member");
+      await check(
+        "initiator-visible",
+        await until(async () => {
+          const view = await current.view();
+          return view.joined && view.connected && view.members.length === 2;
+        }, "joined in popup"),
+      );
+      return current;
     });
     const after = await inspect(),
       now = memberOf(after);
-    const member = await l.panel("member");
     await l.ops.operation("room.leave.explicit-no-reuse", async (check) => {
       await check("initiator-visible", (await member.view()).joined);
       await check(
@@ -74,16 +80,18 @@ export const membership = experiment(
       const frame = l.links.member.packets
         .filter((f) => f.type === "room:state")
         .at(-1)!;
+      assert.ok(
+        frame.sharer === original.room.ownerMemberId &&
+          frame.members === 2 &&
+          frame.name,
+      );
+      const joined = await member.view();
       await check(
         "initiator-visible",
-        frame.sharer === original.room.ownerMemberId && frame.members === 2,
+        joined.owner?.includes(frame.name) === true &&
+          joined.video === video.bvid,
       );
-      await check(
-        "peer-result",
-        !!frame.name &&
-          (await member.view()).owner?.includes(frame.name) === true &&
-          (await panel.view()).owner === (await member.view()).owner,
-      );
+      await check("peer-result", (await panel.view()).owner === joined.owner);
     });
     await l.ops.operation("ownership.owner-leave", async (check) => {
       await panel.leave();
@@ -127,12 +135,17 @@ export const concurrent = experiment(
       await until(() => first(owner) && first(member), "two actors");
       const a = first(owner)!,
         b = first(member)!;
-      await check(
-        "initiator-visible",
+      assert.ok(
         a.actor !== b.actor &&
           a.state === "playing" &&
           b.position! >= 4.9 &&
+          b.intent === "explicit-seek" &&
           Math.abs(a.at - b.at) < 300,
+      );
+      const local = await read();
+      await check(
+        "initiator-visible",
+        !local.owner.paused && local.member.time >= 4.9,
       );
       owner.delay();
       member.delay();
@@ -194,10 +207,14 @@ export const superseded = experiment("superseded", [staleKey], async (l) => {
       const initial = l.links.owner.packets.find(
         (f) => f.type === "video:share",
       )!;
-      await check(
-        "initiator-visible",
+      assert.ok(
         initial.actor !== action.frame.actor &&
           (await inspect()).room.playback?.actorId === action.frame.actor,
+      );
+      await check(
+        "initiator-visible",
+        action.end.member.paused &&
+          Math.abs(action.end.member.time - 5) <= timing.paused,
       );
       await worker.evaluate("releaseTab()");
       const p = await l.panel("member");
@@ -212,9 +229,14 @@ export const superseded = experiment("superseded", [staleKey], async (l) => {
           pair.owner.paused
         );
       }, "stale actor rewound player");
+      assert.equal(
+        (await inspect()).room.playback?.actorId,
+        action.frame.actor,
+      );
+      const final = await read();
       await check(
         "peer-result",
-        (await inspect()).room.playback?.actorId === action.frame.actor,
+        final.owner.paused && Math.abs(final.owner.time - 5) <= timing.paused,
       );
     } finally {
       await worker.evaluate("self.releaseTab?.()");

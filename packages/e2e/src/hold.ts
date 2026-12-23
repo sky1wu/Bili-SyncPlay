@@ -4,6 +4,34 @@ import { experiment, video } from "./lab.js";
 import { stableWindow, timing } from "./oracles.js";
 import { traffic } from "./control.js";
 
+import type { Pair } from "./oracles.js";
+import type { Packet } from "./link.js";
+
+export function followedJump(
+  before: Pair,
+  sample: Pair,
+  jump: Packet,
+  released: number,
+  base: number,
+) {
+  const { member, owner, at } = sample;
+  const natural = before.member.time + ((at - before.at) * base) / 1000;
+  const expected = (jump.position ?? NaN) + ((at - jump.at) * base) / 1000;
+  return (
+    jump.sent > 0 &&
+    at >= jump.sent &&
+    at - released <= timing.seekTimeout &&
+    sample.duration <= timing.maxSkew &&
+    !member.paused &&
+    !member.seeking &&
+    member.ready >= 3 &&
+    member.rate === base &&
+    member.time > natural + timing.playing &&
+    Math.abs(member.time - expected) <= timing.playing &&
+    Math.abs(owner.time - member.time) <= timing.playing
+  );
+}
+
 const key = "playback.user.hold-fast-forward";
 export const hold = experiment("hold", [key], async (l) => {
   const inspect = await l.start();
@@ -98,16 +126,14 @@ export const hold = experiment("hold", [key], async (l) => {
           accepted().every((f) => f.rate === base),
           "room base rate polluted",
         );
-        if (p.at - released > 900 && !advanced())
+        const jump = advanced();
+        if (p.at - released > 900 && !jump)
           throw Error("no timely forward jump");
-        if (
-          advanced() &&
-          p.at - released <= timing.seekTimeout &&
-          Math.abs(p.owner.time - p.member.time) <= timing.playing &&
-          p.member.rate === base
-        )
+        if (jump && followedJump(before, p, jump, released, base))
           followed = true;
-        return advanced() && steady(p) && p;
+        if (!followed && p.at - released > timing.seekTimeout)
+          throw Error("peer missed fast-forward jump");
+        return followed && steady(p) && p;
       },
       "hold position followed",
       21000,

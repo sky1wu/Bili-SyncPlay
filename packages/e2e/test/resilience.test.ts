@@ -6,9 +6,11 @@ import { WebSocket, WebSocketServer } from "ws";
 import { createRun, withRun } from "../src/run.js";
 import { catalog } from "../src/catalog.js";
 import { verifyResilienceScope } from "../src/operations.js";
-import { traffic, onlyHeartbeats } from "../src/control.js";
+import { followedJump } from "../src/hold.js";
+import type { Pair } from "../src/oracles.js";
+import { traffic, onlyHeartbeats, explicitSeek } from "../src/control.js";
 import { link, type Packet } from "../src/link.js";
-import { intervals, delayed } from "../src/weak.js";
+import { intervals, delayed, matchesDelay } from "../src/weak.js";
 
 test("resilience scope keeps all 58 keys, including the 29 P0 keys", () => {
   const required = catalog.filter((o) =>
@@ -160,3 +162,54 @@ test(
     });
   },
 );
+
+test("each weak mode needs its own ordered delivery pattern", () => {
+  const packet = (at: number, lag: number): Packet => ({
+    ...frame,
+    at,
+    sent: at + lag,
+  });
+  const modes = {
+    spike: [packet(0, 1400), packet(1000, 400), packet(3000, 20)],
+    sustained: [packet(0, 1500), packet(1000, 1500), packet(3000, 1500)],
+    jitter: [packet(0, 1500), packet(1000, 500), packet(3000, 870)],
+    backlog: [packet(0, 5000), packet(1000, 4000), packet(3000, 2000)],
+  };
+  for (const mode of ["spike", "sustained", "jitter", "backlog"] as const) {
+    for (const [name, packets] of Object.entries(modes)) {
+      assert.equal(matchesDelay(mode, packets), mode === name);
+    }
+    assert.ok(!matchesDelay(mode, modes[mode].slice(0, 1)));
+  }
+  assert.ok(!matchesDelay("backlog", [packet(0, 5000), packet(5200, 20)]));
+});
+test("seek needs an explicit five-second jump over natural advance", () => {
+  const jump = { ...frame, intent: "explicit-seek", at: 6000, position: 11 };
+  assert.ok(explicitSeek(jump, 1, 1000, true, 1));
+  assert.ok(!explicitSeek({ ...jump, position: 6 }, 1, 1000, true, 1));
+  assert.ok(!explicitSeek({ ...jump, intent: undefined }, 1, 1000, true, 1));
+  assert.ok(explicitSeek({ ...jump, position: 6 }, 1, 1000, false, 1));
+});
+test("catching the peer by rewinding or waiting cannot prove fast-forward", () => {
+  function sample(at: number, time: number): Pair {
+    const player = {
+      at,
+      time,
+      rate: 1,
+      paused: false,
+      ready: 4,
+      seeking: false,
+      muted: true,
+      url: "local",
+    };
+    return { at, duration: 1, owner: player, member: { ...player } };
+  }
+  const before = sample(0, 5);
+  const jump = { ...frame, at: 1000, sent: 1010, position: 8 };
+  assert.ok(followedJump(before, sample(1500, 8.5), jump, 1000, 1));
+  assert.ok(!followedJump(before, sample(3000, 8), jump, 1000, 1));
+  assert.ok(!followedJump(before, sample(4100, 11.1), jump, 1000, 1));
+  const seeking = sample(1500, 8.5);
+  seeking.member.seeking = true;
+  assert.ok(!followedJump(before, seeking, jump, 1000, 1));
+});

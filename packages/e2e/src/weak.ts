@@ -73,6 +73,53 @@ const recovery = (p: Pair) => ({
   driftMs: (p.owner.time - p.member.time) * 1000,
 });
 const modes = ["spike", "backlog", "sustained", "jitter"] as const;
+type Mode = (typeof modes)[number];
+
+// Use deliveries observed during injection, including follow-up heartbeats
+// held behind the queue head. A single slow packet cannot establish a mode.
+export function matchesDelay(mode: Mode, frames: Packet[]) {
+  const [first, second, third] = frames;
+  if (
+    !first ||
+    !second ||
+    frames.some(
+      (p, i) =>
+        !delayed(p, 0) ||
+        p.state !== "playing" ||
+        p.connection !== first.connection ||
+        (i > 0 && p.sent < frames[i - 1].sent),
+    )
+  )
+    return false;
+  const lag = (p: Packet) => p.sent - p.at;
+  switch (mode) {
+    case "backlog":
+      return (
+        lag(first) >= 4900 &&
+        second.at < first.sent &&
+        lag(second) > 500 &&
+        second.sent - first.sent < 150
+      );
+    case "spike":
+      return (
+        lag(first) >= 1350 &&
+        lag(first) < 1600 &&
+        frames.slice(1).every((p) => lag(p) < 1200) &&
+        frames.slice(1).some((p) => lag(p) < 200)
+      );
+    case "sustained":
+      return frames.every((p) => lag(p) >= 1450 && lag(p) < 1800);
+    case "jitter":
+      // The second frame can inherit part of the first delay (FIFO).
+      return (
+        !!third &&
+        lag(first) >= 1450 &&
+        lag(second) < 1200 &&
+        lag(third) >= 820 &&
+        lag(third) < 1100
+      );
+  }
+}
 export const weak = modes.map((mode) => {
   const key = "playback.weak." + mode;
   const step = "playback.relay.clock-step";
@@ -95,28 +142,25 @@ export const weak = modes.map((mode) => {
         );
         network.delay(mode);
         if (mode === "sustained") l.clock.start(start);
-        const duration = mode === "backlog" ? 6200 : 5200;
+        const required = mode === "jitter" || mode === "spike" ? 3 : 2;
         const frames = () =>
           network.packets.filter(
             (f) => !f.up && f.state === "playing" && f.at >= start && f.sent,
           );
-        await until(async () => {
-          const p = await read();
-          return p.at - start >= duration;
-        }, "injection window");
-        network.delay();
-        const stopped = performance.now();
-        const hit = await until(
+        const injected: Packet[] = await until(
           async () => {
             await read();
-            return frames().find((f) =>
-              delayed(f, mode === "backlog" ? 4900 : 1300),
-            );
+            const packets = frames();
+            return packets.length >= required && packets;
           },
-          "delayed playback frame",
-          6000,
+          "delayed playback frame sequence",
+          12000,
         );
-        await check("delayed-frame", hit.sent > hit.at);
+        network.delay();
+        const stopped = performance.now();
+        const hit = injected[0];
+        l.observations.delays = injected.map((p) => p.sent - p.at);
+        await check("delayed-frame", matchesDelay(mode, injected));
         const steady = stableWindow({ playing: true, rate: 1, url: video.url });
         const end = await until(
           async () => {

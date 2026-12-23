@@ -276,7 +276,7 @@ export class PopupPage {
   }
   async close() {
     if (this.target.kind === "tab") await this.target.close();
-    else await this.target.action.close();
+    else return this.target.action.close();
   }
 }
 

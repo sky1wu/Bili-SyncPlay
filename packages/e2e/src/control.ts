@@ -76,6 +76,20 @@ export function traffic(
   );
   return matches;
 }
+export function explicitSeek(
+  f: Packet,
+  before: number,
+  at: number,
+  playing: boolean,
+  rate: number,
+) {
+  const advance = playing ? ((f.at - at) * rate) / 1000 : 0;
+  return (
+    f.intent === "explicit-seek" &&
+    f.at >= at &&
+    Math.abs((f.position ?? NaN) - before - advance - 5) <= timing.playing
+  );
+}
 export async function drive(
   l: Lab,
   side: Side,
@@ -96,6 +110,25 @@ export async function drive(
     url: video.url,
     minimum: button === "Seek" ? before[side].time + 4.8 : undefined,
   };
+  const resultFrame = (f: Packet) =>
+    !f.up &&
+    f.type === "room:state" &&
+    f.at >= start &&
+    f.sent > 0 &&
+    f.rate === rate &&
+    f.state === (playing ? "playing" : "paused") &&
+    (button !== "Seek" ||
+      explicitSeek(f, before[side].time, before.at, playing, rate)) &&
+    (button !== "Rate" || f.intent === "explicit-ratechange") &&
+    l.links[side].packets.some(
+      (w) =>
+        w.up &&
+        w.type === "playback:update" &&
+        w.at >= start &&
+        w.actor === f.actor &&
+        w.seq === f.seq &&
+        w.intent === f.intent,
+    );
   const steady = stableWindow(target);
   const end = await until(
     async () => {
@@ -103,13 +136,7 @@ export async function drive(
       if (
         restore &&
         l.links[other(side)].packets.some(
-          (f) =>
-            !f.up &&
-            f.at >= start &&
-            f.sent - f.at >= 1450 &&
-            f.rate === rate &&
-            f.state === (playing ? "playing" : "paused") &&
-            (f.position ?? 0) >= (target.minimum ?? 0),
+          (f) => resultFrame(f) && f.sent - f.at >= 1450,
         )
       ) {
         restore();
@@ -126,12 +153,7 @@ export async function drive(
     start,
     delayed && playing ? rate : undefined,
   );
-  const frame = matches.find(
-    (f) =>
-      f.rate === rate &&
-      f.state === (playing ? "playing" : "paused") &&
-      (f.position ?? 0) >= (target.minimum ?? 0),
-  );
+  const frame = matches.find(resultFrame);
   assert.ok(frame, "no broadcast for expected action");
   return { start, end, frame, side, rate, playing };
 }
