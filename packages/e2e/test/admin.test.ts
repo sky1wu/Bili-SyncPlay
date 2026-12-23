@@ -2,7 +2,20 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { catalog } from "../src/catalog.js";
 import { verifyAdminScope } from "../src/operations.js";
-import { spaced } from "../src/admin-page.js";
+import {
+  fillSecret,
+  redactSecretText,
+  sanitizeSecretError,
+  spaced,
+} from "../src/admin-page.js";
+import { startedRequests, type AdminRequest } from "../src/admin-browser.js";
+import {
+  expectedRoomOrder,
+  isAuditLogListResult,
+  isEventListResult,
+  isRoomDetail,
+  isRoomListResult,
+} from "../src/admin-fixtures.js";
 
 const adminIds = ["040", "041", "042", "043", "044", "045"].map(
   (id) => "REQ-F" + id,
@@ -63,4 +76,227 @@ test("Ant Design's spaced two-character button labels still match", () => {
   assert.ok(spaced("登录").test("登录"));
   assert.ok(!spaced("登录").test("注册"));
   assert.ok(spaced("重试").test("重 试"));
+});
+
+test("sensitive input failures never expose the typed value", async () => {
+  const secret = "pw-Secret-123!";
+  const leaked = new Error(
+    'locator.fill: Timeout 10000ms exceeded. waiting for fill("' +
+      secret +
+      '")',
+  );
+  leaked.stack = "Error: " + leaked.message + "\n    at fill";
+  const sanitized = sanitizeSecretError(leaked, [secret]);
+  assert.ok(!sanitized.message.includes(secret));
+  assert.ok(!String(sanitized.stack).includes(secret));
+  assert.ok(!String(sanitized.stack).includes(encodeURIComponent(secret)));
+  assert.equal(sanitized.cause, undefined);
+  assert.match(sanitized.message, /\[redacted\]/);
+  assert.equal(
+    redactSecretText("x=" + encodeURIComponent(secret), [secret]),
+    "x=[redacted]",
+  );
+
+  let captured: unknown;
+  try {
+    await fillSecret(
+      {
+        fill: async () => {
+          throw leaked;
+        },
+      },
+      secret,
+    );
+  } catch (error) {
+    captured = error;
+  }
+  assert.ok(captured instanceof Error);
+  assert.ok(!captured.message.includes(secret));
+  assert.ok(!String(captured.stack).includes(secret));
+  assert.equal(captured.cause, undefined);
+});
+
+test("absence checks count started requests even while they are still in flight", () => {
+  const inFlight: AdminRequest = {
+    seq: 0,
+    method: "POST",
+    path: "/api/admin/rooms/ROOM1/close",
+    search: {},
+    resourceType: "fetch",
+    at: 1,
+    bearer: "same",
+  };
+  const settled: AdminRequest = {
+    ...inFlight,
+    seq: 1,
+    at: 2,
+    status: 200,
+    settledAt: 3,
+  };
+  const records = [inFlight, settled];
+  const governance = (request: AdminRequest) =>
+    request.method === "POST" && request.path.startsWith("/api/admin/rooms/");
+  assert.equal(startedRequests(records, 0, governance).length, 2);
+  assert.equal(
+    records.filter(
+      (request) =>
+        request.status !== undefined || request.failure !== undefined,
+    ).length,
+    1,
+  );
+  assert.equal(startedRequests(records, 1, governance).length, 1);
+});
+
+test("expected room order is derived from fixture metadata, not the API", () => {
+  const rooms = [
+    {
+      code: "A",
+      createdAt: 1,
+      lastActiveAt: 10,
+      memberCount: 2,
+      expired: false,
+    },
+    {
+      code: "B",
+      createdAt: 2,
+      lastActiveAt: 30,
+      memberCount: 1,
+      expired: false,
+    },
+    {
+      code: "C",
+      createdAt: 3,
+      lastActiveAt: 20,
+      memberCount: 3,
+      expired: false,
+    },
+    {
+      code: "D",
+      createdAt: 4,
+      lastActiveAt: 40,
+      memberCount: 1,
+      expired: false,
+    },
+    { code: "E", createdAt: 0, lastActiveAt: 0, memberCount: 0, expired: true },
+  ];
+  assert.deepEqual(
+    expectedRoomOrder(rooms, { sortBy: "createdAt", sortOrder: "asc" }),
+    ["A", "B", "C", "D"],
+  );
+  assert.deepEqual(
+    expectedRoomOrder(rooms, { sortBy: "createdAt", sortOrder: "desc" }),
+    ["D", "C", "B", "A"],
+  );
+  assert.deepEqual(
+    expectedRoomOrder(rooms, { sortBy: "lastActiveAt", sortOrder: "asc" }),
+    ["A", "C", "B", "D"],
+  );
+  assert.deepEqual(
+    expectedRoomOrder(rooms, { sortBy: "lastActiveAt", sortOrder: "desc" }),
+    ["D", "B", "C", "A"],
+  );
+  // Stable member-count sort over the requested last-active ordering.
+  assert.deepEqual(
+    expectedRoomOrder(rooms, { sortBy: "memberCount", sortOrder: "asc" }),
+    ["B", "D", "A", "C"],
+  );
+  assert.deepEqual(
+    expectedRoomOrder(rooms, { sortBy: "memberCount", sortOrder: "desc" }),
+    ["C", "A", "D", "B"],
+  );
+  assert.notDeepEqual(
+    expectedRoomOrder(rooms, { sortBy: "memberCount", sortOrder: "asc" }),
+    expectedRoomOrder(rooms, { sortBy: "createdAt", sortOrder: "asc" }),
+  );
+  assert.deepEqual(
+    expectedRoomOrder(rooms, {
+      sortBy: "createdAt",
+      sortOrder: "asc",
+      includeExpired: true,
+    }),
+    ["E", "A", "B", "C", "D"],
+  );
+  assert.deepEqual(
+    expectedRoomOrder(rooms, {
+      sortBy: "createdAt",
+      sortOrder: "asc",
+      includeExpired: true,
+      page: 2,
+      pageSize: 2,
+    }),
+    ["B", "C"],
+  );
+});
+
+test("admin fixture responses are validated at runtime instead of cast", () => {
+  const room = {
+    roomCode: "A",
+    createdAt: 1,
+    lastActiveAt: 2,
+    memberCount: 1,
+    isActive: true,
+    expiresAt: null,
+    ownerDisplayName: "Owner",
+    ownerMemberId: "m1",
+    sharedVideo: null,
+    playback: null,
+  };
+  assert.ok(
+    isRoomListResult({
+      items: [room],
+      pagination: { page: 1, pageSize: 20, total: 1 },
+    }),
+  );
+  assert.ok(
+    !isRoomListResult({
+      items: [{ ...room, roomCode: 123 }],
+      pagination: { page: 1, pageSize: 20, total: 1 },
+    }),
+  );
+  assert.ok(!isRoomListResult({ items: [room] }));
+  const detail = {
+    room,
+    members: [
+      {
+        sessionId: "s1",
+        memberId: "m1",
+        displayName: "Owner",
+        joinedAt: 1,
+        remoteAddress: null,
+        origin: null,
+      },
+    ],
+    recentEvents: [],
+  };
+  assert.ok(isRoomDetail(detail));
+  assert.ok(!isRoomDetail({ ...detail, members: [{ sessionId: "s1" }] }));
+  const event = {
+    id: "e1",
+    timestamp: "2026-01-01T00:00:00.000Z",
+    event: "room_created",
+    roomCode: null,
+    sessionId: null,
+    remoteAddress: null,
+    origin: null,
+    result: "ok",
+    details: {},
+  };
+  assert.ok(isEventListResult({ items: [event], total: 1 }));
+  assert.ok(
+    !isEventListResult({ items: [{ ...event, details: "bad" }], total: 1 }),
+  );
+  const audit = {
+    id: "a1",
+    timestamp: "2026-01-01T00:00:00.000Z",
+    actor: { adminId: "admin-1", username: "ops", role: "admin" },
+    action: "close_room",
+    targetType: "room",
+    targetId: "A",
+    request: { reason: "test" },
+    result: "ok",
+  };
+  assert.ok(isAuditLogListResult({ items: [audit], total: 1 }));
+  assert.ok(
+    !isAuditLogListResult({ items: [{ ...audit, actor: {} }], total: 1 }),
+  );
 });

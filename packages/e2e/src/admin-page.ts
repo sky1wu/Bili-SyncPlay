@@ -15,6 +15,52 @@ export function spaced(text: string) {
   );
 }
 
+function secretVariants(secret: string) {
+  return [
+    secret,
+    JSON.stringify(secret).slice(1, -1),
+    encodeURIComponent(secret),
+  ].filter((value, index, all) => value && all.indexOf(value) === index);
+}
+
+/** Redacts secrets from diagnostic text, including JSON/URL escaped forms. */
+export function redactSecretText(text: string, secrets: readonly string[]) {
+  let redacted = text;
+  for (const secret of secrets)
+    for (const variant of secretVariants(secret))
+      redacted = redacted.replaceAll(variant, "[redacted]");
+  return redacted;
+}
+
+/**
+ * Builds a fresh error without the original cause chain. Playwright's fill()
+ * timeout includes the value being typed, which would otherwise leak a
+ * password through message/stack printed by the runner.
+ */
+export function sanitizeSecretError(
+  error: unknown,
+  secrets: readonly string[],
+) {
+  const raw = error instanceof Error ? error.message : String(error);
+  const clean = new Error(redactSecretText(raw, secrets));
+  if (error instanceof Error) {
+    clean.name = error.name;
+    if (error.stack) clean.stack = redactSecretText(error.stack, secrets);
+  }
+  return clean;
+}
+
+export async function fillSecret(
+  locator: Pick<Locator, "fill">,
+  value: string,
+) {
+  try {
+    await locator.fill(value);
+  } catch (error) {
+    throw sanitizeSecretError(error, [value]);
+  }
+}
+
 export const NAV_TARGETS = {
   overview: { label: "概览", path: "/admin-next/overview", marker: "连接数" },
   rooms: {
@@ -136,9 +182,10 @@ export class AdminPage {
   }
   async fillLogin(username: string, password: string) {
     await this.page.locator('input[autocomplete="username"]').fill(username);
-    await this.page
-      .locator('input[autocomplete="current-password"]')
-      .fill(password);
+    await fillSecret(
+      this.page.locator('input[autocomplete="current-password"]'),
+      password,
+    );
   }
   async submitLogin() {
     await this.page

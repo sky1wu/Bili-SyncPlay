@@ -36,7 +36,12 @@ export const adminGovernanceCancel: Scenario = {
     const lab = await createAdminExtensionLab(run, output, metadata, {
       ...SEED_SERVER_OPTIONS,
     });
-    const session = await launchAdminSession(run, output, lab.service);
+    const session = await launchAdminSession(
+      run,
+      output,
+      lab.service,
+      metadata,
+    );
     const admin = new AdminPage(session);
     const ops = operations(run, output, metadata, "admin-governance-cancel");
     const { operation } = ops;
@@ -44,17 +49,6 @@ export const adminGovernanceCancel: Scenario = {
     run.defer(() => {
       for (const client of extraClients) client.close();
     });
-    const settled = (
-      mark: number,
-      predicate: (item: AdminRequest) => boolean,
-    ) =>
-      session
-        .since(mark)
-        .filter(
-          (item) =>
-            predicate(item) &&
-            (item.status !== undefined || item.failure !== undefined),
-        );
     const reloadRooms = async () => {
       await admin.page.goto(lab.service.adminUrl + "rooms", {
         waitUntil: "domcontentloaded",
@@ -137,7 +131,7 @@ export const adminGovernanceCancel: Scenario = {
           .reasonModal(titles.modalTitle)
           .isVisible()
           .catch(() => false)),
-        requests: settled(mark, governancePost),
+        requests: session.started(mark, governancePost),
         roomsUnchanged:
           JSON.stringify(before.rooms) === JSON.stringify(after.rooms),
         clientUnchanged:
@@ -557,8 +551,12 @@ export const adminGovernanceCancel: Scenario = {
         requests: session.requests,
         tokenCaptured: session.token.length > 0,
       });
-      await output.json("server", { events: lab.service.events });
+      await output.json("server", {
+        events: await lab.service.collectEvents(),
+      });
       if (!session.page.isClosed()) await output.capture(session.page, "admin");
+      if (!lab.client.page.isClosed())
+        await output.capture(lab.client.page, "member-page");
     }
   },
 };

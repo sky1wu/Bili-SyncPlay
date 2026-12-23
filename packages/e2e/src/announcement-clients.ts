@@ -42,10 +42,13 @@ type StoredAnnouncement = {
 
 type BannerState = {
   present: boolean;
+  visible: boolean;
   message: string;
   meta: string;
   parentIsBody: boolean;
   inFullscreen: boolean;
+  messageWidth: number;
+  messageHeight: number;
 };
 
 async function pageBanner(page: Page): Promise<BannerState> {
@@ -57,8 +60,45 @@ async function pageBanner(page: Page): Promise<BannerState> {
       if (!bar) continue;
       const message = bar.querySelector(".announcement-message");
       const meta = bar.querySelector(".announcement-meta");
+      const barStyle = getComputedStyle(bar);
+      const barRect = bar.getBoundingClientRect();
+      const messageStyle = message ? getComputedStyle(message) : null;
+      const messageRect = message?.getBoundingClientRect();
+      const barVisible =
+        !(bar as HTMLElement).hidden &&
+        barStyle.display !== "none" &&
+        barStyle.visibility !== "hidden" &&
+        barStyle.visibility !== "collapse" &&
+        Number(barStyle.opacity) !== 0 &&
+        barRect.width >= 1 &&
+        barRect.height >= 1 &&
+        (typeof bar.checkVisibility !== "function" ||
+          bar.checkVisibility({
+            checkOpacity: true,
+            checkVisibilityCSS: true,
+          }));
+      const messageVisible =
+        !!message &&
+        !!messageStyle &&
+        !(message as HTMLElement).hidden &&
+        messageStyle.display !== "none" &&
+        messageStyle.visibility !== "hidden" &&
+        messageStyle.visibility !== "collapse" &&
+        Number(messageStyle.opacity) !== 0 &&
+        !!messageRect &&
+        messageRect.width >= 20 &&
+        messageRect.height >= 10 &&
+        (typeof message.checkVisibility !== "function" ||
+          message.checkVisibility({
+            checkOpacity: true,
+            checkVisibilityCSS: true,
+          }));
       return {
         present: true,
+        visible:
+          barVisible &&
+          messageVisible &&
+          (message?.textContent?.trim().length ?? 0) > 0,
         message: message?.textContent ?? "",
         meta:
           meta && (meta as HTMLElement).hidden === false
@@ -68,14 +108,19 @@ async function pageBanner(page: Page): Promise<BannerState> {
         inFullscreen:
           document.fullscreenElement !== null &&
           host.parentElement === document.fullscreenElement,
+        messageWidth: messageRect?.width ?? 0,
+        messageHeight: messageRect?.height ?? 0,
       };
     }
     return {
       present: false,
+      visible: false,
       message: "",
       meta: "",
       parentIsBody: false,
       inFullscreen: false,
+      messageWidth: 0,
+      messageHeight: 0,
     };
   });
 }
@@ -116,7 +161,12 @@ export const announcementClients: Scenario = {
       return view.joined && view.connected;
     }, "popup2 joined");
 
-    const adminSession = await launchAdminSession(run, output, lab.service);
+    const adminSession = await launchAdminSession(
+      run,
+      output,
+      lab.service,
+      metadata,
+    );
     const admin = new AdminPage(adminSession);
     const ops = operations(run, output, metadata, "announcement-clients");
     const { operation } = ops;
@@ -269,8 +319,8 @@ export const announcementClients: Scenario = {
         async () => {
           const banner = await pageBanner(page);
           return message === null
-            ? !banner.present
-            : banner.present && banner.message === message
+            ? !banner.visible
+            : banner.visible && banner.message === message
               ? banner
               : false;
         },
@@ -314,7 +364,7 @@ export const announcementClients: Scenario = {
             !banner.warning &&
             color.toLowerCase() === "#2563eb" &&
             (await popup1.badgeText()) === "!" &&
-            !(await pageBanner(page1)).present &&
+            !(await pageBanner(page1)).visible &&
             (await popup2.announcement()).message === message,
         );
       });
@@ -372,7 +422,7 @@ export const announcementClients: Scenario = {
             banner.warning &&
             !banner.info &&
             color.toLowerCase() === "#ea580c" &&
-            bodyBanner.present &&
+            bodyBanner.visible &&
             bodyBanner.parentIsBody &&
             fullBanner.inFullscreen &&
             restored.parentIsBody,
@@ -417,7 +467,7 @@ export const announcementClients: Scenario = {
             color.toLowerCase() === "#2563eb" &&
             state !== null &&
             state.id !== old.id &&
-            !(await pageBanner(page1)).present,
+            !(await pageBanner(page1)).visible,
         );
       });
 
@@ -446,7 +496,7 @@ export const announcementClients: Scenario = {
           "peer-result",
           !(await popup1.announcement()).visible &&
             (await popup1.badgeText()) === "" &&
-            !(await pageBanner(page1)).present &&
+            !(await pageBanner(page1)).visible &&
             (await getCurrent()) === null,
         );
       });
@@ -467,7 +517,7 @@ export const announcementClients: Scenario = {
           async () => {
             const banner = await popup1.announcement();
             const page = await pageBanner(page1);
-            return !banner.visible && !page.present ? true : false;
+            return !banner.visible && !page.visible ? true : false;
           },
           "announcement expires on clients",
           12000,
@@ -484,7 +534,7 @@ export const announcementClients: Scenario = {
             visible.warning &&
             hidden === true &&
             (await popup1.badgeText()) === "" &&
-            !(await pageBanner(page1)).present,
+            !(await pageBanner(page1)).visible,
         );
       });
 
@@ -521,18 +571,19 @@ export const announcementClients: Scenario = {
           const hiddenImmediately =
             !(await popup1.announcement()).visible &&
             (await popup1.badgeText()) === "" &&
-            !(await pageBanner(page1)).present;
+            !(await pageBanner(page1)).visible;
           await delay(STABILITY_MS + 100);
           const elapsed = performance.now() - started;
           const stayedHidden =
             elapsed >= STABILITY_MS &&
             !(await popup1.announcement()).visible &&
             (await popup1.badgeText()) === "" &&
-            !(await pageBanner(page1)).present;
+            !(await pageBanner(page1)).visible;
           const otherUnaffected =
             (await popup2.announcement()).visible &&
             (await popup2.announcement()).message === message &&
             (await popup2.badgeText()) === "!" &&
+            (await pageBanner(page2)).visible &&
             (await pageBanner(page2)).message === message;
           // Same-ID memory: leave and rejoin this client only.
           await popup1.leave();
@@ -546,7 +597,7 @@ export const announcementClients: Scenario = {
           const sameIdHiddenAfterRejoin =
             !(await popup1.announcement()).visible &&
             (await popup1.badgeText()) === "" &&
-            !(await pageBanner(page1)).present &&
+            !(await pageBanner(page1)).visible &&
             (await popup2.announcement()).message === message;
           // A new ID is not covered by the remembered dismissal.
           const nextMessage = "new id after dismiss " + randomUUID();
@@ -633,9 +684,15 @@ export const announcementClients: Scenario = {
         requests: adminSession.requests,
         tokenCaptured: adminSession.token.length > 0,
       });
-      await output.json("server", { events: lab.service.events });
+      await output.json("server", {
+        events: await lab.service.collectEvents(),
+      });
       if (!adminSession.page.isClosed())
         await output.capture(adminSession.page, "admin");
+      if (!lab.client.page.isClosed())
+        await output.capture(lab.client.page, "member-page");
+      if (!second.page.isClosed())
+        await output.capture(second.page, "member2-page");
     }
   },
 };

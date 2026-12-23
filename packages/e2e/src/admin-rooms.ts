@@ -3,7 +3,7 @@ import { until } from "../../../bench/spike/runtime.mjs";
 import { launchAdminSession, type AdminRequest } from "./admin-browser.js";
 import {
   SEED_SERVER_OPTIONS,
-  listRooms,
+  expectedRoomOrder,
   seedRooms,
   type Clock,
 } from "./admin-fixtures.js";
@@ -55,7 +55,7 @@ export const adminRooms: Scenario = {
     await service.start([SEED_ORIGIN]);
     const seeded = await seedRooms(service, clock, start);
     run.defer(() => seeded.close());
-    const session = await launchAdminSession(run, output, service);
+    const session = await launchAdminSession(run, output, service, metadata);
     const admin = new AdminPage(session);
     const ops = operations(run, output, metadata, "admin-rooms");
     const { operation } = ops;
@@ -77,27 +77,28 @@ export const adminRooms: Scenario = {
       label: string,
       timeout = 8000,
     ) => until(() => settled(mark, predicate)[0], label, timeout);
-    const effectiveSort = () => {
+    const effectiveSort = (): {
+      sortBy: "createdAt" | "lastActiveAt" | "memberCount";
+      sortOrder: "asc" | "desc";
+    } => {
       const search = admin.search();
       return {
-        sortBy: search.sortBy ?? "lastActiveAt",
+        sortBy:
+          search.sortBy === "createdAt" || search.sortBy === "memberCount"
+            ? search.sortBy
+            : "lastActiveAt",
         sortOrder: search.sortOrder === "asc" ? "asc" : "desc",
       };
     };
-    const expectedRows = async (query: {
-      sortBy: string;
-      sortOrder: string;
+    // Expected order comes from independent fixture metadata, never the API
+    // being tested.
+    const expectedRows = (query: {
+      sortBy: "createdAt" | "lastActiveAt" | "memberCount";
+      sortOrder: "asc" | "desc";
       page?: number;
       pageSize?: number;
       includeExpired?: boolean;
-    }) =>
-      (
-        await listRooms(service, seeded.token, {
-          pageSize: 20,
-          page: 1,
-          ...query,
-        })
-      ).items.map((item) => item.roomCode);
+    }) => expectedRoomOrder([...seeded.rooms, seeded.expired], query);
     const waitRowKeys = async (expected: string[], label: string) =>
       until(async () => {
         const keys = await admin.rowKeys(await admin.roomsTable());
@@ -304,12 +305,12 @@ export const adminRooms: Scenario = {
           );
           await check(
             "rooms-query",
-            settled(mark, isList).length === 0 &&
+            session.started(mark, isList).length === 0 &&
               (await admin.rowKeys(await admin.roomsTable())).length === 20,
           );
           await check(
             "detail-query",
-            settled(mark, isDetail).length === 0 &&
+            session.started(mark, isDetail).length === 0 &&
               (await admin.page.locator(".ant-drawer-title").innerText()) ===
                 "房间 " + detailCode,
           );
@@ -763,7 +764,7 @@ export const adminRooms: Scenario = {
         })),
         expiredRoom: seeded.expired.code,
       });
-      await output.json("server", { events: service.events });
+      await output.json("server", { events: await service.collectEvents() });
       if (!session.page.isClosed()) await output.capture(session.page, "admin");
     }
   },

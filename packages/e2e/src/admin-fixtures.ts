@@ -1,4 +1,11 @@
 import { until } from "../../../bench/spike/runtime.mjs";
+import type {
+  AuditLogListResult,
+  EventListResult,
+  RoomDetail,
+  RoomListResult,
+  RoomSummary,
+} from "../../admin-ui/src/api/types.js";
 import type { prepareAdminServer } from "./admin-server.js";
 import { connectSeed, type SeedClient, type SeedIdentity } from "./seed.js";
 
@@ -31,6 +38,7 @@ export type SeededRoom = {
   clients: SeedClient[];
   memberCount: number;
   createdAt: number;
+  lastActiveAt: number;
   expired: boolean;
 };
 
@@ -44,53 +52,136 @@ export type SeededRooms = {
   close(): void;
 };
 
-export type RoomItem = {
-  roomCode: string;
-  createdAt: number;
-  lastActiveAt: number;
-  memberCount: number;
-  isActive: boolean;
-  expiresAt: number | null;
-  ownerDisplayName: string | null;
-  sharedVideo: unknown | null;
-};
+type UnknownRecord = Record<string, unknown>;
+function isRecord(value: unknown): value is UnknownRecord {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === "string";
+}
+export function isRoomSummary(value: unknown): value is RoomSummary {
+  return (
+    isRecord(value) &&
+    typeof value.roomCode === "string" &&
+    typeof value.createdAt === "number" &&
+    typeof value.lastActiveAt === "number" &&
+    typeof value.memberCount === "number" &&
+    typeof value.isActive === "boolean" &&
+    (value.expiresAt === null || typeof value.expiresAt === "number") &&
+    isNullableString(value.ownerDisplayName) &&
+    (value.ownerMemberId === null || typeof value.ownerMemberId === "string") &&
+    (value.sharedVideo === null || isRecord(value.sharedVideo)) &&
+    (value.playback === null || isRecord(value.playback))
+  );
+}
+export function isRoomListResult(value: unknown): value is RoomListResult {
+  return (
+    isRecord(value) &&
+    Array.isArray(value.items) &&
+    value.items.every(isRoomSummary) &&
+    isRecord(value.pagination) &&
+    typeof value.pagination.page === "number" &&
+    typeof value.pagination.pageSize === "number" &&
+    typeof value.pagination.total === "number"
+  );
+}
+export function isRoomDetail(value: unknown): value is RoomDetail {
+  return (
+    isRecord(value) &&
+    isRoomSummary(value.room) &&
+    Array.isArray(value.members) &&
+    value.members.every(
+      (member) =>
+        isRecord(member) &&
+        typeof member.sessionId === "string" &&
+        typeof member.memberId === "string" &&
+        typeof member.displayName === "string",
+    ) &&
+    Array.isArray(value.recentEvents)
+  );
+}
+export function isEventListResult(value: unknown): value is EventListResult {
+  return (
+    isRecord(value) &&
+    typeof value.total === "number" &&
+    Array.isArray(value.items) &&
+    value.items.every(
+      (item) =>
+        isRecord(item) &&
+        typeof item.id === "string" &&
+        typeof item.event === "string" &&
+        isNullableString(item.roomCode) &&
+        isNullableString(item.sessionId) &&
+        isNullableString(item.remoteAddress) &&
+        isNullableString(item.origin) &&
+        isNullableString(item.result) &&
+        isRecord(item.details),
+    )
+  );
+}
+export function isAuditLogListResult(
+  value: unknown,
+): value is AuditLogListResult {
+  return (
+    isRecord(value) &&
+    typeof value.total === "number" &&
+    Array.isArray(value.items) &&
+    value.items.every(
+      (item) =>
+        isRecord(item) &&
+        typeof item.id === "string" &&
+        typeof item.action === "string" &&
+        typeof item.targetType === "string" &&
+        typeof item.targetId === "string" &&
+        typeof item.timestamp === "string" &&
+        typeof item.result === "string" &&
+        isRecord(item.actor) &&
+        typeof item.actor.adminId === "string" &&
+        typeof item.actor.username === "string" &&
+        typeof item.actor.role === "string" &&
+        isRecord(item.request) &&
+        (item.reason === undefined || typeof item.reason === "string"),
+    )
+  );
+}
+function fixtureData<T>(
+  value: unknown,
+  guard: (value: unknown) => value is T,
+  label: string,
+): T {
+  if (!guard(value)) throw Error("Invalid " + label + " fixture response");
+  return value;
+}
+
+function querySuffix(query: Record<string, string | number | boolean>) {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query))
+    params.set(key, String(value));
+  return params.size ? "?" + params.toString() : "";
+}
 
 export async function listRooms(
   service: AdminService,
   token: string,
   query: Record<string, string | number | boolean> = {},
-) {
-  const params = new URLSearchParams();
-  for (const [key, value] of Object.entries(query))
-    params.set(key, String(value));
-  const suffix = params.size ? "?" + params.toString() : "";
-  const result = await service.api(token, "rooms" + suffix);
+): Promise<RoomListResult> {
+  const result = await service.api(token, "rooms" + querySuffix(query));
   if (result.status !== 200) throw Error("Room list fixture failed");
-  return result.data as unknown as {
-    items: RoomItem[];
-    pagination: { page: number; pageSize: number; total: number };
-  };
+  return fixtureData(result.data, isRoomListResult, "room list");
 }
 
 export async function roomDetail(
   service: AdminService,
   token: string,
   code: string,
-) {
+): Promise<{ status: number; detail: RoomDetail | undefined }> {
   const result = await service.api(token, "rooms/" + encodeURIComponent(code));
   return {
     status: result.status,
-    detail: result.data as unknown as
-      | {
-          room: RoomItem;
-          members: Array<{
-            sessionId: string;
-            memberId: string;
-            displayName: string;
-          }>;
-          recentEvents: unknown[];
-        }
-      | undefined,
+    detail:
+      result.status === 200
+        ? fixtureData(result.data, isRoomDetail, "room detail")
+        : undefined,
   };
 }
 
@@ -98,57 +189,69 @@ export async function eventList(
   service: AdminService,
   token: string,
   query: Record<string, string | number | boolean> = {},
-) {
-  const params = new URLSearchParams();
-  for (const [key, value] of Object.entries(query))
-    params.set(key, String(value));
-  const suffix = params.size ? "?" + params.toString() : "";
-  const result = await service.api(token, "events" + suffix);
+): Promise<EventListResult> {
+  const result = await service.api(token, "events" + querySuffix(query));
   if (result.status !== 200) throw Error("Event list fixture failed");
-  return result.data as unknown as {
-    items: Array<{
-      id: string;
-      event: string;
-      roomCode: string | null;
-      sessionId: string | null;
-      remoteAddress: string | null;
-      origin: string | null;
-      result: string | null;
-      details: Record<string, unknown>;
-    }>;
-    total: number;
-  };
+  return fixtureData(result.data, isEventListResult, "event list");
 }
 
 export async function auditList(
   service: AdminService,
   token: string,
   query: Record<string, string | number | boolean> = {},
-) {
-  const params = new URLSearchParams();
-  for (const [key, value] of Object.entries(query))
-    params.set(key, String(value));
-  const suffix = params.size ? "?" + params.toString() : "";
-  const result = await service.api(token, "audit-logs" + suffix);
+): Promise<AuditLogListResult> {
+  const result = await service.api(token, "audit-logs" + querySuffix(query));
   if (result.status !== 200) throw Error("Audit list fixture failed");
-  return result.data as unknown as {
-    items: Array<{
-      id: string;
-      action: string;
-      targetType: string;
-      targetId: string;
-      result: string;
-      reason?: string;
-      request?: Record<string, unknown>;
-    }>;
-    total: number;
-  };
+  return fixtureData(result.data, isAuditLogListResult, "audit list");
 }
 
 const MEMBER_COUNTS = [
   1, 0, 3, 2, 0, 4, 1, 2, 0, 3, 1, 0, 2, 4, 1, 0, 3, 2, 1, 0, 4, 2, 3,
 ];
 const BUMP_ORDER = [2, 6, 10, 14, 18, 22];
+
+/**
+ * Computes expected room order from independent fixture metadata only. It
+ * never calls the admin API under test. Member-count sorting mirrors the
+ * documented stable sort over the requested last-active ordering, so ties in
+ * member count remain deterministic.
+ */
+export function expectedRoomOrder(
+  rooms: ReadonlyArray<
+    Pick<
+      SeededRoom,
+      "code" | "memberCount" | "createdAt" | "lastActiveAt" | "expired"
+    >
+  >,
+  options: {
+    sortBy: "createdAt" | "lastActiveAt" | "memberCount";
+    sortOrder: "asc" | "desc";
+    page?: number;
+    pageSize?: number;
+    includeExpired?: boolean;
+  },
+) {
+  const factor = options.sortOrder === "asc" ? 1 : -1;
+  const ordered = rooms.filter(
+    (room) => !room.expired || options.includeExpired === true,
+  );
+  if (options.sortBy === "memberCount") {
+    ordered.sort(
+      (left, right) => (left.lastActiveAt - right.lastActiveAt) * factor,
+    );
+    ordered.sort(
+      (left, right) => (left.memberCount - right.memberCount) * factor,
+    );
+  } else {
+    const field = options.sortBy;
+    ordered.sort((left, right) => (left[field] - right[field]) * factor);
+  }
+  const page = options.page ?? 1;
+  const pageSize = options.pageSize ?? 20;
+  return ordered
+    .slice((page - 1) * pageSize, page * pageSize)
+    .map((room) => room.code);
+}
 
 /**
  * Populates rooms through the real WebSocket protocol. Created-at order is
@@ -187,6 +290,7 @@ export async function seedRooms(
     );
   }, "expired seed room becomes empty");
   expiredClient.close();
+  const expiredAt = start - 30 * 60_000;
   const expired: SeededRoom = {
     index: -1,
     code: expiredIdentity.roomCode,
@@ -195,7 +299,8 @@ export async function seedRooms(
     ownerClient: expiredClient,
     clients: [expiredClient],
     memberCount: 0,
-    createdAt: start - 30 * 60_000,
+    createdAt: expiredAt,
+    lastActiveAt: expiredAt,
     expired: true,
   };
 
@@ -227,6 +332,7 @@ export async function seedRooms(
       clients: roomClients,
       memberCount: count,
       createdAt,
+      lastActiveAt: createdAt,
       expired: false,
     };
     if (count === 0) {
@@ -258,6 +364,7 @@ export async function seedRooms(
       "Seed Video " + String(index + 1).padStart(2, "0") + " active",
       "BV1seed" + String(index + 1).padStart(4, "0"),
     );
+    room.lastActiveAt = clock.now;
   }
   clock.now = start + 360_000;
   token = await service.apiLogin();

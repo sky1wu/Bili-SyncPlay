@@ -24,7 +24,7 @@ function roleScenario(role: AdminRole): Scenario {
       const owner = await connectSeed(service.wsUrl);
       const identity = await owner.create("RoleOwner");
       run.defer(() => owner.close());
-      const session = await launchAdminSession(run, output, service);
+      const session = await launchAdminSession(run, output, service, metadata);
       const admin = new AdminPage(session);
       const ops = operations(run, output, metadata, "admin-role-" + role);
       const { operation } = ops;
@@ -261,7 +261,7 @@ function roleScenario(role: AdminRole): Scenario {
           role,
           roomCode: identity.roomCode,
         });
-        await output.json("server", { events: service.events });
+        await output.json("server", { events: await service.collectEvents() });
         if (!session.page.isClosed())
           await output.capture(session.page, "admin");
       }

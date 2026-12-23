@@ -19,7 +19,12 @@ export const adminGovernanceClients: Scenario = {
     const lab = await createAdminExtensionLab(run, output, metadata, {
       ...SEED_SERVER_OPTIONS,
     });
-    const session = await launchAdminSession(run, output, lab.service);
+    const session = await launchAdminSession(
+      run,
+      output,
+      lab.service,
+      metadata,
+    );
     const admin = new AdminPage(session);
     const ops = operations(run, output, metadata, "admin-governance-clients");
     const { operation } = ops;
@@ -139,6 +144,8 @@ export const adminGovernanceClients: Scenario = {
       await admin.waitReasonModal(title);
       return {
         title,
+        displayName: member.displayName,
+        sessionId: member.sessionId,
         path:
           kind === "kick-member"
             ? "/api/admin/rooms/" +
@@ -347,12 +354,22 @@ export const adminGovernanceClients: Scenario = {
                 room.code,
                 room.identity.memberId,
               );
-              const request = await confirmModalAndWait(
+              await confirmModalAndWait(
                 opened.title,
                 mark,
                 opened.path,
                 "observe disconnect session",
               );
+              const toast = await admin.isVisible(
+                "已断开 " + opened.displayName + " 的会话。",
+              );
+              const memberRowGone = await until(
+                async () =>
+                  (await (await admin.drawerRow(opened.sessionId)).count()) ===
+                  0,
+                "disconnected member row removed",
+                5000,
+              ).catch(() => false);
               await closeDrawerIfOpen();
               await waitPopupError(
                 popup,
@@ -375,7 +392,7 @@ export const adminGovernanceClients: Scenario = {
               }
               await check(
                 "initiator-visible",
-                request.status === 200 && request.bearer === "same",
+                toast === true && memberRowGone === true,
               );
               if (aspect === "clear-room") {
                 await check(
@@ -627,8 +644,12 @@ export const adminGovernanceClients: Scenario = {
         requests: session.requests,
         tokenCaptured: session.token.length > 0,
       });
-      await output.json("server", { events: lab.service.events });
+      await output.json("server", {
+        events: await lab.service.collectEvents(),
+      });
       if (!session.page.isClosed()) await output.capture(session.page, "admin");
+      if (!lab.client.page.isClosed())
+        await output.capture(lab.client.page, "member-page");
     }
   },
 };

@@ -37,6 +37,8 @@ export async function createAdminExtensionLab(
     output,
   );
   metadata.browser = client.context.browser()?.version();
+  metadata.extensionId = client.origin.slice("chrome-extension://".length);
+  metadata.extensionOrigin = client.origin;
   metadata.origins = [client.origin, SEED_ORIGIN];
   // A shared video auto-opens in the member tab. Keep that navigation local
   // and harmless so the real popup can still be opened afterwards.
@@ -50,6 +52,8 @@ export async function createAdminExtensionLab(
     route.fulfill({ json: { code: -101, data: { isLogin: false } } }),
   );
   await service.start([client.origin, SEED_ORIGIN]);
+  metadata.port = new URL(service.httpUrl).port;
+  metadata.adminOrigin = new URL(service.httpUrl).origin;
   const network = await link(run, service.wsUrl, client.origin);
   const setupPopup = await client.open(service.bootstrap);
   await setupPopup.configure(network.url);

@@ -23,7 +23,7 @@ export const adminPages: Scenario = {
       announcementPollIntervalMs: 500,
     });
     await service.start();
-    const session = await launchAdminSession(run, output, service);
+    const session = await launchAdminSession(run, output, service, metadata);
     const admin = new AdminPage(session);
     const ops = operations(run, output, metadata, "admin-pages");
     const { operation } = ops;
@@ -196,12 +196,12 @@ export const adminPages: Scenario = {
           );
           await check(
             "overview-query",
-            settled(mark, overviewQuery).length === 0 &&
+            session.started(mark, overviewQuery).length === 0 &&
               (await admin.isVisible("连接数")),
           );
           await check(
             "readyz-query",
-            settled(mark, readyQuery).length === 0 &&
+            session.started(mark, readyQuery).length === 0 &&
               (await admin.isVisible("连接数")),
           );
         },
@@ -390,7 +390,7 @@ export const adminPages: Scenario = {
         requests: session.requests,
         tokenCaptured: session.token.length > 0,
       });
-      await output.json("server", { events: service.events });
+      await output.json("server", { events: await service.collectEvents() });
       if (!session.page.isClosed()) await output.capture(session.page, "admin");
     }
   },

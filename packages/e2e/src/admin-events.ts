@@ -90,7 +90,7 @@ export const adminEvents: Scenario = {
     const origin = sample.origin ?? SEED_ORIGIN;
     const result = sample.result ?? "ok";
 
-    const session = await launchAdminSession(run, output, service);
+    const session = await launchAdminSession(run, output, service, metadata);
     const admin = new AdminPage(session);
     const ops = operations(run, output, metadata, "admin-events");
     const { operation } = ops;
@@ -239,7 +239,7 @@ export const adminEvents: Scenario = {
           );
           await check(
             "events-query",
-            settled(mark, isEvents).length === 0 &&
+            session.started(mark, isEvents).length === 0 &&
               (await rows()).length === 20,
           );
         },
@@ -601,7 +601,7 @@ export const adminEvents: Scenario = {
           result,
         },
       });
-      await output.json("server", { events: service.events });
+      await output.json("server", { events: await service.collectEvents() });
       if (!session.page.isClosed()) await output.capture(session.page, "admin");
     }
   },

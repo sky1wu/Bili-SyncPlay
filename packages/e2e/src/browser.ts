@@ -139,8 +139,15 @@ export class PopupPage {
       const banner=document.querySelector('#announcement-banner');
       const message=document.querySelector('#announcement-message');
       const meta=document.querySelector('#announcement-meta');
+      const visible=(el,minWidth,minHeight)=>{
+        if(!el||el.hidden)return false;
+        const style=getComputedStyle(el);
+        const rect=el.getBoundingClientRect();
+        if(style.display==='none'||style.visibility==='hidden'||style.visibility==='collapse'||Number(style.opacity)===0||rect.width<minWidth||rect.height<minHeight)return false;
+        return typeof el.checkVisibility!=='function'||el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});
+      };
       return {
-        visible: !!banner && !banner.hidden && banner.checkVisibility(),
+        visible: visible(banner,1,1)&&visible(message,20,10)&&(message?.textContent?.trim().length??0)>0,
         message: message?.textContent ?? '',
         meta: !!meta && !meta.hidden ? meta.textContent ?? '' : '',
         warning: !!banner && banner.classList.contains('is-warning'),

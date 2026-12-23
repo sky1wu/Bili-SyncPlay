@@ -1,6 +1,6 @@
 import { mkdtemp } from "node:fs/promises";
 import { join } from "node:path";
-import type { Request, Response } from "playwright-core";
+import type { Request, Response, Route } from "playwright-core";
 import { launch } from "../../../bench/spike/browser.mjs";
 import { dispose, until } from "../../../bench/spike/runtime.mjs";
 import type { Diagnostics } from "./artifacts.js";
@@ -25,6 +25,7 @@ export type AdminRequest = {
   at: number;
   bearer: BearerClass;
   status?: number;
+  settledAt?: number;
   ok?: boolean;
   failure?: string;
   identity?: { username: string; role: string };
@@ -37,6 +38,21 @@ type FailureRule = {
   mode: "status" | "abort";
   status: number;
 };
+
+type HoldRule = {
+  match: (url: URL) => boolean;
+  remaining: number;
+  run: (route: Route) => Promise<void>;
+};
+
+/** Absence checks use started requests, including ones that have not settled. */
+export function startedRequests(
+  records: readonly AdminRequest[],
+  mark: number,
+  predicate: (request: AdminRequest) => boolean,
+) {
+  return records.slice(mark).filter(predicate);
+}
 
 function matcherFor(pattern: string | RegExp | ((url: URL) => boolean)) {
   if (typeof pattern === "function") return pattern;
@@ -55,6 +71,7 @@ export async function launchAdminSession(
   run: Run,
   output: Diagnostics,
   service: AdminService,
+  metadata?: Record<string, unknown>,
 ) {
   const clean: Disposer[] = [];
   const home = await mkdtemp(join(run.runtime, "admin-"));
@@ -65,9 +82,20 @@ export async function launchAdminSession(
   await page.setViewportSize({ width: 1440, height: 1000 });
   page.setDefaultTimeout(10_000);
   const origin = new URL(service.httpUrl).origin;
+  if (metadata) {
+    const version = context.browser()?.version();
+    if (version) {
+      metadata.adminBrowser = version;
+      metadata.browser ??= version;
+    }
+    metadata.adminOrigin = origin;
+    metadata.origins ??= [];
+    metadata.port ??= new URL(service.httpUrl).port;
+  }
   const requests: AdminRequest[] = [];
   const pending = new Map<Request, AdminRequest>();
   const rules: FailureRule[] = [];
+  const holds: HoldRule[] = [];
   let token = "";
   let seq = 0;
 
@@ -75,6 +103,13 @@ export async function launchAdminSession(
     (url) => url.origin === origin,
     async (route) => {
       const url = new URL(route.request().url());
+      const hold = holds.find(
+        (candidate) => candidate.remaining > 0 && candidate.match(url),
+      );
+      if (hold) {
+        hold.remaining--;
+        return hold.run(route);
+      }
       const rule = rules.find(
         (candidate) => candidate.remaining > 0 && candidate.match(url),
       );
@@ -125,6 +160,7 @@ export async function launchAdminSession(
     const record = pending.get(response.request());
     if (!record) return;
     record.status = response.status();
+    record.settledAt = performance.now();
     record.ok = response.status() >= 200 && response.status() < 300;
     const path = record.path;
     if (
@@ -172,6 +208,7 @@ export async function launchAdminSession(
     const record = pending.get(request);
     if (!record) return;
     const reason = request.failure()?.errorText ?? "failed";
+    record.settledAt = performance.now();
     record.failure = /abort/i.test(reason) ? "aborted" : "network";
   });
 
@@ -191,6 +228,35 @@ export async function launchAdminSession(
     },
     since(mark: number) {
       return requests.slice(mark);
+    },
+    /** All matching requests started after mark, settled or still in flight. */
+    started(mark: number, predicate: (request: AdminRequest) => boolean) {
+      return startedRequests(requests, mark, predicate);
+    },
+    /**
+     * Captures the next matching response immediately, then holds delivery
+     * until release() is called. The stale payload is fulfilled unchanged.
+     */
+    holdNext(pattern: string | RegExp | ((url: URL) => boolean)) {
+      let capturedResolve!: () => void;
+      let releaseResolve!: () => void;
+      const captured = new Promise<void>((resolve) => {
+        capturedResolve = resolve;
+      });
+      const gate = new Promise<void>((resolve) => {
+        releaseResolve = resolve;
+      });
+      holds.push({
+        match: matcherFor(pattern),
+        remaining: 1,
+        run: async (route) => {
+          const response = await route.fetch();
+          capturedResolve();
+          await gate;
+          await route.fulfill({ response });
+        },
+      });
+      return { captured, release: () => releaseResolve() };
     },
     /** Number of page requests matching the predicate that have settled. */
     settled(mark: number, predicate: (request: AdminRequest) => boolean) {

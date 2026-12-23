@@ -46,7 +46,6 @@ export async function prepareAdminServer(
   const clean: Disposer[] = [];
   let closing: Promise<void> | undefined;
   let starting: Promise<void> | undefined;
-  const events: string[] = [];
   let sinkRequests = 0;
   const sink = createServer((_request, response) => {
     sinkRequests++;
@@ -193,8 +192,53 @@ export async function prepareAdminServer(
         error: payload?.error,
       };
     },
-    get events() {
-      return events;
+    /**
+     * Reads the server's structured event store through the public admin API
+     * and returns only allowlisted, non-sensitive fields for artifacts.
+     */
+    async collectEvents() {
+      if (!service.httpUrl) return [];
+      try {
+        const token = await service.apiLogin();
+        const collected: Array<{
+          event: string;
+          timestamp: string;
+          roomCode: string | null;
+          result: string | null;
+        }> = [];
+        for (let page = 1; page <= 10; page++) {
+          const result = await service.api(
+            token,
+            "events?includeSystem=true&pageSize=100&page=" + page,
+          );
+          if (result.status !== 200 || !result.data) break;
+          const items = result.data.items;
+          const total = result.data.total;
+          if (!Array.isArray(items)) break;
+          for (const item of items) {
+            if (typeof item !== "object" || item === null) continue;
+            const record = item as Record<string, unknown>;
+            if (typeof record.event !== "string") continue;
+            collected.push({
+              event: record.event,
+              timestamp:
+                typeof record.timestamp === "string" ? record.timestamp : "",
+              roomCode:
+                typeof record.roomCode === "string" ? record.roomCode : null,
+              result: typeof record.result === "string" ? record.result : null,
+            });
+          }
+          if (
+            typeof total !== "number" ||
+            items.length === 0 ||
+            collected.length >= total
+          )
+            break;
+        }
+        return collected;
+      } catch {
+        return [];
+      }
     },
     get unexpectedRequests() {
       return sinkRequests;

@@ -16,7 +16,7 @@ export const adminNavigation: Scenario = {
       announcementPollIntervalMs: 500,
     });
     await service.start();
-    const session = await launchAdminSession(run, output, service);
+    const session = await launchAdminSession(run, output, service, metadata);
     const admin = new AdminPage(session);
     const ops = operations(run, output, metadata, "admin-navigation");
     try {
@@ -76,7 +76,7 @@ export const adminNavigation: Scenario = {
         requests: session.requests,
         tokenCaptured: session.token.length > 0,
       });
-      await output.json("server", { events: service.events });
+      await output.json("server", { events: await service.collectEvents() });
       if (!session.page.isClosed()) await output.capture(session.page, "admin");
     }
   },

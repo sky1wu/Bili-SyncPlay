@@ -54,7 +54,7 @@ export const adminAnnouncement: Scenario = {
     });
     await service.start();
     const fixtureToken = await service.apiLogin();
-    const session = await launchAdminSession(run, output, service);
+    const session = await launchAdminSession(run, output, service, metadata);
     const admin = new AdminPage(session);
     const ops = operations(run, output, metadata, "admin-announcement");
     const { operation } = ops;
@@ -231,18 +231,74 @@ export const adminAnnouncement: Scenario = {
           22000,
         );
         await waitUiMessage(message);
+        const fixedPollVisible =
+          (await admin.isVisible(message)) &&
+          (await admin.announcementText()).includes(message);
+
+        // Race: hold an older GET carrying the current announcement, publish a
+        // newer one, obtain it through another refresh, then release the stale
+        // response and prove the page keeps the newer state.
+        const hold = session.holdNext("/api/admin/announcement");
+        const oldMark = session.mark();
+        await admin.refreshButton().click();
+        await hold.captured;
+        const nextMessage = "poll stale race " + randomUUID();
+        const nextResponse = await service.api(fixtureToken, "announcement", {
+          method: "POST",
+          body: {
+            level: "info",
+            message: nextMessage,
+            expiresAt: Date.now() + 3_600_000,
+          },
+        });
+        if (nextResponse.status !== 200)
+          throw Error("Poll race publish failed");
+        const nextId = (
+          nextResponse.data as { announcement?: StoredAnnouncement } | undefined
+        )?.announcement?.id;
+        if (!nextId) throw Error("Poll race announcement id missing");
+        const freshMark = session.mark();
+        await admin.refreshButton().click();
+        const fresh = await waitOne(
+          freshMark,
+          (item) => isAnnouncementGet(item) && item.status === 200,
+          "fresh announcement GET",
+        );
+        await waitUiMessage(nextMessage);
+        const uiBeforeRelease = await admin.announcementText();
+        hold.release();
+        const stale = await until(
+          () =>
+            session
+              .since(oldMark)
+              .find(
+                (item) => isAnnouncementGet(item) && item.status !== undefined,
+              ),
+          "stale announcement GET settled",
+        );
+        await delay(350);
+        const uiAfterRelease = await admin.announcementText();
         const state = await getCurrent();
+        const staleArrivedLate =
+          stale.status === 200 &&
+          stale.settledAt !== undefined &&
+          fresh.at < stale.settledAt;
         await check(
           "initiator-visible",
-          (await admin.isVisible(message)) &&
-            (await admin.announcementText()).includes(message),
+          fixedPollVisible &&
+            uiBeforeRelease.includes(nextMessage) &&
+            uiAfterRelease.includes(nextMessage) &&
+            !uiAfterRelease.includes(message) &&
+            staleArrivedLate,
         );
         await check(
           "server-result",
           poll.status === 200 &&
             poll.bearer === "same" &&
-            state?.id === id &&
-            state.message === message,
+            stale.status === 200 &&
+            fresh.status === 200 &&
+            state?.id === nextId &&
+            state.message === nextMessage,
         );
       });
 
@@ -557,7 +613,7 @@ export const adminAnnouncement: Scenario = {
         await admin.cancelAnnouncement(false);
         await delay(STABILITY_MS + 100);
         const elapsed = performance.now() - started;
-        const writes = settled(mark, isAnnouncementWrite);
+        const writes = session.started(mark, isAnnouncementWrite);
         const state = await getCurrent();
         await check(
           "initiator-visible",
@@ -598,7 +654,7 @@ export const adminAnnouncement: Scenario = {
         await admin.cancelAnnouncement(true);
         await delay(STABILITY_MS + 100);
         const elapsed = performance.now() - started;
-        const writes = settled(mark, isAnnouncementWrite);
+        const writes = session.started(mark, isAnnouncementWrite);
         const state = await getCurrent();
         const ui = await admin.announcementText();
         await check(
@@ -638,7 +694,7 @@ export const adminAnnouncement: Scenario = {
         await admin.waitReasonModalGone("撤回当前公告");
         await delay(STABILITY_MS + 100);
         const elapsed = performance.now() - started;
-        const writes = settled(mark, isWithdraw);
+        const writes = session.started(mark, isWithdraw);
         const state = await getCurrent();
         const ui = await admin.announcementText();
         await check(
@@ -708,7 +764,7 @@ export const adminAnnouncement: Scenario = {
           }, "validation errors " + reject.key);
           await delay(STABILITY_MS + 100);
           const elapsed = performance.now() - started;
-          const writes = settled(mark, isAnnouncementWrite);
+          const writes = session.started(mark, isAnnouncementWrite);
           const state = await getCurrent();
           const stillErrors = await admin.validationErrors();
           await check(
@@ -750,7 +806,7 @@ export const adminAnnouncement: Scenario = {
         requests: session.requests,
         tokenCaptured: session.token.length > 0,
       });
-      await output.json("server", { events: service.events });
+      await output.json("server", { events: await service.collectEvents() });
       if (!session.page.isClosed()) await output.capture(session.page, "admin");
     }
   },
