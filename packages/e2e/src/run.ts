@@ -15,6 +15,28 @@ async function safeDirectory(path: string, exclusive = false) {
     throw Error("Unsafe E2E directory");
 }
 
+export function requireRunId(id: string) {
+  if (
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
+      id,
+    )
+  )
+    throw Error("Invalid E2E run ID");
+  return id;
+}
+
+export async function suiteDirectory(id: string, base = workspace) {
+  const dir = join(
+    await realpath(base),
+    ".tmp",
+    "e2e-artifacts",
+    requireRunId(id),
+  );
+  if ((await realpath(dir)) !== dir || !(await lstat(dir)).isDirectory())
+    throw Error("Unsafe suite directory");
+  return dir;
+}
+
 export interface Run {
   readonly id: string;
   readonly runtime: string;
@@ -26,6 +48,7 @@ export interface Run {
 export async function createRun(
   base = workspace,
   timeout = 15000,
+  suiteId?: string,
 ): Promise<Run> {
   const id = randomUUID();
   const temp = resolve(await realpath(base), ".tmp");
@@ -33,7 +56,11 @@ export async function createRun(
   async function allocate(kind: Root) {
     const parent = join(temp, "e2e-" + kind);
     await safeDirectory(parent);
-    const path = join(parent, id);
+    const root =
+      kind === "artifacts" && suiteId !== undefined
+        ? await suiteDirectory(suiteId, base)
+        : parent;
+    const path = join(root, id);
     await safeDirectory(path, true);
     return path;
   }

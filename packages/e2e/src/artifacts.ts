@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   readFile,
   writeFile,
@@ -77,8 +78,16 @@ export function scan(
   }
 }
 
+export function digest(data: Uint8Array) {
+  return createHash("sha256").update(data).digest("hex");
+}
 export class Diagnostics {
+  readonly verifiedDigests: Record<string, string> = {};
   private files = new Set<string>();
+  private pageCrashed = false;
+  get crashed() {
+    return this.pageCrashed;
+  }
   private secrets = new Set<string>();
   private steps: {
     name: string;
@@ -123,6 +132,13 @@ export class Diagnostics {
     return join(this.run.artifacts, name);
   }
   async watch(context: BrowserContext, role: string) {
+    const watchPage = (page: Page) =>
+      page.once("crash", () => {
+        this.pageCrashed = true;
+        this.messages.push({ role, type: "crash" });
+      });
+    context.pages().forEach(watchPage);
+    context.on("page", watchPage);
     // Never record console arguments. They may contain credentials even on a failed join.
     if (context.serviceWorkers().length)
       this.messages.push({ role, type: "worker-present" });
@@ -212,6 +228,7 @@ export class Diagnostics {
         if (name.endsWith(".png")) {
           if (!this.captures.get(name)?.equals(data)) reject();
         } else scan(name, data, [...this.secrets]);
+        this.verifiedDigests[name] = digest(data);
       }
       if (entries.length !== this.files.size) reject();
       return entries;
