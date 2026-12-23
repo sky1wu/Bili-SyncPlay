@@ -143,6 +143,28 @@ npm run test:e2e:browser:pages -- --scenario navigation
 
 只有 `bootstrap` 使用单独的诊断副本，暂缓或拒绝真实配置读取，并控制端口和状态查询的答复顺序。它不伪造设置或房间状态，运行后会复验原始构建摘要。其他场景直接加载生产构建。Chromium 在同站导航后可能保留已有用户激活，后续页面仍检查初始静音和媒体事件，首次加载维持严格的无激活检查。
 
+## M3 播放与故障恢复
+
+沿用 M2 的 Chromium、FFmpeg 和 Linux/WSL 环境，需要 Redis 7 的服务和命令行工具。默认启动临时 Redis。显式提供 `REDIS_URL` 时使用本轮专属前缀，结束时清理该前缀。只使用测试实例。
+
+```bash
+npm run test:e2e:browser:resilience
+npm run test:e2e:browser:resilience -- --scenario hold
+```
+
+全套串行执行 22 个场景，按需求表独立核验 58 个不同操作键。单选场景只检查本场景证据。
+
+| 场景                                                          | 验证内容                                                                 |
+| ------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| `duplex-owner`、`duplex-member`、`hold`、`buffer`             | 双向播放控制、纠偏时真实键盘长按 3×、远端事件、重建播放器与自然结束      |
+| `weak-spike`、`weak-backlog`、`weak-jitter`、`weak-sustained` | 保序延迟、持续恢复、服务端墙钟跳变和 v6 计时                             |
+| `weak-owner`、`weak-member`                                   | 分别对暂停、继续、跳转、永久倍速的下行帧注入持续延迟，命中后恢复         |
+| `worker`、`exit`、`offline`、`tab-reload`、`tab-close`        | 两次唤醒、同一用户目录重启、离线重连与首帧计时、文档替换和标签页重新认领 |
+| `membership`、`concurrent`、`superseded`                      | 成员与所有权变化、近同时播放与跳转、打开标签页期间旧快照被新操作取代     |
+| `restart`、`memory-restart`、`resync`、`reaper`               | 服务进程重启、内存丢房对照、双节点首次发布失败后的归属恢复和离线成员清理 |
+
+场景只访问本地服务。每个浏览器的代理独立转发 HTTP 预检和 WebSocket 数据。缓冲夹具触发媒体事件，`superseded` 暂缓真实建页调用的返回，`resync` 和 `reaper` 仅在隔离的服务子进程内拒绝首次目标发布。按运行 ID 查看 `.tmp/e2e-artifacts/` 下的 `server.json`（消息类型中的冒号记作斜杠）、`playback.json` 和 `evidence.json`。内存重启对照不计入恢复成功。
+
 ## 双端弱网测试
 
 在 Linux 或 WSL 的项目根目录运行。先安装项目依赖，再执行一次 `npm run bench:weak-network:setup`，它将 Playwright Core 安装到 `bench/node_modules`，并准备 Chromium 和 FFmpeg。使用系统 FFmpeg 时可指定 `FFMPEG_PATH`。

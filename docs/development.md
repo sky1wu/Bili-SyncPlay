@@ -139,6 +139,25 @@ The suite verifies each scenario separately, then compares the union with the 10
 
 Only `bootstrap` runs a separate diagnostic copy with a gate on real profile reads and controlled delivery of real port and query responses. It checks the original build digest again afterwards. Other scenarios use the production build. Same-site navigation may retain prior user activation. Subsequent pages still enforce initial mute and media event checks. First loads retain the strict activation check.
 
+## M3 playback and recovery
+
+Use the M2 Chromium, FFmpeg and Linux/WSL setup with Redis 7 and its CLI installed. Runs start ephemeral Redis by default. Set `REDIS_URL` only for a test instance. Cleanup removes the run's unique namespace.
+
+```bash
+npm run test:e2e:browser:resilience
+npm run test:e2e:browser:resilience -- --scenario hold
+```
+
+The suite runs 22 scenarios sequentially and checks 58 distinct operation keys. Selecting one scenario verifies only its own evidence.
+
+- `duplex-owner`, `duplex-member`, `hold` and `buffer` cover controls in both directions, keyboard fast-forward during rate correction, media events, player replacement and natural endings.
+- `weak-spike`, `weak-backlog`, `weak-jitter` and `weak-sustained` measure recovery, including a server clock step. `weak-owner` and `weak-member` hold downstream frames until each control hits the delay.
+- `worker`, `exit`, `offline`, `tab-reload` and `tab-close` exercise both worker wake paths, same-profile relaunch, v6 reconnect timing and tab recovery.
+- `membership`, `concurrent` and `superseded` cover ownership changes, competing controls and new state overtaking a pending tab open.
+- `restart` and `memory-restart` restart real processes. Only Redis recovery earns coverage. `resync` and `reaper` reject the first targeted publish in isolated server processes.
+
+Each profile has its own loopback relay for HTTP probes and WebSockets. The fixture dispatches buffering events. The stale-state test defers the return of Chrome's real tab creation. Inspect `server.json` (message types use slashes), `playback.json` and `evidence.json` under the run's artifact directory.
+
 ## Two-browser playback under network delay
 
 On Linux or WSL, install the project dependencies, then run `npm run bench:weak-network:setup` once from the repository root. This installs Playwright Core in `bench/node_modules` and prepares Chromium and FFmpeg. Set `FFMPEG_PATH` to use a system FFmpeg.

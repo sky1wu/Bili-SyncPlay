@@ -319,6 +319,10 @@ export async function observe(profile, dist, origin, clean) {
             "popup document and port closed",
           );
           popups.delete(sessionId);
+          return {
+            closedDocument: documentId,
+            portClosed: disconnections[previousDisconnects] === true,
+          };
         },
       };
     },

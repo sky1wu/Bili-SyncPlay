@@ -5,14 +5,22 @@ import type { Diagnostics } from "./artifacts.js";
 import type { Run } from "./run.js";
 
 export function verifyPageScope(executed: Iterable<string>) {
+  return verifyScope(executed, /^REQ-F0(1[0-8]|20|2[4-8])$/, "page");
+}
+
+export function verifyResilienceScope(executed: Iterable<string>) {
+  return verifyScope(executed, /^REQ-F0(2[1239]|3[1-7])$/, "resilience");
+}
+
+function verifyScope(executed: Iterable<string>, ids: RegExp, label: string) {
   const required = catalog
-    .filter((o) => /^REQ-F0(1[0-8]|20|2[4-8])$/.test(o.requirementId))
+    .filter((o) => ids.test(o.requirementId))
     .map((o) => o.operationKey);
   const keys = new Set(executed);
   assert.deepEqual(
     [...keys].sort(),
     required.sort(),
-    "missing or unexpected page operations",
+    "missing or unexpected " + label + " operations",
   );
   return keys.size;
 }

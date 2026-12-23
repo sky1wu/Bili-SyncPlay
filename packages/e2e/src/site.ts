@@ -117,11 +117,24 @@ export function markup(
  }
  let current, next, holding=${Boolean(options.delayMetadata)};
  const player=()=>document.querySelector("video");
- const audit=window.audit={mounts:[],plays:0,events:[]};
+ const audit=window.audit={mounts:[],plays:0,events:[],hold:{}};
+ // Site keyboard semantics. The scenario can only drive this with trusted keys.
+ document.addEventListener("keydown",e=>{
+   if(!e.isTrusted||e.code!=="ArrowRight")return;
+   e.preventDefault();
+   const v=player();
+   if(!e.repeat)audit.hold={saved:v.playbackRate,repeats:0};
+   else if(++audit.hold.repeats===1){v.playbackRate=3;audit.hold.peak=v.playbackRate}
+ });
+ document.addEventListener("keyup",e=>{
+   if(!e.isTrusted||e.code!=="ArrowRight"||!audit.hold.repeats)return;
+   player().playbackRate=audit.hold.saved;
+   audit.hold.restored=player().playbackRate;
+ });
  function mount(el){
   el.muted=${muted};
   audit.mounts.push({muted:el.muted,attribute:el.defaultMuted,activated:navigator.userActivation.hasBeenActive});
-  for(const event of ["waiting","playing","canplay","pause","ended","play","seeked","ratechange"]) el.addEventListener(event,()=>{
+  for(const event of ["waiting","stalled","playing","canplay","pause","ended","play","seeking","seeked","ratechange","timeupdate"]) el.addEventListener(event,()=>{
    audit.events.push(event);
    if(event==="play")audit.plays++;
    if(event==="ended" && next){const k=next;next=null;
@@ -145,7 +158,7 @@ export function markup(
  identity(${JSON.stringify(video.kind)});mount(player());
  for(const [name,fn] of Object.entries({play:()=>player().play(),pause:()=>player().pause(),seek:()=>player().currentTime+=5,rate:()=>player().playbackRate=1.5})) document.getElementById(name).onclick=fn;
  window.onpopstate=()=>{const match=catalog.find(v=>v.url===location.href);if(match){identity(match.kind);replace()}};
- window.fixture={navigate,replace,autoNext:k=>next=k,release:()=>release(),buffer:on=>player().dispatchEvent(new Event(on?"waiting":"canplay"))};
+ window.fixture={navigate,replace,autoNext:k=>next=k,release:()=>release(),buffer:on=>{for(const name of on?["waiting","stalled"]:["canplay","playing"])player().dispatchEvent(new Event(name))}};
  </script>`;
 }
 
