@@ -8,10 +8,12 @@ import type { BrowserContext } from "playwright-core";
 import { Diagnostics } from "../src/artifacts.js";
 import { requireRemoved } from "../src/run.js";
 import { execute } from "../src/runner.js";
-import { windowsEdge } from "../src/windows-edge.js";
+import { windowsLoad } from "../src/windows-browser.js";
 import { requireManualWindows } from "../src/windows-local.js";
 
 requireManualWindows(process.platform, process.arch, Object.keys(process.env));
+
+const windowsEdge = windowsLoad("edge");
 
 for (const fault of ["page crash", "browser exit"]) {
   test("Edge cleans up after " + fault, async (t) => {

@@ -577,6 +577,8 @@ GitHub 明确说明持久化 self-hosted runner 可能被不可信 workflow 持�
 | Edge 159.0.4402.72    | 同样启动，先等扩展初始化，仅拦截 HTTPS 页面请求                                                      | 观察到 Bili SyncPlay worker、页面桥、分享按钮及 popup 表单             |
 | Firefox 158.0.1       | Selenium 4.55.0、geckodriver 0.37.1、临时安装 Firefox XPI                                            | 两个目标域名都命中回环代理，验证页面桥、分享按钮、UUID 和 popup 表单   |
 
+M6 补测（E2E-603）在 Windows Chrome 159.0.8154.113 上通过启动管道调用 `Extensions.loadUnpacked`，用 `Extensions.getExtensions` 核对隔离构建目录、扩展 ID 和启用状态，同时核对实际 worker 的 Origin。该路径验证当前提交的源码构建，签名发布包和受保护 Runner 仍需另验。见[本机检查步骤](../development.zh-CN.md#windows-本机浏览器检查)。
+
 Firefox 仅在临时 profile 的 NSS 库信任测试 CA，由本地 HTTPS 代理处理 `www.bilibili.com` 和 `api.bilibili.com`，拒绝其他目的地和直连回退，保留证书校验。通过临时 profile 的 UUID 映射定位扩展页。普通 WebDriver 会拒绝导航到 `moz-extension:`。本次仅在隔离测试机的独立会话启用 [geckodriver 浏览器界面权限](https://firefox-source-docs.mozilla.org/testing/geckodriver/Flags.html#allow-system-access)验证该页，不能在日常浏览器或不可信任务上启用。事件页日志采集、工具栏弹窗和双端同步仍需 M6 验证。
 
 ### 预算、Redis、时钟与 TLS（8～11）

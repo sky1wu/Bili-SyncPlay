@@ -5,6 +5,19 @@ import { zipSync } from "fflate";
 import { requireRunId, workspace } from "./run.js";
 import { readVerified } from "./suite-report.js";
 
+export type WindowsBrowser = "edge" | "chrome";
+
+export function windowsOptions(args: string[]) {
+  const [browser, mode] = args;
+  if (
+    (browser !== "edge" && browser !== "chrome") ||
+    (args.length !== 1 && !(args.length === 2 && mode === "--sync"))
+  ) {
+    throw Error("Expected edge or chrome, optionally followed by --sync");
+  }
+  return { browser, sync: mode === "--sync" } as const;
+}
+
 export function requireManualWindows(
   platform: string,
   arch: string,
@@ -42,7 +55,8 @@ export function requireCleanCheckout(commit: unknown, cwd = workspace) {
   }
 }
 
-export async function packEdgeReport(
+export async function packWindowsReport(
+  browser: WindowsBrowser,
   dir: string,
   files: string[],
   hashes: Record<string, string>,
@@ -55,7 +69,7 @@ export async function packEdgeReport(
       hash: hashes[name],
     });
   }
-  const archive = join(dir, "edge-local.zip");
+  const archive = join(dir, browser + "-local.zip");
   await writeFile(archive, zipSync(entries), { flag: "wx" });
-  console.log("Local Edge report:", archive);
+  console.log("Local " + browser + " report:", archive);
 }

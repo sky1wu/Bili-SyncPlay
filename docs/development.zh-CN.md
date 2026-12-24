@@ -82,37 +82,45 @@ Windows 专机接入前请阅读[隔离要求与离线预检](operations/windows
 
 `npm test` 包含服务端测试和浏览器测试框架的自测。它不会运行完整浏览器矩阵。冒烟、分域和单场景结果也不能代替完整门禁。旧的 `test:e2e:smoke:plan` 只打印计划，已移除。
 
-### 本机手动检查 Edge
+### Windows 本机浏览器检查
 
-仅供开发者在 Windows x64 的可信、干净、本地 Git 副本中手动运行。安装 Node.js 22.22+ 和 Git，使用 Windows PowerShell 5.1、系统 CIM 服务和默认位置的稳定版 Edge（`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`）。仓库路径不能包含逗号。使用独立的 Windows 依赖目录，避免与 WSL 共用。可在任意工作目录执行下列命令，将路径换成副本根目录。
+在 Windows x64 上准备可信、干净的本地 Git 副本，避免与 WSL 共用依赖。仓库路径不能包含逗号。需要 Node.js 22.22+、Git、Windows PowerShell 5.1、CIM 和所选稳定版浏览器。可在任意目录执行，将示例路径换成副本根目录。
+
+| 浏览器         | 默认安装路径                                                   | 本轮报告           |
+| -------------- | -------------------------------------------------------------- | ------------------ |
+| Google Chrome  | `C:\Program Files\Google\Chrome\Application\chrome.exe`        | `chrome-local.zip` |
+| Microsoft Edge | `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe` | `edge-local.zip`   |
 
 ```powershell
 $repo = 'C:\work\Bili-SyncPlay'
 npm.cmd --prefix $repo ci
+npm.cmd --prefix $repo run test:e2e:windows:chrome
 npm.cmd --prefix $repo run test:e2e:windows:edge
 ```
 
 - 使用无凭据的本地终端。入口检测到 `CI` 或 `GITHUB_`、`RUNNER_`、`ACTIONS_` 前缀的环境变量会拒绝运行。该检查仅防误用。禁止接入 Actions 或执行外部 PR，专机接入仍需[单独验收](operations/windows-browser-runner.zh-CN.md)。
-- 从当前提交隔离构建扩展，启动全新临时配置的无头 Edge。检查后台 worker、标签页中的 `popup.html` 及其独占回环地址、模拟视频页的页面桥和分享按钮。媒体保持静音且不加载。未验证工具栏弹窗、双端同步、Chrome、Firefox 或真实站点。
-- 仅接受命令退出 0 且本轮 `.tmp/e2e-artifacts/<runId>/edge-local.zip` 中 `metadata.json` 的 `ok` 为真。核对提交、扩展 SHA-256、浏览器版本和步骤记录。只打包校验通过的文件。运行失败查 `steps.json`，清理或扫描失败时可能没有压缩包。不要上传工作目录、原始日志或其他运行的报告。
+- 两条命令分别从当前提交隔离构建扩展，在全新临时配置中检查后台 worker、标签页中的 `popup.html` 及其独占回环地址、模拟视频页的页面桥和分享按钮。媒体保持静音且不加载。
+- Chrome 仅在本轮无头进程启用 `--enable-unsafe-extension-debugging`，通过启动管道调用 [Extensions.loadUnpacked](https://github.com/ChromeDevTools/devtools-protocol/blob/master/pdl/domains/Extensions.pdl)，核对启用状态、加载目录和后台扩展 ID。Edge 使用 `--load-extension`。双端测试还会使用临时回环调试端口观察弹窗和播放广播。禁止对日用配置开启这些调试选项。加载失败时直接报错，不切换到其他浏览器。
+- 仅接受命令退出 0 且本轮 `.tmp/e2e-artifacts/<runId>/` 对应压缩包中 `metadata.json` 的 `ok` 为真。核对产品、版本、加载方式、提交和扩展 SHA-256。只打包校验通过的文件。运行失败查 `steps.json`，清理或扫描失败时可能没有压缩包。不要上传工作目录、原始日志或其他运行的报告。
 
-如需验证页面崩溃、浏览器提前退出和慢速关闭，在上述准备完成后从仓库根执行 `node --import tsx --test packages/e2e/test/windows-edge.manual.ts`。该命令只对本次创建的 Edge 实例注入故障，前两项应报告失败，慢速关闭应通过。三项均须清理临时目录。默认 `npm test` 不启动 Edge。
+从仓库根执行 `node --import tsx --test packages/e2e/test/windows-chrome.manual.ts` 先验证 Chrome 正常加载，再验证拒绝无清单目录后清理临时配置。使用 `windows-edge.manual.ts` 验证 Edge 页面崩溃、浏览器提前退出和慢速关闭。默认 `npm test` 不启动实机浏览器。
 
-#### Edge 双端同步
+#### Chrome 和 Edge 双端同步
 
-按上节准备本地副本，另确保当前终端的 `PATH` 有支持 `testsrc2`、`sine`、VP8 和 Opus 的 FFmpeg。无需 Redis 或系统证书变更。
+当前终端的 `PATH` 还需有支持 `testsrc2`、`sine`、VP8 和 Opus 的 FFmpeg。无需 Redis 或系统证书变更。
 
 ```powershell
+npm.cmd --prefix $repo run test:e2e:windows:chrome:sync
 npm.cmd --prefix $repo run test:e2e:windows:edge:sync
 ```
 
-两个独立的临时 Edge 配置使用同一份隔离构建，通过真实工具栏弹窗连接本轮回环 WebSocket 服务。房主创建房间，成员使用加入按钮入房，房主分享模拟视频，随后播放、快进 5 秒、切换至 1.5 倍速、暂停，最后成员离房。邀请串取自本轮弹窗的状态响应，只在内存中交接。该场景不读写系统剪贴板，复制按钮仍由 Chromium 场景验证。
+每条命令用同一浏览器的两个独立临时配置加载同一份隔离构建，通过真实工具栏弹窗连接本轮回环 WebSocket 服务。房主创建房间，成员使用加入按钮入房，房主分享模拟视频，随后播放、快进 5 秒、切换至 1.5 倍速、暂停，最后成员离房。邀请串取自本轮弹窗的状态响应，只在内存中交接。该场景不读写系统剪贴板，复制按钮仍由 Chromium 场景验证。
 
-在本轮 `edge-local.zip` 核对以下证据。
+分别核对两个浏览器的报告。
 
-- `metadata.json` 应为 `windows-edge-sync`、`manual-dual-client-sync`，包含 Edge 版本、提交和扩展 SHA-256。
+- `metadata.json` 的场景应为 `windows-chrome-sync` 或 `windows-edge-sync`，范围为 `manual-dual-client-sync`。
 - `playback.json` 的 `observations.beforePlay` 逐端记录首播前静音、暂停、无用户激活及零次夹具播放调用。检查 `samples`、`frames` 和四项控制的广播记录。
-- `evidence.json` 中 8 项操作均须通过。四项播放控制各自要求双端连续稳定至少 650 毫秒，并匹配房主发出的更新和成员收到的快照。此结果仅覆盖本机 Edge 与本地夹具，Chrome、真实 B 站和受保护 Runner 需分别验收。
+- `evidence.json` 中 8 项操作均须通过。四项播放控制各自要求双端连续稳定至少 650 毫秒，并匹配房主发出的更新和成员收到的快照。真实 B 站、Firefox 和受保护 Runner 需分别验收。
 
 ### 浏览器准备
 

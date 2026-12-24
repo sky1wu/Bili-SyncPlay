@@ -57,8 +57,11 @@
     "build:release": "npm run build:release:chrome && npm run build:release:firefox",
     "release:version": "node scripts/release-version.mjs",
     "pretest:e2e:windows:edge": "npm run build -w @bili-syncplay/protocol",
-    "test:e2e:windows:edge": "tsx packages/e2e/src/windows-run.ts",
+    "test:e2e:windows:edge": "tsx packages/e2e/src/windows-run.ts edge",
     "test:e2e:windows:edge:sync": "npm run test:e2e:windows:edge -- --sync",
+    "pretest:e2e:windows:chrome": "npm run build -w @bili-syncplay/protocol",
+    "test:e2e:windows:chrome": "tsx packages/e2e/src/windows-run.ts chrome",
+    "test:e2e:windows:chrome:sync": "npm run test:e2e:windows:chrome -- --sync",
     "pretest:e2e:infra": "npm run build -w @bili-syncplay/protocol",
     "test:e2e:infra": "npm run infra -w @bili-syncplay/e2e --"
   },

@@ -4,7 +4,7 @@ import { rejectionProbe } from "../../../bench/spike/media.mjs";
 import { sampleClip } from "../../../bench/spike/clip.mjs";
 import { bounded, until } from "../../../bench/spike/runtime.mjs";
 import { catalog } from "./catalog.js";
-import { launchEdge, localEdge } from "./windows-edge.js";
+import { launchWindows, localWindows } from "./windows-browser.js";
 import { buildExtension, validateBuild } from "./build.js";
 import { prepareServer } from "./server.js";
 import { launchPair } from "./pair.js";
@@ -30,10 +30,10 @@ const controls = [
 
 // Keep the contract independent of the action loop: removing a control must
 // produce an uncovered operation, even if every remaining assertion passes.
-export function smokeRequirements(late: boolean, edge = false) {
+export function smokeRequirements(late: boolean, local = false) {
   const required = [
     "room.create",
-    ...(edge ? [] : ["room.copy-invite"]),
+    ...(local ? [] : ["room.copy-invite"]),
     "room.join-button",
     ...(late
       ? ["room.late-join.shared-video", "room.late-join.playback-age"]
@@ -54,9 +54,19 @@ export function smokeRequirements(late: boolean, edge = false) {
 }
 
 export function smoke(
-  id: "journey" | "late-join" | "audible" | "windows-edge-sync",
+  id:
+    | "journey"
+    | "late-join"
+    | "audible"
+    | "windows-edge-sync"
+    | "windows-chrome-sync",
 ): Scenario {
-  const edge = id === "windows-edge-sync";
+  const target =
+    id === "windows-edge-sync"
+      ? "edge"
+      : id === "windows-chrome-sync"
+        ? "chrome"
+        : undefined;
   const late = id === "late-join",
     audible = id === "audible";
   const scenario: Scenario = {
@@ -68,23 +78,23 @@ export function smoke(
       // wall-clock steps on the host. No browser or system clock is changed.
       const server = await prepareServer(
         run,
-        !edge,
+        !target,
         (v) => output.register(v),
         late
           ? () => Math.floor(performance.timeOrigin + performance.now())
           : undefined,
       );
       const build = await buildExtension(run, "chrome", server.bootstrap);
-      if (edge) metadata.extensionSha256 = build.digest;
+      if (target) metadata.extensionSha256 = build.digest;
       const { owner, member, service } = await launchPair(
         run,
         output,
         metadata,
         server,
         build,
-        edge ? launchEdge : undefined,
+        target ? launchWindows.bind(null, target) : undefined,
       );
-      if (edge) {
+      if (target) {
         assert.notEqual(owner.context, member.context);
         assert.ok(
           metadata.browser &&
@@ -132,7 +142,7 @@ export function smoke(
           },
         );
         let invite: string;
-        if (edge) {
+        if (target) {
           invite = await a.inviteFromPopup();
         } else {
           await owner.context.grantPermissions([
@@ -368,8 +378,8 @@ export function smoke(
             await Promise.all([left.close(), right.close()]);
           });
         }
-        if (edge) await validateBuild(run, build, "chrome", server.bootstrap);
-        finish(smokeRequirements(late, edge).map((o) => o.operationKey));
+        if (target) await validateBuild(run, build, "chrome", server.bootstrap);
+        finish(smokeRequirements(late, !!target).map((o) => o.operationKey));
       } finally {
         release?.();
         await save();
@@ -419,7 +429,7 @@ export function smoke(
       }
     },
   };
-  return edge
-    ? localEdge(id, "manual-dual-client-sync", scenario.execute)
+  return target
+    ? localWindows(target, "manual-dual-client-sync", scenario.execute)
     : scenario;
 }
