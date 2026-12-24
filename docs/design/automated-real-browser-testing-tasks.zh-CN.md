@@ -490,6 +490,8 @@ M3 和 M4 可在 M2 合并后并行开发，但会同时修改 `packages/e2e` �
 - **验收**：所有文档命令从仓库根分别以 managed Redis 和显式 external Redis 实际执行一遍；旧 `test:e2e:smoke:plan` 不再冒充可执行测试。文档不得暗示并行 `redis-integration` job、维护者日常 Redis 或被跳过的重启或 `REQ-F037` 可以满足完整矩阵。
 - **估算**：1 天
 
+**M5 收尾验收（2026-12-24）**：[测试入口说明](../development.zh-CN.md#选择端到端测试)覆盖从干净安装启动的 Node 服务端冒烟与浏览器矩阵。根命令已恢复服务端的协议预构建。两种环境各实跑 24 个测试与探针命令，分别核对 `restart`、`resync`、`reaper` 的 `managed` 和 `external` 标记。两次完整矩阵均通过 53 个场景、312 个操作键和 811 条断言。专用外部实例的无关对照键保留，测试前缀清理完成。本地验收不替代 [E2E-506 的托管记录与耗时例外](../reference/browser-e2e-gate.zh-CN.md)。
+
 ## 10. M6：Windows、Firefox 与真实站点
 
 ### E2E-601：准备受保护 Windows runner

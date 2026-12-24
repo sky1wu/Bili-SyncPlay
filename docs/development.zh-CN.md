@@ -30,12 +30,12 @@ npm test
 - `npm run lint:fix`：执行可安全应用的 ESLint 自动修复
 - `npm run format`：用 Prettier 重写格式
 - `npm run format:check`：只检查格式，不改文件
-- `npm run typecheck`：执行 protocol、server、extension、admin-ui 的 TypeScript 语义检查，**源码与 `test/**` 都在范围内**。前三个包通过第二份 project（`tsconfig.test.json`）覆盖测试目录，admin-ui 则由其单一 `tsconfig.json` 一并覆盖。改动被测函数签名却漏改测试调用点，会在这一步失败。
-- `npm run build`：按依赖顺序构建 `protocol`、`server`、`extension`
-- `npm test`：执行 audit gate 测试，以及 protocol、server、extension 的全仓测试
+- `npm run typecheck`：检查 protocol、server、extension、admin-ui 和 e2e 的源码与测试。
+- `npm run build`：依次构建 protocol、server、extension 和 admin-ui。
+- `npm test`：执行审计门禁与脚本测试，以及各工作区的测试。实际浏览器场景见[端到端测试](#选择端到端测试)。
 - `npm run audit`：执行依赖审计门禁；未进入白名单的 `high` 或 `critical` 漏洞会导致失败
 - `npm run test:audit-gate`：执行依赖审计门禁的单元测试
-- `npm run test:server:redis`：显式执行 server 的 Redis 持久化回归测试
+- `npm run test:server:redis`：服务端 Redis 回归。先运行 `npm run build -w @bili-syncplay/protocol`，提供专用测试实例的 `REDIS_URL`。
 
 开发约定：
 
@@ -64,6 +64,38 @@ CI 会在 `npm ci` 后执行 `npm run audit`。该门禁会运行 `npm audit --j
 3. 过期时间应尽量短。过期、格式错误或缺少过期时间的条目都会自动让门禁失败。
 4. 修复或移除漏洞依赖时，应在同一变更中删除对应白名单条目。
 
+## 选择端到端测试
+
+以下命令从仓库根目录运行。使用 Node.js 22.22 或更高版本，在干净副本中先执行 `npm ci`。根命令会构建所需的协议包，管理端测试还会构建管理界面。
+
+| 要验证的内容   | 根命令                                | 范围                                                                                            |
+| -------------- | ------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| 服务端协议     | `npm run test:e2e`                    | Node WebSocket 客户端与单节点内存服务，覆盖建房、加入、分享、播放更新和离房。无需浏览器或 Redis |
+| 扩展快速回归   | `npm run test:e2e:browser:smoke`      | 两个隔离的 Chromium 客户端，运行 `journey` 和 `late-join`。无需 Redis                           |
+| 浏览器完整门禁 | `npm run test:e2e:browser`            | 53 个场景，包含冒烟、页面、播放与故障恢复和管理端。必须使用 Redis                               |
+| 弹窗和页面     | `npm run test:e2e:browser:pages`      | 15 个场景，使用本地页面夹具，无需 Redis                                                         |
+| 播放和故障恢复 | `npm run test:e2e:browser:resilience` | 22 个场景，完整运行需要 Redis                                                                   |
+| 管理端与公告   | `npm run test:e2e:browser:admin`      | 14 个场景，使用本地管理端和扩展，无需 Redis                                                     |
+| 验证测试环境   | `npm run test:e2e:infra`              | 检查构建、浏览器、证书、Redis 探针和诊断链路                                                    |
+
+`npm test` 包含服务端测试和浏览器测试框架的自测。它不会运行完整浏览器矩阵。冒烟、分域和单场景结果也不能代替完整门禁。旧的 `test:e2e:smoke:plan` 只打印计划，已移除。
+
+### 浏览器准备
+
+在 Linux 或 WSL 中安装 OpenSSL、NSS 的 `certutil`（Ubuntu 包 `libnss3-tools`）和支持 VP8、Opus 的 FFmpeg。在 `npm ci` 后安装与锁文件匹配的 Chromium。
+
+```bash
+node node_modules/playwright-core/cli.js install --no-shell chromium
+```
+
+### Redis 模式
+
+- **默认受管模式（managed）**。不设置 `REDIS_URL`。使用 Redis 7.x 的 `redis-server` 和 `redis-cli`（Ubuntu 包 `redis-server` 和 `redis-tools`）。每个需要 Redis 的场景在本机回环地址的随机端口启动临时进程，关闭 RDB 和 AOF，结束后回收进程与目录。无需手动启动常驻 Redis。
+- **外部模式（external）**。调用方提供并回收专用的 Redis 7 测试实例，通过 `REDIS_URL` 指定地址。不要连接日常开发、共享或生产实例。此模式下的浏览器场景无需本机 Redis 可执行文件，只清理自己的 `bsp:e2e:<runId>:` 前缀，需支持健康检查、读写、扫描、删除，以及房间服务使用的脚本和发布订阅。连接或清理失败会使检查失败，不会回退到内存。
+- **GitHub Actions**。`browser-e2e` 独占固定版本的 Redis 服务容器，强制使用 external 模式。并行的 `redis-integration` 只负责服务端回归，不能为浏览器作业提供 Redis 或代替它的检查。
+
+完整矩阵在两种本地模式下均须通过 Redis 支持的服务重启（`restart`）、跨节点归属恢复（`resync`）和离线成员清理（`reaper`，REQ-F037）。内存丢房对照 `memory-restart` 不计入恢复成功。查看[完整矩阵与报告](#m5-完整浏览器检查)。
+
 ## M0 浏览器可行性验证
 
 在 Linux 或 WSL 的仓库根目录安装项目依赖。Ubuntu 24.04 另需 `ffmpeg`（支持 VP8 和 Opus）、`openssl`、`libnss3-tools`、`redis-server`、`redis-tools`、`xvfb` 和 `xauth`。首次执行 setup 需要联网，运行测试使用本机回环地址和自动生成的视频。
@@ -79,11 +111,11 @@ xvfb-run -a npm run bench:browser-spike -- --headed
 
 空白模式只检查浏览器启动和关闭。默认流程检查临时 Redis、两个扩展配置、证书、WSS、真实弹窗、剪贴板、worker 恢复和播放控制。`--audible` 保留接收端声音，必须观察到自动播放拒绝。`--clock` 只调整服务端的测试时钟。这三种选项互斥。`--headed` 可叠加使用，务必通过独立 Xvfb 运行，防止测试邀请串覆盖桌面剪贴板。请关闭会记录请求或 CDP 正文的调试开关。
 
-报告输出到标准输出，可用 `npm run --silent bench:browser-spike` 取纯 JSON。探针使用本轮临时 HOME 和 NSS 证书库，不需要导入系统证书。Redis 单独启动检查，不使用已有的 `REDIS_URL`，房间服务仍用内存。参见[结果及限制](./design/automated-real-browser-testing-design.zh-CN.md#m0-验证结果)。此命令只验证代表性路径。
+报告输出到标准输出，可用 `npm run --silent bench:browser-spike` 取纯 JSON。探针使用本轮临时 HOME 和 NSS 证书库，不需要导入系统证书。M0 探针独立于浏览器矩阵的 Redis 模式。除空白模式外，它始终用本机 `redis-server` 和 `redis-cli` 验证临时实例，不读取 `REDIS_URL`。房间服务仍用内存。参见[结果及限制](./design/automated-real-browser-testing-design.zh-CN.md#m0-验证结果)。此命令只验证代表性路径。
 
 ## M1 基础设施自测
 
-在仓库根执行 `npm ci`，按上节安装 Linux 工具和 Chromium。使用 Redis 7.x。无需访问 B 站或提供管理员账号。
+按[浏览器准备](#浏览器准备)安装项目依赖和 Chromium。`clients` 使用[所选 Redis 模式](#redis-模式)。无需线上账号。
 
 ```bash
 npm run test:e2e:infra
@@ -96,22 +128,20 @@ npm test -w @bili-syncplay/e2e
 
 命令打印 `.tmp/e2e-artifacts/<runId>/`，运行目录在清理后删除。查看 `metadata.json`、`steps.json` 和 `summary.md` 判断结果。敏感场景保留遮罩截图、双端采样、事件类别、`catalog.json` 和 `evidence.json`。扫描失败时不要上传该目录。根测试和类型检查包括工作区的自测代码，运行浏览器仍需显式调用基础设施命令。
 
-目录直接来自[需求规格](./design/automated-real-browser-testing-requirements.zh-CN.md#51-用户操作优先级与稳定键)。变更操作后复核键、优先级和策略，再更新 `test/catalog.test.ts` 的摘要。基础设施自测只对建房核验完整真实证据。
+目录直接来自[需求规格](./design/automated-real-browser-testing-requirements.zh-CN.md#51-用户操作优先级与稳定键)。变更操作后复核键、优先级和策略，再更新 `packages/e2e/test/catalog.test.ts` 的摘要。基础设施自测只对建房核验完整真实证据。
 
 ## M2 双端冒烟测试
 
 在 Linux 或 WSL 仓库根运行，需 Node 22.22 以上、OpenSSL、`libnss3-tools` 和带 VP8、Opus 的系统 FFmpeg。使用两个隔离的无头 Chromium、内存服务、临时 WSS 证书和本地生成的普通视频页。无需 Redis、B 站账号或线上服务。
 
 ```bash
-npm ci
-node node_modules/playwright-core/cli.js install --no-shell chromium
 npm run test:e2e:browser:smoke
 npm run test:e2e:browser:smoke -- --scenario journey
 npm run test:e2e:browser:smoke -- --scenario late-join
 npm run test:e2e:browser:smoke -- --scenario audible
 ```
 
-默认顺序执行前两个场景。未知选择、空执行、缺少必要断言、清理失败和超出 5 分钟预算都会返回非零。原先只打印计划的 `test:e2e:smoke:plan` 已移除。
+默认顺序执行前两个场景。未知选择、空执行、缺少必要断言、清理失败和超出 5 分钟预算都会返回非零。
 
 - `journey` 从真实扩展弹窗设置并重读服务地址、建房、复制和输入邀请串、加入及分享。成员自动打开目标页面后，房主依次播放、跳转、切到 1.5 倍速、暂停，最后成员离开。核对两端 UI、管理 API、视频元素及播放消息。
 - `late-join` 在房主 1.5 倍速播放时暂停服务端读取该连接的更新，保留至少 1.6 秒的旧快照，成员此时加入。按接收端记录的快照年龄与本地单调经过时长预测目标位置，并同时核对实际房主进度。观察结束后恢复读取。
@@ -145,7 +175,7 @@ npm run test:e2e:browser:pages -- --scenario navigation
 
 ## M3 播放与故障恢复
 
-沿用 M2 的 Chromium、FFmpeg 和 Linux/WSL 环境，需要 Redis 7 的服务和命令行工具。默认启动临时 Redis。显式提供 `REDIS_URL` 时使用本轮专属前缀，结束时清理该前缀。只使用测试实例。
+沿用 M2 的浏览器环境。全套按[所选 Redis 模式](#redis-模式)运行。单独执行 `hold` 验证长按操作，不执行 Redis 恢复场景。
 
 ```bash
 npm run test:e2e:browser:resilience
@@ -200,17 +230,22 @@ npm run test:e2e:browser:admin -- --scenario admin-announcement
 
 ## M5 完整浏览器检查
 
-在仓库根使用 Linux 或 WSL，按 M0～M2 准备 Node、Chromium、FFmpeg、OpenSSL、NSS 工具和项目依赖。管理端与协议在测试前统一构建。默认模式需要 Redis 7.x 的服务和命令行工具。
+按[浏览器准备](#浏览器准备)安装依赖后，从仓库根目录选择一种 [Redis 模式](#redis-模式)。以下示例适用于 Bash。外部模式先将示例变量 `TEST_REDIS_URL` 设为专用实例的实际地址。运行器只读取 `REDIS_URL`，以下赋值仅对本次命令生效。
 
 ```bash
-npm run test:e2e:browser
+# 受管模式，忽略当前 shell 中可能已有的 Redis 地址
+env -u REDIS_URL npm run test:e2e:browser
+
+# 外部模式，未提供测试地址时直接退出
+REDIS_URL="${TEST_REDIS_URL:?}" npm run test:e2e:browser
 ```
 
-- 未设置 `REDIS_URL` 时，需要持久化的场景各自启动临时 Redis。使用外部模式时，把 `REDIS_URL` 指向专用的 Redis 7 测试实例。连接或清理失败会使检查失败。只清理各场景自己的 `bsp:e2e:<runId>:` 前缀。
-- `npm run test:e2e` 只跑 Node 服务端。完整浏览器入口不接受筛选，先跑两个冒烟场景，再并行运行管理端及扩展两组。扩展组按顺序跑页面和故障恢复。定位单个场景继续使用 M2～M4 的分域命令。
+完整入口不接受场景筛选。两条冒烟场景通过后，管理端与扩展并行执行，扩展组先跑页面，再跑故障恢复。定位单个场景使用 M2～M4 的分域命令。
+
 - 查看 `.tmp/e2e-artifacts/<suiteId>/summary.md`、`traceability.md` 和 `traceability.json`。每个场景的独立子目录记录实际执行证据。汇总保留重复覆盖同一操作的完整执行组，强制检查 53 个场景、94 个 P0 和 218 个 P1 键。修改操作或断言合同时，先审查需求 §5.1、目录和单测的差异，再核对 `suite-coverage.ts` 的指纹。
 - 在 Markdown 阅读器里打开 `traceability.md`。从需求跳到操作键、策略、必要断言及类别，再沿执行组链接查看场景、浏览器版本、页面、负责人和结果。场景表也能反查需求。结果只代表所选提交和本次套件。
 - 解析 `traceability.json` 时，从 `requirements[].operationKeys` 找到 `operations[].groups`，按场景、运行、尝试和操作执行 ID 定位该组断言结果、证据 ID 和时间。`missingOperationKeys` 列出缺少执行组的操作，`controlScenarioIds` 单列对照。稳定性检查从同一批已核验执行组重建并比对 JSON 和 Markdown。
+- 在 `traceability.json` 的 `scenarios` 中核对 `restart`、`resync` 和 `reaper`。三者的 `redis` 字段都应与选定的模式一致（`managed` 或 `external`）。
 - 追踪报告记录实际访问的页面类型。内存重启对照 `memory-restart` 归属 REQ-F033，不计入恢复成功。失败报告以 `complete: false` 标记，保留此前通过核验的执行组。诊断缺失或扫描失败时查看摘要。运行目录仍存在时禁止上传该场景的文件。
 - GitHub 的 `browser-e2e` 作业使用自己的固定版本 Redis 服务，独立于 `redis-integration`。只有明确允许的文档改动才跳过，权威需求表变动仍跑全套。上传前校验本次清单、文件摘要与敏感信息。成功时上传汇总与元数据，失败时增加通过扫描的诊断。上传步骤结束后只清理对应套件目录。
 - 当前作业以 10 分钟为完整检查目标。查看 Actions 作业的实际起止时间，步骤摘要另列执行时间、CPU、峰值进程内存和产物大小。[主分支规则](https://github.com/sky1wu/Bili-SyncPlay/rules/30407005)要求来自 GitHub Actions 的 `browser-e2e`。单独运行冒烟或稳定性验证不能替代。见[切换记录与一次性耗时例外](reference/browser-e2e-gate.zh-CN.md)。
@@ -345,7 +380,7 @@ npm run build -w @bili-syncplay/extension
 
 如果设置了 `BILI_SYNCPLAY_EXTENSION_KEY`，构建会把它写入 `extension/dist/manifest.json` 的 `manifest.key`。这里应使用与你在 Chrome Web Store 发布项对应的同一个公钥，这样本地加载的扩展才能和已发布版本保持相同的扩展 ID。
 
-运行自动化测试：
+运行工作区测试。真实 Chromium 场景请参见[端到端测试](#选择端到端测试)。
 
 ```bash
 npm test
@@ -357,12 +392,12 @@ npm test
 - server WebSocket 校验、认证、Origin 过滤和限流检查
 - background 房间状态竞态处理
 
-也可以使用 workspace 级测试命令：
+也可从仓库根运行以下工作区命令。显式 Redis 回归使用上文的专用测试地址 `TEST_REDIS_URL`。
 
 ```bash
 npm run test -w @bili-syncplay/protocol
 npm run test -w @bili-syncplay/server
-npm run test:redis -w @bili-syncplay/server
+REDIS_URL="${TEST_REDIS_URL:?}" npm run test:redis -w @bili-syncplay/server
 npm run test -w @bili-syncplay/extension
 ```
 
@@ -502,11 +537,11 @@ curl http://127.0.0.1:8787/
 # 服务器测试
 npm run test -w @bili-syncplay/server
 
-# Redis 集成回归
-REDIS_URL=redis://127.0.0.1:6379 npm run test:redis -w @bili-syncplay/server
+# Redis 集成回归，先将 TEST_REDIS_URL 设为专用测试实例的地址
+REDIS_URL="${TEST_REDIS_URL:?}" npm run test:redis -w @bili-syncplay/server
 
 # 完整多节点回归
-REDIS_URL=redis://127.0.0.1:6379 npx tsx --test server/test/multi-node-*.test.ts
+REDIS_URL="${TEST_REDIS_URL:?}" npx tsx --test server/test/multi-node-*.test.ts
 
 # 协议测试
 npm run test -w @bili-syncplay/protocol
