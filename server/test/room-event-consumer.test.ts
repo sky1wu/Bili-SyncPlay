@@ -725,3 +725,86 @@ test("legacy member-delta room state reports how stale its playback snapshot is"
 
   assert.deepEqual(ages, [2_100]);
 });
+
+test("room event consumer logs successful bus events at debug level", async () => {
+  const bus = createInMemoryRoomEventBus();
+  const localSession = createSession("member-a", "ROOM01");
+  const logs: Array<{ event: string; level: string | undefined }> = [];
+  const consumer = await createRoomEventConsumer({
+    roomEventBus: bus,
+    async getRoomStateByCode(roomCode) {
+      return {
+        roomCode,
+        sharedVideo: null,
+        playback: null,
+        members: [{ id: "member-a", name: "Alice" }],
+      };
+    },
+    listLocalSessionsByRoom() {
+      return [localSession];
+    },
+    send() {},
+    instanceId: "instance-a",
+    logEvent(event, _data, options) {
+      logs.push({ event, level: options?.level });
+    },
+  });
+
+  try {
+    await bus.publish({
+      type: "room_member_joined",
+      roomCode: "ROOM01",
+      sourceInstanceId: "instance-b",
+      emittedAt: 1_100,
+      memberId: "member-b",
+      displayName: "Bob",
+    });
+    await bus.publish({
+      type: "room_state_updated",
+      roomCode: "ROOM01",
+      sourceInstanceId: "instance-b",
+      emittedAt: 1_200,
+    });
+  } finally {
+    await consumer.close();
+  }
+
+  assert.deepEqual(logs, [
+    { event: "room_event_consumed", level: "debug" },
+    { event: "room_event_consumed", level: "debug" },
+  ]);
+});
+
+test("room event consumer leaves failure log level inferred", async () => {
+  const bus = createInMemoryRoomEventBus();
+  const localSession = createSession("member-a", "ROOM01");
+  const logs: Array<{ event: string; level: string | undefined }> = [];
+  const consumer = await createRoomEventConsumer({
+    roomEventBus: bus,
+    async getRoomStateByCode() {
+      throw new Error("room store unavailable");
+    },
+    listLocalSessionsByRoom() {
+      return [localSession];
+    },
+    send() {},
+    logEvent(event, _data, options) {
+      logs.push({ event, level: options?.level });
+    },
+  });
+
+  try {
+    await bus.publish({
+      type: "room_state_updated",
+      roomCode: "ROOM01",
+      sourceInstanceId: "instance-b",
+      emittedAt: 1_300,
+    });
+  } finally {
+    await consumer.close();
+  }
+
+  assert.deepEqual(logs, [
+    { event: "room_event_consume_failed", level: undefined },
+  ]);
+});

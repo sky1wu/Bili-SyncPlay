@@ -178,13 +178,17 @@ export async function createSyncServer(
   async function publishRoomEvent(message: RoomEventBusMessage): Promise<void> {
     try {
       await roomEventBus.publish(message);
-      logEvent("room_event_published", {
-        roomCode: message.roomCode,
-        eventType: message.type,
-        sourceInstanceId: message.sourceInstanceId,
-        provider: persistenceConfig.roomEventBusProvider,
-        result: "ok",
-      });
+      logEvent(
+        "room_event_published",
+        {
+          roomCode: message.roomCode,
+          eventType: message.type,
+          sourceInstanceId: message.sourceInstanceId,
+          provider: persistenceConfig.roomEventBusProvider,
+          result: "ok",
+        },
+        { level: "debug" },
+      );
     } catch (error) {
       logEvent("room_event_publish_failed", {
         roomCode: message.roomCode,

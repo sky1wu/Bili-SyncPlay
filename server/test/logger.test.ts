@@ -67,6 +67,87 @@ test("structured logger excludes successful node heartbeats from event storage",
   ]);
 });
 
+test("structured logger excludes successful room bus events from event storage", async () => {
+  const writtenLines: string[] = [];
+  const { appendedEvents, store } = createCapturingEventStore();
+  const runtimeStore = createInMemoryRuntimeStore(() => 0);
+  const metricsEvents: string[] = [];
+  const logger = createStructuredLogger({
+    writeLine: (line) => {
+      writtenLines.push(line);
+    },
+    eventStore: store,
+    runtimeStore,
+    metricsCollector: {
+      recordEvent: (event) => {
+        metricsEvents.push(event);
+      },
+    },
+  });
+
+  logger(
+    "room_event_published",
+    { roomCode: "ROOM01", result: "ok" },
+    { level: "debug" },
+  );
+  logger(
+    "room_event_consumed",
+    { roomCode: "ROOM01", result: "ok" },
+    { level: "debug" },
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.deepEqual(writtenLines, []);
+  assert.deepEqual(appendedEvents, []);
+  assert.deepEqual(Object.keys(runtimeStore.getLifetimeEventCounts()).sort(), [
+    "room_event_consumed",
+    "room_event_published",
+  ]);
+  assert.deepEqual(metricsEvents, [
+    "room_event_published",
+    "room_event_consumed",
+  ]);
+});
+
+test("structured logger emits room bus events on stdout only when debug is enabled", async () => {
+  const writtenLines: string[] = [];
+  const { appendedEvents, store } = createCapturingEventStore();
+  const logger = createStructuredLogger({
+    writeLine: (line) => {
+      writtenLines.push(line);
+    },
+    eventStore: store,
+    logLevel: "debug",
+  });
+
+  logger(
+    "room_event_published",
+    { roomCode: "ROOM01", result: "ok" },
+    { level: "debug" },
+  );
+  logger(
+    "room_event_consumed",
+    { roomCode: "ROOM01", result: "ok" },
+    { level: "debug" },
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.deepEqual(
+    writtenLines.map((line) => {
+      const payload = JSON.parse(line) as {
+        event: string;
+        level: string;
+      };
+      return { event: payload.event, level: payload.level };
+    }),
+    [
+      { event: "room_event_published", level: "debug" },
+      { event: "room_event_consumed", level: "debug" },
+    ],
+  );
+  assert.deepEqual(appendedEvents, []);
+});
+
 test("structured logger keeps the event store's own backpressure reports out of it", async () => {
   const writtenLines: string[] = [];
   const { appendedEvents, store } = createCapturingEventStore();
