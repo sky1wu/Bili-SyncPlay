@@ -4,7 +4,7 @@ import type { Build } from "./build.js";
 import type { prepareServer } from "./server.js";
 import { browserClient, type PairLauncher } from "./browser.js";
 
-export async function launchPair(
+export async function launchClients(
   run: Run,
   output: Diagnostics,
   metadata: Record<string, unknown>,
@@ -35,6 +35,25 @@ export async function launchPair(
   const pair = [owner, member];
   metadata.browser = owner.context.browser()?.version();
   metadata.origins = pair.map((c) => c.origin);
+  return { owner, member, pair };
+}
+
+export async function launchPair(
+  run: Run,
+  output: Diagnostics,
+  metadata: Record<string, unknown>,
+  server: Awaited<ReturnType<typeof prepareServer>>,
+  chrome: Build,
+  launch?: PairLauncher,
+) {
+  const { owner, member, pair } = await launchClients(
+    run,
+    output,
+    metadata,
+    server,
+    chrome,
+    launch,
+  );
   const service = await server.start(pair.map((c) => c.origin));
   metadata.port = new URL(service.url).port;
 

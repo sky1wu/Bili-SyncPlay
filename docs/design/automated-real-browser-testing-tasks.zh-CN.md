@@ -526,6 +526,8 @@ M3 和 M4 可在 M2 合并后并行开发，但会同时修改 `packages/e2e` �
 
 ### E2E-604：WSL/Windows 跨时钟场景
 
+已提供[本机跨时钟验证与旧算法负向对照](../development.zh-CN.md#wsl-服务端与-windows-浏览器跨时钟验证)。受保护 Runner 的调度和隔离验收仍依赖 E2E-601。
+
 - **依赖**：E2E-602、E2E-603
 - **需求**：REQ-F054、REQ-O006
 - **工作**：由 Windows runner 通过 E2E-only WSL launcher 导入当前构建的生产 bootstrap，并利用现有 `ServerBootstrapDependencies.now` 控制服务端逻辑墙钟；Windows 浏览器跑双客户端。每次运行都启动全新的 server 进程、房间和浏览器 profiles，先固定注入 `+D` 直到 `sync:ping` 原始样本与 popup 诊断估计稳定一致，再在 `T >= 2 × CLOCK_SYNC_INTERVAL_MS` 且以毫秒计 `T > D` 的时长内把偏移从 `+D` 线性降到 `0`，其中 `D >= max(5_000ms, 4 × playing 动态位置容差)`。逐个 pong 采集原始 out/in 分量、当前偏移、已发布估计和服务端版本，确认估计滞后当前钟差超过 playing 动态位置容差后，由 owner 在该窗口连续产生 playing 快照并采样两个播放器。不得调整 Windows 或 WSL 系统时钟；注入逻辑必须保证服务端逻辑时间和播放版本单调不减。

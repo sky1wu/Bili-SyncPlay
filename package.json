@@ -62,6 +62,8 @@
     "pretest:e2e:windows:chrome": "npm run build -w @bili-syncplay/protocol",
     "test:e2e:windows:chrome": "tsx packages/e2e/src/windows-run.ts chrome",
     "test:e2e:windows:chrome:sync": "npm run test:e2e:windows:chrome -- --sync",
+    "pretest:e2e:windows:clock": "npm run build -w @bili-syncplay/protocol && npm run build -w @bili-syncplay/server",
+    "test:e2e:windows:clock": "tsx packages/e2e/src/windows-run.ts clock",
     "pretest:e2e:infra": "npm run build -w @bili-syncplay/protocol",
     "test:e2e:infra": "npm run infra -w @bili-syncplay/e2e --"
   },

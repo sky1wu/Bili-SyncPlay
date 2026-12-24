@@ -122,6 +122,24 @@ Check the evidence for each browser separately.
 - In `playback.json`, `observations.beforePlay` records both players muted, paused and without user activation or fixture play calls. Inspect the samples, frames and broadcasts for all four controls.
 - All eight operations in `evidence.json` must pass. Each playback control requires at least 650 ms of continuous agreement between players and a matching update and peer snapshot. The live site, Firefox and protected runners require separate acceptance.
 
+#### WSL server and Windows browser clock drift
+
+Use the Windows checkout and two-client prerequisites above. The WSL `Ubuntu` distribution must see that checkout, support loopback forwarding and have Node.js 22.22+ available. If Node.js is absent from the non-interactive Bash `PATH`, the launcher tries nvm in the home directory with an installed Node.js 22.
+
+Run these commands from Windows for `chrome`, then repeat for `edge`. Inspect each run separately. The middle command should exit 1.
+
+```powershell
+$browser = 'chrome'
+npm.cmd --prefix $repo run test:e2e:windows:clock -- $browser
+npm.cmd --prefix $repo run test:e2e:windows:clock -- $browser --legacy
+npm.cmd --prefix $repo run test:e2e:windows:clock -- $browser
+```
+
+- Each run builds the protocol and server, loads `server/dist/app.js` from that checkout in WSL and creates a new in-memory service, room and profiles. Only the test server clock changes. After two calibration samples per client at a fixed +5 seconds, the offset falls linearly to zero over 30 seconds. Both system clocks remain untouched.
+- `--legacy` backs up the compensation code in the disposable source copy, substitutes the old extrapolation and restores the copy after building. A nonzero exit alone cannot establish that the old algorithm failed as expected.
+- Check `metadata.json` and `steps.json` in three separate archives. The first and last must exit 0 with `ok=true` and `clockVerdict=converged`. The middle run requires `wsl-clock-legacy`, `ok=false`, `failureKind=assertion` and `clockVerdict=sustained-overprediction`. Both `clock-evidence` and `checkout-after` must pass, and `clock-convergence` must fail. Setup, calibration, sampling, cleanup or packaging failures invalidate the control.
+- `playback.json` contains both sets of `pongs`, versioned frames, actual member compensation durations, paired player samples and `observations.windows`. Each lagged window needs a matching owner update and member snapshot plus at least 650 ms of continuous samples. The oracle compares same-clock durations, diagnostic offsets and media positions. The control requires both the compensation and the minimum member lead to exceed 450 ms in every window.
+
 ### Browser setup
 
 On Linux or WSL, install OpenSSL, NSS `certutil` (Ubuntu package `libnss3-tools`) and FFmpeg with VP8 and Opus support. After `npm ci`, install the Chromium build selected by the lockfile.

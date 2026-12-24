@@ -149,9 +149,27 @@ export async function observe(profile, dist, origin, clean) {
   return {
     // Observe just playback fields, never whole WebSocket payloads (tokens).
     // A separate session keeps these points installed across popup closes.
-    async watchPlayback(record) {
+    async watchPlayback(record, clock, advance) {
       const sid = await attach(target.targetId);
       events.on("Runtime.consoleAPICalled", ({ args }, source) => {
+        if (
+          advance &&
+          source === sid &&
+          args[0]?.value === "m0:advance" &&
+          args[1]?.value
+        ) {
+          advance({ ...JSON.parse(args[1].value), at: performance.now() });
+          return;
+        }
+        if (
+          clock &&
+          source === sid &&
+          args[0]?.value === "m0:clock" &&
+          args[1]?.value
+        ) {
+          clock({ ...JSON.parse(args[1].value), at: performance.now() });
+          return;
+        }
         if (
           source !== sid ||
           !["m0:in", "m0:out"].includes(args[0]?.value) ||
@@ -166,6 +184,26 @@ export async function observe(profile, dist, origin, clean) {
       });
       await send("Runtime.enable", {}, sid);
       await send("Debugger.enable", {}, sid);
+      if (advance) {
+        const bp = await point(
+          sid,
+          "background",
+          sourceLine(bg, "const advanceMs = Math.max(0, elapsedMs)"),
+          "advance",
+          "JSON.stringify({seq:state.playback.seq,actorId:state.playback.actorId,serverTime:state.playback.serverTime,elapsedMs})",
+        );
+        assert.ok(bp.locations.length, "Missing compensation logpoint");
+      }
+      if (clock) {
+        const bp = await point(
+          sid,
+          "background",
+          sourceLine(bg, "args.clockState.clockSamples = result.samples"),
+          "clock",
+          "JSON.stringify({out:result.sample.outboundMs,in:result.sample.inboundMs,published:result.clockOffsetMs,window:result.samples.length,serverReceiveTime,serverSendTime})",
+        );
+        assert.ok(bp.locations.length, "Missing clock sample logpoint");
+      }
       for (const [label, needle] of [
         ["out", "rememberPendingPlayback(message.payload.playback)"],
         [
@@ -178,7 +216,7 @@ export async function observe(profile, dist, origin, clean) {
           "background",
           sourceLine(bg, needle),
           label,
-          "message.payload.playback && JSON.stringify((({actorId,seq,currentTime,playState,playbackRate})=>({actorId,seq,currentTime,playState,playbackRate,age:message.payload.playbackAgeMs}))(message.payload.playback))",
+          "message.payload.playback && JSON.stringify((({actorId,seq,currentTime,playState,playbackRate,serverTime})=>({actorId,seq,currentTime,playState,playbackRate,serverTime,age:message.payload.playbackAgeMs}))(message.payload.playback))",
         );
         assert.ok(bp.locations.length, "No playback logpoint: " + label);
       }

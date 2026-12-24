@@ -384,6 +384,13 @@ export async function browserClient(
       ]);
       browser.page = page;
     },
+    async configureAndReopen(url: string) {
+      const popup = await open(bootstrap);
+      await popup.configure(url);
+      await popup.close();
+      // Check the visible state independently after the storage check.
+      return open(url);
+    },
     active: browser.active,
     stop: browser.stop,
     async reopenProfile(url: string) {

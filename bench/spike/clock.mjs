@@ -5,8 +5,8 @@ import { summarizeLatencies } from "../lib/stats.ts";
 import { sampler } from "./media.mjs";
 import { until } from "./runtime.mjs";
 
-const duration = 2 * CLOCK_SYNC_INTERVAL_MS;
-const offset = 5000;
+export const duration = 2 * CLOCK_SYNC_INTERVAL_MS;
+export const offset = 5000;
 export function driftingClock(read = () => performance.now()) {
   let start = Infinity;
   return {

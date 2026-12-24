@@ -8,12 +8,25 @@ import { readVerified } from "./suite-report.js";
 export type WindowsBrowser = "edge" | "chrome";
 
 export function windowsOptions(args: string[]) {
+  if (args[0] === "clock") {
+    const [, browser, option] = args;
+    if (
+      (browser !== "chrome" && browser !== "edge") ||
+      (args.length !== 2 && !(args.length === 3 && option === "--legacy"))
+    )
+      throw Error("Expected clock, browser and optional --legacy");
+    return {
+      browser,
+      clock: option === "--legacy" ? "legacy" : "current",
+      sync: false,
+    } as const;
+  }
   const [browser, mode] = args;
   if (
     (browser !== "edge" && browser !== "chrome") ||
     (args.length !== 1 && !(args.length === 2 && mode === "--sync"))
   ) {
-    throw Error("Expected edge or chrome, optionally followed by --sync");
+    throw Error("Expected edge or chrome and a supported local check");
   }
   return { browser, sync: mode === "--sync" } as const;
 }
@@ -49,6 +62,7 @@ export function requireCleanCheckout(commit: unknown, cwd = workspace) {
       "extension/scripts",
       "extension/public",
       "packages/protocol/src",
+      "server/src",
     )
   ) {
     throw Error("Expected an unchanged, clean Windows checkout");

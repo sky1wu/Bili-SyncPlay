@@ -122,6 +122,24 @@ npm.cmd --prefix $repo run test:e2e:windows:edge:sync
 - `playback.json` 的 `observations.beforePlay` 逐端记录首播前静音、暂停、无用户激活及零次夹具播放调用。检查 `samples`、`frames` 和四项控制的广播记录。
 - `evidence.json` 中 8 项操作均须通过。四项播放控制各自要求双端连续稳定至少 650 毫秒，并匹配房主发出的更新和成员收到的快照。真实 B 站、Firefox 和受保护 Runner 需分别验收。
 
+#### WSL 服务端与 Windows 浏览器跨时钟验证
+
+沿用上述本机双端环境。在 Windows 本地副本中运行，要求 WSL 的 `Ubuntu` 发行版可读取该副本、支持回环转发并能运行 Node.js 22.22+。若非交互 Bash 的 `PATH` 中没有 Node.js，启动器会尝试用户目录下的 nvm 和已安装的 Node.js 22。不要在发行版内运行 Windows 入口。
+
+先将 `$browser` 设为 `chrome`，再设为 `edge`，各执行以下三轮。每轮单独核对输出，第二轮预期退出 1。
+
+```powershell
+$browser = 'chrome'
+npm.cmd --prefix $repo run test:e2e:windows:clock -- $browser
+npm.cmd --prefix $repo run test:e2e:windows:clock -- $browser --legacy
+npm.cmd --prefix $repo run test:e2e:windows:clock -- $browser
+```
+
+- 每轮重新构建协议和服务端，从 WSL 加载同一副本的 `server/dist/app.js`，启动独立内存服务、房间和浏览器配置。只注入测试服务的逻辑时钟。双方各取两次固定 +5 秒的校时样本后，用 30 秒把偏移线性降至零。两个系统的时钟保持不变。
+- `--legacy` 在本轮临时源码副本中备份并替换位置补偿，构建后还原。仅用于验证旧算法持续过度外推时测试确实会失败。不要把任意非零退出视为有效对照。
+- 检查三个独立压缩包中的 `metadata.json` 和 `steps.json`。首尾两轮必须退出 0、`ok=true`、`clockVerdict=converged`。中间一轮须为 `wsl-clock-legacy`、`ok=false`、`failureKind=assertion`、`clockVerdict=sustained-overprediction`，且 `clock-evidence`、`checkout-after` 通过，`clock-convergence` 失败。启动、校时、采样、清理或打包故障均不算有效对照。
+- `playback.json` 保存逐端 `pongs`、版本帧、成员端实际补偿时长、双播放器采样及 `observations.windows`。每个滞后窗口都必须有房主更新、成员快照和至少 650 毫秒的连续采样。判定使用同一时钟上的时长、诊断偏移和播放器位置差。负向对照要求每个窗口的补偿时长和成员最小超前量都超过 450 毫秒。
+
 ### 浏览器准备
 
 在 Linux 或 WSL 中安装 OpenSSL、NSS 的 `certutil`（Ubuntu 包 `libnss3-tools`）和支持 VP8、Opus 的 FFmpeg。在 `npm ci` 后安装与锁文件匹配的 Chromium。

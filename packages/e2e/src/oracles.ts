@@ -9,6 +9,8 @@ export const timing = {
   paused: 0.15,
   maxSkew: 90,
   maxGap: 240,
+  // Room playback heartbeats arrive roughly every 2.1 seconds.
+  maxHeartbeatGap: 3000,
   maxUpdates: 16,
   maxFlips: 2,
   lateAge: 1600,
@@ -23,6 +25,7 @@ export type Frame = Pick<
   direction: "in" | "out";
   at: number;
   age?: number;
+  serverTime?: number;
 };
 
 export interface Player {
@@ -133,6 +136,13 @@ export function accepted(p: Pair, target: Expected) {
   return Math.abs(a.time - b.time) <= tolerance;
 }
 
+export function bothAdvancing(previous: Pair, current: Pair) {
+  return (
+    current.owner.time > previous.owner.time &&
+    current.member.time > previous.member.time
+  );
+}
+
 export function stableWindow(target: Expected) {
   let first: Pair | undefined, previous: Pair | undefined;
   return (p: Pair) => {
@@ -144,9 +154,7 @@ export function stableWindow(target: Expected) {
       !previous ||
       p.at - previous.at > timing.maxGap ||
       p.at <= previous.at ||
-      (target.playing &&
-        (p.owner.time <= previous.owner.time ||
-          p.member.time <= previous.member.time))
+      (target.playing && !bothAdvancing(previous, p))
     )
       first = p;
     previous = p;
