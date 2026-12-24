@@ -9,7 +9,7 @@ import { bounded, sourceLine, until, validateRestart } from "./runtime.mjs";
 export async function observe(profile, dist, origin, clean) {
   const [port, path] = (await readFile(profile + "/DevToolsActivePort", "utf8"))
     .trim()
-    .split("\n");
+    .split(/\r?\n/);
   assert.match(port, /^\d+$/);
   assert.match(path, /^\/devtools\/browser\/[\da-f-]+$/i);
   const ws = new WebSocket("ws://127.0.0.1:" + port + path, {

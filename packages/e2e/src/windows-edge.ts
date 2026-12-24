@@ -3,7 +3,8 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { mkdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { chromium, type BrowserContext } from "playwright-core";
+import { chromium } from "playwright-core";
+import { extensionOrigin } from "../../../bench/spike/browser.mjs";
 import { buildExtension, validateBuild } from "./build.js";
 import { requireRunId, type Run } from "./run.js";
 import type { Scenario } from "./runner.js";
@@ -14,8 +15,13 @@ import { BilibiliPage, routeSite, videos } from "./site.js";
 const edge =
   "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
 
-export async function edgeProfile(run: Run) {
-  const home = join(run.runtime, "edge");
+type EdgeRole = "owner" | "member";
+function homeName(role?: EdgeRole) {
+  return role ? "edge-" + role : "edge";
+}
+
+export async function edgeProfile(run: Run, role?: EdgeRole) {
+  const home = join(run.runtime, homeName(role));
   const profile = join(home, "profile");
   await mkdir(home);
   await mkdir(profile);
@@ -39,14 +45,16 @@ export async function edgeProfile(run: Run) {
 }
 
 // A failed Playwright launch can reject before the browser process exits.
-// Wait for this UUID only. Never kill browser processes by name.
-async function waitForExit(run: Run, timeout: number) {
+// Wait for this run and role only. Never kill browser processes by name.
+async function waitForExit(run: Run, timeout: number, role?: EdgeRole) {
   const id = requireRunId(run.id);
   const check = [
     "$ErrorActionPreference='Stop'",
     "$deadline=[DateTime]::UtcNow.AddSeconds(" + timeout + ")",
     "while (Get-CimInstance Win32_Process -Filter \"Name='msedge.exe' AND CommandLine LIKE '%" +
       id +
+      "%" +
+      homeName(role) +
       "%'\") {",
     "if ([DateTime]::UtcNow -ge $deadline) { throw 'Edge still running' }",
     "Start-Sleep -Milliseconds 250",
@@ -59,10 +67,10 @@ async function waitForExit(run: Run, timeout: number) {
   );
 }
 
-async function launchEdge(run: Run, dir: string) {
+export async function launchEdge(run: Run, dir: string, role?: EdgeRole) {
   // Chromium interprets a comma as a second extension path.
   if (dir.includes(",")) throw Error("Ambiguous extension directory");
-  const { profile, env } = await edgeProfile(run);
+  const { profile, env } = await edgeProfile(run, role);
   const context = await chromium
     .launchPersistentContext(profile, {
       executablePath: edge,
@@ -73,12 +81,13 @@ async function launchEdge(run: Run, dir: string) {
       args: [
         "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
         "--no-proxy-server",
+        ...(role ? ["--remote-debugging-port=0"] : []),
         "--load-extension=" + dir,
         "--disable-extensions-except=" + dir,
       ],
     })
     .catch(async (error) => {
-      await waitForExit(run, 40);
+      await waitForExit(run, 40, role);
       throw error;
     });
   let errors = 0;
@@ -89,35 +98,41 @@ async function launchEdge(run: Run, dir: string) {
     try {
       await context.close();
     } finally {
-      await waitForExit(run, 5);
+      await waitForExit(run, 5, role);
     }
     assert.ok(connected && !browser?.isConnected(), "Unexpected Edge exit");
     assert.equal(errors, 0, "Uncaught browser errors");
   });
   context.setDefaultTimeout(10000);
-  return context;
+  return { context, profile };
 }
 
-async function extensionOrigin(context: BrowserContext) {
-  const matches = (w: { url(): string }) =>
-    /^chrome-extension:\/\/[a-p]{32}\/background\.js$/.test(w.url());
-  const worker =
-    context.serviceWorkers().find(matches) ??
-    (await context.waitForEvent("serviceworker", matches));
-  return worker.url().slice(0, -"/background.js".length);
+export function localEdge(
+  id: string,
+  scope: string,
+  execute: Scenario["execute"],
+): Scenario {
+  return {
+    id,
+    sensitive: true,
+    // Playwright allows 30 s for graceful close before killing the process.
+    // Keep the profile until that finishes and CIM confirms process exit.
+    cleanupTimeoutMs: 45000,
+    async execute(run, output, metadata) {
+      const checkout = async () => requireCleanCheckout(metadata.commit);
+      await output.step("checkout", checkout);
+      metadata.product = "Microsoft Edge";
+      metadata.scope = scope;
+      await execute(run, output, metadata);
+      await output.step("checkout-after", checkout);
+    },
+  };
 }
 
-export const windowsEdge: Scenario = {
-  id: "windows-edge-local",
-  sensitive: true,
-  // Playwright allows 30 s for graceful close before killing the process.
-  // Keep the profile until that finishes and CIM confirms process exit.
-  cleanupTimeoutMs: 45000,
-  async execute(run, output, metadata) {
-    const checkout = async () => requireCleanCheckout(metadata.commit);
-    await output.step("checkout", checkout);
-    metadata.product = "Microsoft Edge";
-    metadata.scope = "manual-extension-load";
+export const windowsEdge = localEdge(
+  "windows-edge-local",
+  "manual-extension-load",
+  async (run, output, metadata) => {
     const server = await output.step("bootstrap", () => prepareServer(run));
     metadata.port = new URL(server.bootstrap).port;
     const build = await output.step("build", () =>
@@ -127,7 +142,7 @@ export const windowsEdge: Scenario = {
     const validate = () =>
       validateBuild(run, build, "chrome", server.bootstrap);
     await validate();
-    const context = await output.step("launch", () =>
+    const { context } = await output.step("launch", () =>
       launchEdge(run, build.dir),
     );
     metadata.browser = context.browser()?.version();
@@ -153,6 +168,5 @@ export const windowsEdge: Scenario = {
       await output.capture(page, "video");
     });
     await output.step("validate", validate);
-    await output.step("checkout-after", checkout);
   },
-};
+);

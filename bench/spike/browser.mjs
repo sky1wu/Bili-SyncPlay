@@ -38,14 +38,27 @@ export async function launch(home, dist, ca, headed, clean) {
 
 export async function client(home, dist, ca, headed, clean, initial) {
   const { context, profile } = await launch(home, dist, ca, headed, clean);
+  return attachClient(context, profile, dist, clean, initial);
+}
+
+/** @param {import("playwright-core").BrowserContext} context */
+export async function extensionOrigin(context) {
+  const matches = (worker) =>
+    /^chrome-extension:\/\/[a-p]{32}\/background\.js$/.test(worker.url());
   const sw =
-    context.serviceWorkers()[0] ??
-    (await context.waitForEvent("serviceworker"));
+    context.serviceWorkers().find(matches) ??
+    (await context.waitForEvent("serviceworker", matches));
   const { host, pathname } = new URL(sw.url());
   assert.equal(pathname, "/background.js");
   assert.match(host, /^[a-p]{32}$/);
   const origin = "chrome-extension://" + host;
   assert.equal(sw.url(), origin + "/background.js");
+  return origin;
+}
+
+/** @param {import("playwright-core").BrowserContext} context */
+export async function attachClient(context, profile, dist, clean, initial) {
+  const origin = await extensionOrigin(context);
   const page = context.pages()[0];
   const driver = await context.newPage();
   // An inert packaged resource provides chrome.action without evaluating

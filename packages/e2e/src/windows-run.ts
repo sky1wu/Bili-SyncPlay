@@ -1,3 +1,4 @@
+import { smoke } from "./smoke.js";
 import { execute } from "./runner.js";
 import { windowsEdge } from "./windows-edge.js";
 import { packEdgeReport, requireManualWindows } from "./windows-local.js";
@@ -10,11 +11,18 @@ async function runLocalEdge() {
   );
   let report: Parameters<typeof packEdgeReport> | undefined;
   try {
-    await execute([windowsEdge], undefined, {
-      verified: (...args) => {
-        report = args;
+    const args = process.argv.slice(2);
+    if (args.length && (args.length !== 1 || args[0] !== "--sync"))
+      throw Error("Unexpected arguments");
+    await execute(
+      [args.length ? smoke("windows-edge-sync") : windowsEdge],
+      undefined,
+      {
+        verified: (...args) => {
+          report = args;
+        },
       },
-    });
+    );
   } finally {
     if (report) await packEdgeReport(...report);
   }
@@ -25,7 +33,7 @@ try {
 } catch {
   // Playwright errors can contain local paths and process arguments.
   console.error(
-    "Local Edge check failed. Check Windows x64, a clean checkout outside CI and any verified report.",
+    "Local Edge check failed. Check Windows x64, a clean checkout outside CI, FFmpeg for sync and any verified report.",
   );
   process.exitCode = 1;
 }

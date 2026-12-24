@@ -4,7 +4,8 @@ import { rejectionProbe } from "../../../bench/spike/media.mjs";
 import { sampleClip } from "../../../bench/spike/clip.mjs";
 import { bounded, until } from "../../../bench/spike/runtime.mjs";
 import { catalog } from "./catalog.js";
-import { buildExtension } from "./build.js";
+import { launchEdge, localEdge } from "./windows-edge.js";
+import { buildExtension, validateBuild } from "./build.js";
 import { prepareServer } from "./server.js";
 import { launchPair } from "./pair.js";
 import { routeSite, BilibiliPage, videos } from "./site.js";
@@ -29,10 +30,10 @@ const controls = [
 
 // Keep the contract independent of the action loop: removing a control must
 // produce an uncovered operation, even if every remaining assertion passes.
-export function smokeRequirements(late: boolean) {
+export function smokeRequirements(late: boolean, edge = false) {
   const required = [
     "room.create",
-    "room.copy-invite",
+    ...(edge ? [] : ["room.copy-invite"]),
     "room.join-button",
     ...(late
       ? ["room.late-join.shared-video", "room.late-join.playback-age"]
@@ -52,10 +53,13 @@ export function smokeRequirements(late: boolean) {
   });
 }
 
-export function smoke(id: "journey" | "late-join" | "audible"): Scenario {
+export function smoke(
+  id: "journey" | "late-join" | "audible" | "windows-edge-sync",
+): Scenario {
+  const edge = id === "windows-edge-sync";
   const late = id === "late-join",
     audible = id === "audible";
-  return {
+  const scenario: Scenario = {
     id,
     sensitive: true,
     async execute(run, output, metadata) {
@@ -64,20 +68,30 @@ export function smoke(id: "journey" | "late-join" | "audible"): Scenario {
       // wall-clock steps on the host. No browser or system clock is changed.
       const server = await prepareServer(
         run,
-        true,
+        !edge,
         (v) => output.register(v),
         late
           ? () => Math.floor(performance.timeOrigin + performance.now())
           : undefined,
       );
       const build = await buildExtension(run, "chrome", server.bootstrap);
+      if (edge) metadata.extensionSha256 = build.digest;
       const { owner, member, service } = await launchPair(
         run,
         output,
         metadata,
         server,
         build,
+        edge ? launchEdge : undefined,
       );
+      if (edge) {
+        assert.notEqual(owner.context, member.context);
+        assert.ok(
+          metadata.browser &&
+            metadata.browser === member.context.browser()?.version(),
+        );
+        metadata.inviteSource = "popup-state";
+      }
       const clip = await sampleClip(run.runtime, 45);
       const frames: Frame[] = [],
         samples: Pair[] = [];
@@ -117,17 +131,22 @@ export function smoke(id: "journey" | "late-join" | "audible"): Scenario {
             return read;
           },
         );
-        await owner.context.grantPermissions([
-          "clipboard-read",
-          "clipboard-write",
-        ]);
-        const invite = await operation("room.copy-invite", async (check) => {
-          const value = await a.copyInvite();
-          output.register(value);
-          output.register(value.split(":")[1]);
-          await check("initiator-visible", value.length > 0);
-          return value;
-        });
+        let invite: string;
+        if (edge) {
+          invite = await a.inviteFromPopup();
+        } else {
+          await owner.context.grantPermissions([
+            "clipboard-read",
+            "clipboard-write",
+          ]);
+          invite = await operation("room.copy-invite", async (check) => {
+            const value = await a.copyInvite();
+            await check("initiator-visible", value.length > 0);
+            return value;
+          });
+        }
+        output.register(invite);
+        output.register(invite.split(":")[1]);
         await a.close();
         const b = await configure(member);
         const join = () =>
@@ -292,7 +311,11 @@ export function smoke(id: "journey" | "late-join" | "audible"): Scenario {
             await check("stability-window", stats.snapshots >= 1);
           });
         } else {
-          await Promise.all([player.verifyStart(), peer.verifyStart()]);
+          const [ownerStart, memberStart] = await Promise.all([
+            player.verifyStart(),
+            peer.verifyStart(),
+          ]);
+          observations.beforePlay = { owner: ownerStart, member: memberStart };
           for (const c of controls) {
             await operation("playback.user." + c.name, async (check) => {
               const prior = await read();
@@ -345,7 +368,8 @@ export function smoke(id: "journey" | "late-join" | "audible"): Scenario {
             await Promise.all([left.close(), right.close()]);
           });
         }
-        finish(smokeRequirements(late).map((o) => o.operationKey));
+        if (edge) await validateBuild(run, build, "chrome", server.bootstrap);
+        finish(smokeRequirements(late, edge).map((o) => o.operationKey));
       } finally {
         release?.();
         await save();
@@ -395,4 +419,7 @@ export function smoke(id: "journey" | "late-join" | "audible"): Scenario {
       }
     },
   };
+  return edge
+    ? localEdge(id, "manual-dual-client-sync", scenario.execute)
+    : scenario;
 }

@@ -98,6 +98,22 @@ npm.cmd --prefix $repo run test:e2e:windows:edge
 
 After setup, run `node --import tsx --test packages/e2e/test/windows-edge.manual.ts` from the checkout root to inject a page crash, an early browser exit and a slow close into disposable Edge instances. The first two scenarios must fail, the slow close must pass and all three must release their temporary directories. The default `npm test` never starts Edge.
 
+#### Edge two-client sync
+
+Use the same local checkout and put FFmpeg with `testsrc2`, `sine`, VP8 and Opus support on `PATH` in the current shell. No Redis or system certificate changes are needed.
+
+```powershell
+npm.cmd --prefix $repo run test:e2e:windows:edge:sync
+```
+
+Two fresh Edge profiles load the same isolated build and use real toolbar popups to connect to a private loopback WebSocket server. The owner creates a room, the member joins with the button, and the owner shares a fixture video, plays, seeks forward five seconds, switches to 1.5× and pauses. The member then leaves. The invitation passes in memory from the popup state response. This scenario leaves the system clipboard untouched. Chromium still covers the copy button.
+
+Check the following evidence in the new `edge-local.zip`.
+
+- `metadata.json` identifies `windows-edge-sync` and `manual-dual-client-sync`, the Edge version, commit and extension SHA-256.
+- In `playback.json`, `observations.beforePlay` records both players muted, paused and without user activation or fixture play calls. Inspect the samples, frames and broadcasts for all four controls.
+- All eight operations in `evidence.json` must pass. Each playback control requires at least 650 ms of continuous agreement between players and a matching update and peer snapshot. This result covers local Edge with fixtures only. Chrome, the live site and protected runners require separate acceptance.
+
 ### Browser setup
 
 On Linux or WSL, install OpenSSL, NSS `certutil` (Ubuntu package `libnss3-tools`) and FFmpeg with VP8 and Opus support. After `npm ci`, install the Chromium build selected by the lockfile.

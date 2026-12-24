@@ -2,7 +2,7 @@ import type { Run } from "./run.js";
 import type { Diagnostics } from "./artifacts.js";
 import type { Build } from "./build.js";
 import type { prepareServer } from "./server.js";
-import { browserClient } from "./browser.js";
+import { browserClient, type PairLauncher } from "./browser.js";
 
 export async function launchPair(
   run: Run,
@@ -10,12 +10,21 @@ export async function launchPair(
   metadata: Record<string, unknown>,
   server: Awaited<ReturnType<typeof prepareServer>>,
   chrome: Build,
+  launch?: PairLauncher,
 ) {
   // Wait for both setups even when one fails so late disposers cannot escape cleanup.
   const results = await Promise.allSettled(
     (["owner", "member"] as const).map((role) =>
       output.step(role, () =>
-        browserClient(run, chrome, server.bootstrap, server.ca, role, output),
+        browserClient(
+          run,
+          chrome,
+          server.bootstrap,
+          server.ca,
+          role,
+          output,
+          launch,
+        ),
       ),
     ),
   );

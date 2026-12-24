@@ -516,6 +516,8 @@ M3 和 M4 可在 M2 合并后并行开发，但会同时修改 `packages/e2e` �
 
 ### E2E-603：Chrome/Edge 稳定版 smoke
 
+已提供[本机 Edge 双端同步入口](../development.zh-CN.md#edge-双端同步)。Chrome 稳定版及受保护 Runner 仍待单独验收。
+
 - **依赖**：E2E-006、E2E-602
 - **需求**：REQ-F050
 - **工作**：按 Phase 0 结论测试当前 commit 构建或签名发布产物；在各自全新 profile、无预热用户激活且确定性媒体初始静音的条件下运行 create/join/share/play/pause/seek/永久倍速。
