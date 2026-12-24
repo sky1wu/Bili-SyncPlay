@@ -148,16 +148,7 @@ export async function collectRun(
       "Unexpected Redis mode",
     );
   }
-  // Temporary E2E-506 negative control for this PR only. Never merge.
-  const records: Parameters<typeof verifyRun>[1] = parse("evidence.json");
-  if (scenarioId === "journey") {
-    const key = "room.create/server-result";
-    const selected = records.evidence.filter((e) => e.assertionKey === key);
-    assert.equal(selected.length, 1);
-    records.evidence = records.evidence.filter((e) => e !== selected[0]);
-    console.log("E2E-506 negative control removed one journey assertion", key);
-  }
-  const operations = verifyRun(receipt, records, meta.coverage);
+  const operations = verifyRun(receipt, parse("evidence.json"), meta.coverage);
   const recorded = steps.filter((s) => s.operationExecutionId !== null);
   assert.equal(
     recorded.length,
