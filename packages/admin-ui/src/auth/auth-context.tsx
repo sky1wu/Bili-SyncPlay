@@ -119,6 +119,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [api, clearSession]);
 
   const retryLoadMe = useCallback(() => {
+    setInitializing(true);
     setMeError("");
     setLoadAttempt((attempt) => attempt + 1);
   }, []);
