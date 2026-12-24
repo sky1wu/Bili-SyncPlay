@@ -174,14 +174,22 @@ export async function launchWindows(
 
 export function localWindows(
   target: WindowsBrowser,
-  scope: "manual-extension-load" | "manual-dual-client-sync",
+  scope:
+    | "manual-extension-load"
+    | "manual-dual-client-sync"
+    | "wsl-clock"
+    | "wsl-clock-legacy",
   execute: Scenario["execute"],
 ): Scenario {
   return {
     id:
       "windows-" +
       target +
-      (scope === "manual-extension-load" ? "-local" : "-sync"),
+      (scope === "manual-extension-load"
+        ? "-local"
+        : scope === "manual-dual-client-sync"
+          ? "-sync"
+          : "-" + scope),
     sensitive: true,
     // Playwright allows 30 s for graceful close before killing the process.
     // Keep the profile until that finishes and CIM confirms process exit.
@@ -192,8 +200,11 @@ export function localWindows(
       metadata.product = browsers[target].product;
       metadata.loader = browsers[target].loader;
       metadata.scope = scope;
-      await execute(run, output, metadata);
-      await output.step("checkout-after", checkout);
+      try {
+        await execute(run, output, metadata);
+      } finally {
+        await output.step("checkout-after", checkout);
+      }
     },
   };
 }

@@ -60,3 +60,34 @@ test("no scenarios, unmatched selectors or duplicate IDs cannot pass", async () 
   await assert.rejects(execute([scenario], "not-x"));
   await assert.rejects(execute([scenario, scenario]));
 });
+
+test("a failed clock assertion is classified even without an assertion label", async (t) => {
+  let report: string | undefined;
+  await assert.rejects(
+    execute(
+      [
+        {
+          id: "clock-control",
+          sensitive: true,
+          async execute() {
+            assert.equal("sustained-overprediction", "converged");
+          },
+        },
+      ],
+      undefined,
+      {
+        verified(dir) {
+          report = dir;
+          t.after(() => rm(dir, { recursive: true }));
+        },
+      },
+    ),
+    assert.AssertionError,
+  );
+  assert.ok(report);
+  const metadata = JSON.parse(
+    await readFile(join(report, "metadata.json"), "utf8"),
+  );
+  assert.equal(metadata.ok, false);
+  assert.equal(metadata.failureKind, "assertion");
+});

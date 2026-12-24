@@ -14,12 +14,6 @@ import { matchesRoom, timing, type Frame, type Pair } from "./oracles.js";
 import type { Scenario } from "./runner.js";
 import { operations } from "./operations.js";
 
-async function captureBoth(first: Promise<void>, second: Promise<void>) {
-  const results = await Promise.allSettled([first, second]);
-  for (const result of results)
-    if (result.status === "rejected") throw result.reason;
-}
-
 const video = videos[0];
 const controls = [
   { name: "play", button: "Play", rate: 1, playing: true },
@@ -118,14 +112,7 @@ export function smoke(
         }
         const player = new BilibiliPage(owner.page);
         await player.open(video);
-        const configure = async (client: typeof owner) => {
-          const p = await client.open(server.bootstrap);
-          await p.configure(service.url);
-          await p.close();
-          // Check the visible state independently after the storage check.
-          return client.open(service.url);
-        };
-        const a = await configure(owner);
+        const a = await owner.configureAndReopen(service.url);
         const inspect: () => Promise<RoomDetail> = await operation(
           "room.create",
           async (check) => {
@@ -158,7 +145,7 @@ export function smoke(
         output.register(invite);
         output.register(invite.split(":")[1]);
         await a.close();
-        const b = await configure(member);
+        const b = await member.configureAndReopen(service.url);
         const join = () =>
           operation("room.join-button", async (check) => {
             if (late) await member.receive(() => b.join(invite));
@@ -422,10 +409,7 @@ export function smoke(
         }
         await output.json("playback", { samples, frames, observations });
         await output.json("server", server.events);
-        await captureBoth(
-          output.capture(owner.page, "owner"),
-          output.capture(member.page, "member"),
-        );
+        await output.capturePair(owner.page, member.page);
       }
     },
   };

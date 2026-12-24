@@ -15,12 +15,9 @@ const fixture = `<!doctype html><title>Local Sync Test</title>
 
 // Build in a disposable directory beneath the workspace so module resolution
 // uses the installed dependencies. Never replace a developer's unpacked build.
-export async function buildIsolatedExtension(
-  dir,
-  url,
-  ref,
-  { root = process.cwd(), target = "chrome" } = {},
-) {
+/** @param {{root?: string, target?: string, prepare?: (dir: string) => Promise<() => Promise<void>>}} [options] */
+export async function buildIsolatedExtension(dir, url, ref, options = {}) {
+  const { root = process.cwd(), target = "chrome", prepare } = options;
   await mkdir(path.join(dir, "scripts"), { recursive: true });
   for (const file of [
     "scripts/target-browser.mjs",
@@ -44,18 +41,23 @@ export async function buildIsolatedExtension(
       },
     );
   }
-  execFileSync(
-    process.execPath,
-    ["extension/scripts/build.mjs", "--target=" + target],
-    {
-      cwd: dir,
-      env: {
-        ...process.env,
-        BILI_SYNCPLAY_DEFAULT_SERVER_URL: url,
-        BILI_SYNCPLAY_EXTENSION_KEY: "",
+  const restore = await prepare?.(dir);
+  try {
+    execFileSync(
+      process.execPath,
+      ["extension/scripts/build.mjs", "--target=" + target],
+      {
+        cwd: dir,
+        env: {
+          ...process.env,
+          BILI_SYNCPLAY_DEFAULT_SERVER_URL: url,
+          BILI_SYNCPLAY_EXTENSION_KEY: "",
+        },
       },
-    },
-  );
+    );
+  } finally {
+    await restore?.();
+  }
   return path.join(
     dir,
     "extension",

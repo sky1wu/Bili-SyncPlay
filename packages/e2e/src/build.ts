@@ -74,6 +74,7 @@ export async function buildExtension(
   run: Run,
   target: Target,
   sink: string,
+  prepare?: (dir: string) => Promise<() => Promise<void>>,
 ): Promise<Build> {
   const url = new URL(sink);
   if (
@@ -87,6 +88,7 @@ export async function buildExtension(
   const stage = await buildIsolatedExtension(tmp, sink, undefined, {
     root: workspace,
     target,
+    prepare,
   });
   const { paths, digest } = await inspect(stage, target, sink);
   for (const path of paths) await chmod(path, 0o400);

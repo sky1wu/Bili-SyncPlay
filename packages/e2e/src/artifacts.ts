@@ -201,6 +201,15 @@ export class Diagnostics {
         await context.tracing.stop({ path: this.path(role + "-trace.zip") });
     });
   }
+  async capturePair(owner: Page, member: Page) {
+    const results = await Promise.allSettled([
+      this.capture(owner, "owner"),
+      this.capture(member, "member"),
+    ]);
+    for (const result of results)
+      if (result.status === "rejected") throw result.reason;
+  }
+
   async capture(page: Page, role: string) {
     // Capture only known local fixtures. Treat arbitrary document contents as sensitive.
     const mask = this.sensitive
