@@ -50,6 +50,7 @@ export function browserVersion(value: unknown) {
 export interface Scenario {
   id: string;
   sensitive: boolean;
+  cleanupTimeoutMs?: number;
   execute(
     run: Run,
     output: Diagnostics,
@@ -80,7 +81,11 @@ export async function execute(
     throw Error("No unique scenarios selected");
   const paths: string[] = [];
   for (const scenario of selected) {
-    const run = await createRun(workspace, undefined, observer?.suiteId);
+    const run = await createRun(
+      workspace,
+      scenario.cleanupTimeoutMs,
+      observer?.suiteId,
+    );
     const output = new Diagnostics(run, scenario.sensitive);
     const metadata: Record<string, unknown> = {
       scenarioId: scenario.id,

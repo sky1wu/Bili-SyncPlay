@@ -82,6 +82,22 @@ Run these commands from the repository root with Node.js 22.22 or later. Start w
 
 `npm test` includes server tests and self-tests for the browser harness. It does not run the full browser matrix. Smoke, domain and single-scenario results cannot satisfy the full gate. The old `test:e2e:smoke:plan` script only printed a plan and has been removed.
 
+### Manual local Edge check
+
+Use a clean, trusted, local Git checkout on Windows x64 with Node.js 22.22+, Git, Windows PowerShell 5.1, CIM and stable Edge at `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`. Use a checkout path without commas and keep Windows dependencies separate from WSL. Replace the example path below. The commands work from any directory.
+
+```powershell
+$repo = 'C:\work\Bili-SyncPlay'
+npm.cmd --prefix $repo ci
+npm.cmd --prefix $repo run test:e2e:windows:edge
+```
+
+- Use a credential-free local shell. The command rejects `CI` and environment names starting with `GITHUB_`, `RUNNER_` or `ACTIONS_` to prevent accidental use. Keep this command out of Actions and external PRs. [Dedicated runner acceptance](operations/windows-browser-runner.zh-CN.md) (Chinese) is separate.
+- The command builds the current commit in isolation and starts headless Edge with a fresh profile. It checks the extension worker, the `popup.html` tab and its private loopback address, the page bridge and the share button on a local fixture. Media stays muted and unloaded. Toolbar popups, two-client sync, Chrome, Firefox and the live site remain unverified.
+- Require exit code 0 and `ok: true` in `metadata.json` inside the new `.tmp/e2e-artifacts/<runId>/edge-local.zip`. Check the commit, extension SHA-256, browser version and step records. Only verified files enter the archive. Check `steps.json` on failure. Cleanup or scanning failures can prevent packaging. Keep work directories, raw logs and other runs out of uploads.
+
+After setup, run `node --import tsx --test packages/e2e/test/windows-edge.manual.ts` from the checkout root to inject a page crash, an early browser exit and a slow close into disposable Edge instances. The first two scenarios must fail, the slow close must pass and all three must release their temporary directories. The default `npm test` never starts Edge.
+
 ### Browser setup
 
 On Linux or WSL, install OpenSSL, NSS `certutil` (Ubuntu package `libnss3-tools`) and FFmpeg with VP8 and Opus support. After `npm ci`, install the Chromium build selected by the lockfile.
