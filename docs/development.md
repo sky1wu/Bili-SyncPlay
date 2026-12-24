@@ -206,6 +206,8 @@ npm run test:e2e:browser
 - The GitHub `browser-e2e` job has its own pinned Redis service, independent of `redis-integration`. Only explicitly recognized documentation changes can skip the matrix. The authoritative requirements file always runs it. The upload step rechecks the manifest, digests and sensitive data. It includes reports and metadata on success and verified diagnostics on failure. Cleanup targets only that suite after upload.
 - Compare the full Actions job duration against the 10-minute target. The summary separately records active step time, CPU, peak process RSS and artifact size. The job stays non-required alongside `browser-e2e-smoke` pending 100 hosted runs and traceability sign-off.
 
+On Ubuntu 24.04 x64, the browser jobs cache npm downloads and still run a clean install. They extract the static FFmpeg binary from a SHA-256-pinned imageio-ffmpeg wheel with `scripts/install-browser-ffmpeg.sh` to avoid downloading the full Ubuntu codec dependency tree. Update the wheel URL, digest and binary path together. Local runs continue to use FFmpeg on `PATH`.
+
 ### Browser stability runs
 
 Manually dispatch **Browser E2E soak** in Actions. The default is a two-round pilot. Obtain explicit maintainer confirmation before selecting 100 rounds. To pilot the workflow before it lands, a same-repository PR that changes `.github/workflows/browser-e2e-soak.yml` can include `<!-- browser-e2e:pilot -->` in its opening description. This runs two rounds on opening only. The ordinary PR check runs separately.

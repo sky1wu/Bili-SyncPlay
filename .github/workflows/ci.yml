@@ -92,11 +92,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version-file: ".nvmrc"
-      - run: npm ci
+          cache: npm
+      - run: npm ci --prefer-offline
       - name: Prepare isolated Chromium
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg libnss3-tools
+          bash scripts/install-browser-ffmpeg.sh
+          sudo apt-get install -y --no-install-recommends libnss3-tools
           node node_modules/playwright-core/cli.js install --no-shell chromium
       - name: Test playback and late join
         id: smoke
