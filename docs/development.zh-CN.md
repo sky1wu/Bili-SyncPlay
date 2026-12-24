@@ -98,6 +98,22 @@ npm.cmd --prefix $repo run test:e2e:windows:edge
 
 如需验证页面崩溃、浏览器提前退出和慢速关闭，在上述准备完成后从仓库根执行 `node --import tsx --test packages/e2e/test/windows-edge.manual.ts`。该命令只对本次创建的 Edge 实例注入故障，前两项应报告失败，慢速关闭应通过。三项均须清理临时目录。默认 `npm test` 不启动 Edge。
 
+#### Edge 双端同步
+
+按上节准备本地副本，另确保当前终端的 `PATH` 有支持 `testsrc2`、`sine`、VP8 和 Opus 的 FFmpeg。无需 Redis 或系统证书变更。
+
+```powershell
+npm.cmd --prefix $repo run test:e2e:windows:edge:sync
+```
+
+两个独立的临时 Edge 配置使用同一份隔离构建，通过真实工具栏弹窗连接本轮回环 WebSocket 服务。房主创建房间，成员使用加入按钮入房，房主分享模拟视频，随后播放、快进 5 秒、切换至 1.5 倍速、暂停，最后成员离房。邀请串取自本轮弹窗的状态响应，只在内存中交接。该场景不读写系统剪贴板，复制按钮仍由 Chromium 场景验证。
+
+在本轮 `edge-local.zip` 核对以下证据。
+
+- `metadata.json` 应为 `windows-edge-sync`、`manual-dual-client-sync`，包含 Edge 版本、提交和扩展 SHA-256。
+- `playback.json` 的 `observations.beforePlay` 逐端记录首播前静音、暂停、无用户激活及零次夹具播放调用。检查 `samples`、`frames` 和四项控制的广播记录。
+- `evidence.json` 中 8 项操作均须通过。四项播放控制各自要求双端连续稳定至少 650 毫秒，并匹配房主发出的更新和成员收到的快照。此结果仅覆盖本机 Edge 与本地夹具，Chrome、真实 B 站和受保护 Runner 需分别验收。
+
 ### 浏览器准备
 
 在 Linux 或 WSL 中安装 OpenSSL、NSS 的 `certutil`（Ubuntu 包 `libnss3-tools`）和支持 VP8、Opus 的 FFmpeg。在 `npm ci` 后安装与锁文件匹配的 Chromium。

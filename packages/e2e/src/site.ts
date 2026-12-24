@@ -117,7 +117,10 @@ export function markup(
  }
  let current, next, holding=${Boolean(options.delayMetadata)};
  const player=()=>document.querySelector("video");
- const audit=window.audit={mounts:[],plays:0,events:[],hold:{}};
+ const audit=window.audit={mounts:[],plays:0,playCalls:0,events:[],hold:{}};
+ // Count attempted calls even if a fixture play is rejected before a play event.
+ const play=HTMLMediaElement.prototype.play;
+ HTMLMediaElement.prototype.play=function(){audit.playCalls++;return play.call(this)};
  // Site keyboard semantics. The scenario can only drive this with trusted keys.
  document.addEventListener("keydown",e=>{
    if(!e.isTrusted||e.code!=="ArrowRight")return;
@@ -190,6 +193,35 @@ export async function routeSite(
   });
 }
 
+interface Mount {
+  muted: boolean;
+  attribute: boolean;
+  activated: boolean;
+}
+
+export function verifyColdStart(
+  state: Mount & {
+    paused: boolean;
+    plays: number;
+    playCalls: number;
+    mounts: Mount[];
+  },
+) {
+  const cold = (v: Mount) =>
+    v.muted === true && v.attribute === true && v.activated === false;
+  if (
+    !state ||
+    !cold(state) ||
+    state.paused !== true ||
+    state.plays !== 0 ||
+    state.playCalls !== 0 ||
+    !state.mounts.length ||
+    !state.mounts.every(cold)
+  )
+    throw Error("Unmuted or pre-activated before play");
+  return state;
+}
+
 export class BilibiliPage {
   constructor(readonly page: Page) {}
   async open(video: Video, options: Options = {}) {
@@ -211,7 +243,7 @@ export class BilibiliPage {
           (!options.joiningPlayback && state.plays !== 0) ||
           state.muted === !!options.unmuted ||
           !state.mounts.every(
-            (m: { muted: boolean; attribute: boolean; activated: boolean }) =>
+            (m: Mount) =>
               m.muted === !options.unmuted &&
               m.attribute === m.muted &&
               (options.revisited || !m.activated),
@@ -232,12 +264,14 @@ export class BilibiliPage {
     const cdp = await this.page.context().newCDPSession(this.page);
     try {
       const { result } = await cdp.send("Runtime.evaluate", {
-        expression: `audit.plays===0 && audit.mounts.length>0 && document.querySelector('video').muted && !navigator.userActivation.hasBeenActive`,
+        expression: `(()=>{const v=document.querySelector('video');
+          return {muted:v.muted,attribute:v.defaultMuted,paused:v.paused,
+            activated:navigator.userActivation.hasBeenActive,plays:audit.plays,
+            playCalls:audit.playCalls,mounts:audit.mounts}})()`,
         userGesture: false,
         returnByValue: true,
       });
-      if (result.value !== true)
-        throw Error("Unmuted or pre-activated before play");
+      return verifyColdStart(result.value);
     } finally {
       await cdp.detach();
     }

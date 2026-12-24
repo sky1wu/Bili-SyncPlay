@@ -1,7 +1,8 @@
 import { join } from "node:path";
 import { mkdtemp } from "node:fs/promises";
 
-import { client } from "../../../bench/spike/browser.mjs";
+import type { BrowserContext } from "playwright-core";
+import { attachClient, client } from "../../../bench/spike/browser.mjs";
 import { dispose } from "../../../bench/spike/runtime.mjs";
 import type { Run } from "./run.js";
 import { validateBuild, type Build } from "./build.js";
@@ -66,6 +67,16 @@ export class PopupPage {
     return this.target.action.read(
       "!document.querySelector('#room-panel-joined').hidden && document.querySelectorAll('.member-chip').length===1",
     );
+  }
+  // Read the same reply used by the copy button. A local run must never
+  // read or replace the developer's Windows clipboard.
+  async inviteFromPopup(): Promise<string> {
+    if (this.target.kind !== "action") throw Error("Requires action popup");
+    const token = await this.target.action.read(
+      'chrome.runtime.sendMessage({type:"popup:get-state"}).then(r=>r?.type==="background:state" && r.payload.joinToken)',
+    );
+    if (typeof token !== "string" || !token) throw Error("Missing invite");
+    return (await this.code()) + ":" + token;
   }
   async copyInvite() {
     if (this.target.kind !== "action")
@@ -323,6 +334,12 @@ export class PopupPage {
   }
 }
 
+export type PairLauncher = (
+  run: Run,
+  dir: string,
+  role: "owner" | "member",
+) => Promise<{ context: BrowserContext; profile: string }>;
+
 export async function browserClient(
   run: Run,
   build: Build,
@@ -330,12 +347,24 @@ export async function browserClient(
   ca: string | undefined,
   role: "owner" | "member",
   diagnostics: Diagnostics,
+  launch?: PairLauncher,
 ) {
   await validateBuild(run, build, "chrome", bootstrap);
   const clean: (() => Promise<void>)[] = [];
-  const home = await mkdtemp(join(run.runtime, role + "-"));
+  const external = await launch?.(run, build.dir, role);
+  const home = external
+    ? undefined
+    : await mkdtemp(join(run.runtime, role + "-"));
   run.defer(() => dispose(clean));
-  const browser = await client(home, build.dir, ca, false, clean, bootstrap);
+  const browser = external
+    ? await attachClient(
+        external.context,
+        external.profile,
+        build.dir,
+        clean,
+        bootstrap,
+      )
+    : await client(home, build.dir, ca, false, clean, bootstrap);
   await diagnostics.watch(browser.context, role);
   const open = async (url: string) => {
     const action = await browser.popup(url);
@@ -358,6 +387,7 @@ export async function browserClient(
     active: browser.active,
     stop: browser.stop,
     async reopenProfile(url: string) {
+      if (!home) throw Error("Profile reuse is disabled");
       await browser.context.close();
       const fresh = await client(home, build.dir, undefined, false, clean, url);
       return new PopupPage({ kind: "action", action: await fresh.popup(url) });

@@ -10,6 +10,8 @@ import { join } from "node:path";
 import { unzipSync } from "fflate";
 import { Diagnostics } from "../src/artifacts.js";
 import { createRun, requireRemoved, withRun, workspace } from "../src/run.js";
+import { smoke, smokeRequirements } from "../src/smoke.js";
+import { verifyColdStart } from "../src/site.js";
 import { edgeProfile } from "../src/windows-edge.js";
 import {
   packEdgeReport,
@@ -135,4 +137,81 @@ test("an occupied loopback port fails setup without closing the incumbent", asyn
   );
   assert.ok(incumbent.listening);
   await requireRemoved(run.id, base);
+});
+
+test("Edge sync runs two fresh profiles and forbids reusing either one", async (t) => {
+  const base = await mkdtemp(join(tmpdir(), "edge-pair-"));
+  t.after(() => rm(base, { recursive: true }));
+  const run = await createRun(base);
+  await withRun(run, async () => {
+    const [a, b] = await Promise.all([
+      edgeProfile(run, "owner"),
+      edgeProfile(run, "member"),
+    ]);
+    assert.notEqual(a.profile, b.profile);
+    for (const name of [
+      "USERPROFILE",
+      "LOCALAPPDATA",
+      "APPDATA",
+      "TEMP",
+      "TMP",
+    ] as const) {
+      assert.notEqual(a.env[name], b.env[name]);
+    }
+    await assert.rejects(edgeProfile(run, "owner"), { code: "EEXIST" });
+    await assert.rejects(edgeProfile(run, "member"), { code: "EEXIST" });
+  });
+  await requireRemoved(run.id, base);
+});
+
+test("Edge requires the journey except clipboard access and keeps sensitive diagnostics", () => {
+  const sync = smoke("windows-edge-sync");
+  assert.notEqual(sync.id, smoke("journey").id);
+  assert.equal(sync.sensitive, true);
+  assert.equal(sync.cleanupTimeoutMs, 45000);
+  const operations = smokeRequirements(false, true).map(
+    (op) => op.operationKey,
+  );
+  assert.deepEqual(operations, [
+    "room.create",
+    "room.join-button",
+    "page.video.share",
+    "playback.user.play",
+    "playback.user.seek",
+    "playback.user.set-rate",
+    "playback.user.pause",
+    "room.leave",
+  ]);
+  assert.ok(
+    smokeRequirements(false).some(
+      (op) => op.operationKey === "room.copy-invite",
+    ),
+  );
+});
+
+test("cold-start evidence rejects attempted play even when playback was blocked", () => {
+  const mount = { muted: true, attribute: true, activated: false };
+  const state = {
+    ...mount,
+    paused: true,
+    plays: 0,
+    playCalls: 0,
+    mounts: [mount],
+  };
+  assert.deepEqual(verifyColdStart(state), state);
+  for (const invalid of [
+    { playCalls: 1 },
+    { plays: 1 },
+    { paused: false },
+    { activated: true },
+    { attribute: false },
+    { muted: false },
+    { mounts: [] },
+    { mounts: [{ ...mount, muted: false }, mount] },
+    { mounts: [mount, { ...mount, activated: true }] },
+  ])
+    assert.throws(
+      () => verifyColdStart({ ...state, ...invalid }),
+      /before play/,
+    );
 });
