@@ -6,6 +6,7 @@ import {
 import {
   isAddressBarOpaqueVideoUrl,
   isUnstableSharedVideoUrl,
+  normalizePageVisitUrl,
 } from "./video-identity";
 import { forcePauseVideo } from "./player-binding";
 
@@ -100,6 +101,29 @@ export function createNavigationController(args: {
       return a === b;
     }
   };
+  // A festival entry with just a bvid normalizes to a stable-looking
+  // /video/BV... even though the bridge has yet to identify the part.
+  // Only fill in a missing cid on the same visit. An existing part, another
+  // bvid, or a new share link still goes through navigation handling.
+  function completesFestivalEntry(raw: string, resolved: string): boolean {
+    if (
+      !isAddressBarOpaqueVideoUrl(raw) ||
+      !samePathname(raw, resolved) ||
+      normalizePageVisitUrl(raw) !== normalizePageVisitUrl(lastObservedPageUrl)
+    )
+      return false;
+    const entry = new URL(raw).searchParams;
+    const snapshot = new URL(resolved).searchParams;
+    const bvid = entry.get("bvid");
+    return Boolean(
+      bvid &&
+      !entry.get("cid") &&
+      !entry.get("p") &&
+      snapshot.get("bvid") === bvid &&
+      snapshot.get("cid"),
+    );
+  }
+
   // The observed page identity: the resolved in-player video URL when available
   // (festival pages), otherwise the address bar. Used to seed the initial
   // baseline so a later resolution is recognised as a change.
@@ -209,7 +233,7 @@ export function createNavigationController(args: {
     // rather than from a local detour the user manually navigated to.
     const previousNormalizedPageUrl = lastObservedNormalizedPageUrl;
 
-    // First concrete resolution of an unstable route (festival): the page-bridge
+    // First concrete resolution of an incomplete festival entry: the page-bridge
     // snapshot just resolved the in-player video to a stable `/video/...` URL.
     // This is the *discovery* of the already-playing video, not an autoplay
     // navigation, so adopt the resolved identity silently instead of running the
@@ -240,7 +264,8 @@ export function createNavigationController(args: {
     // is still paused.
     if (
       resolvedVideoUrl !== null &&
-      isUnstableSharedVideoUrl(previousNormalizedPageUrl) &&
+      (isUnstableSharedVideoUrl(previousNormalizedPageUrl) ||
+        completesFestivalEntry(rawPageUrl, resolvedVideoUrl)) &&
       nextNormalizedPageUrl !== null &&
       !isUnstableSharedVideoUrl(nextNormalizedPageUrl) &&
       (!args.runtimeState.activeRoomCode ||
