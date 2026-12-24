@@ -82,6 +82,22 @@ Windows 专机接入前请阅读[隔离要求与离线预检](operations/windows
 
 `npm test` 包含服务端测试和浏览器测试框架的自测。它不会运行完整浏览器矩阵。冒烟、分域和单场景结果也不能代替完整门禁。旧的 `test:e2e:smoke:plan` 只打印计划，已移除。
 
+### 本机手动检查 Edge
+
+仅供开发者在 Windows x64 的可信、干净、本地 Git 副本中手动运行。安装 Node.js 22.22+ 和 Git，使用 Windows PowerShell 5.1、系统 CIM 服务和默认位置的稳定版 Edge（`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`）。仓库路径不能包含逗号。使用独立的 Windows 依赖目录，避免与 WSL 共用。可在任意工作目录执行下列命令，将路径换成副本根目录。
+
+```powershell
+$repo = 'C:\work\Bili-SyncPlay'
+npm.cmd --prefix $repo ci
+npm.cmd --prefix $repo run test:e2e:windows:edge
+```
+
+- 使用无凭据的本地终端。入口检测到 `CI` 或 `GITHUB_`、`RUNNER_`、`ACTIONS_` 前缀的环境变量会拒绝运行。该检查仅防误用。禁止接入 Actions 或执行外部 PR，专机接入仍需[单独验收](operations/windows-browser-runner.zh-CN.md)。
+- 从当前提交隔离构建扩展，启动全新临时配置的无头 Edge。检查后台 worker、标签页中的 `popup.html` 及其独占回环地址、模拟视频页的页面桥和分享按钮。媒体保持静音且不加载。未验证工具栏弹窗、双端同步、Chrome、Firefox 或真实站点。
+- 仅接受命令退出 0 且本轮 `.tmp/e2e-artifacts/<runId>/edge-local.zip` 中 `metadata.json` 的 `ok` 为真。核对提交、扩展 SHA-256、浏览器版本和步骤记录。只打包校验通过的文件。运行失败查 `steps.json`，清理或扫描失败时可能没有压缩包。不要上传工作目录、原始日志或其他运行的报告。
+
+如需验证页面崩溃、浏览器提前退出和慢速关闭，在上述准备完成后从仓库根执行 `node --import tsx --test packages/e2e/test/windows-edge.manual.ts`。该命令只对本次创建的 Edge 实例注入故障，前两项应报告失败，慢速关闭应通过。三项均须清理临时目录。默认 `npm test` 不启动 Edge。
+
 ### 浏览器准备
 
 在 Linux 或 WSL 中安装 OpenSSL、NSS 的 `certutil`（Ubuntu 包 `libnss3-tools`）和支持 VP8、Opus 的 FFmpeg。在 `npm ci` 后安装与锁文件匹配的 Chromium。

@@ -56,6 +56,8 @@
     "build:release:firefox": "npm run build:extension:firefox && node scripts/package-release.mjs --target=firefox",
     "build:release": "npm run build:release:chrome && npm run build:release:firefox",
     "release:version": "node scripts/release-version.mjs",
+    "pretest:e2e:windows:edge": "npm run build -w @bili-syncplay/protocol",
+    "test:e2e:windows:edge": "tsx packages/e2e/src/windows-run.ts",
     "pretest:e2e:infra": "npm run build -w @bili-syncplay/protocol",
     "test:e2e:infra": "npm run infra -w @bili-syncplay/e2e --"
   },
