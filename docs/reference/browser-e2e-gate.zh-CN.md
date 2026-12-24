@@ -14,6 +14,18 @@
 
 第 14、34、61 轮分别耗时 663、667、643 秒，安装阶段分别用时 124、114、97 秒，其中 Ubuntu 索引下载分别占 90、76、59 秒。[#348](https://github.com/sky1wu/Bili-SyncPlay/pull/348) 改为按需安装缺失工具，并用已有客户端检查独立 Redis。两次抽样不足以确定新版本的长尾分布。后续仍按完整作业起止时间记录超预算情况，禁止用估算或重跑替换原始数据。
 
+## 规则切换与阻断验证
+
+[规则集 30407005](https://github.com/sky1wu/Bili-SyncPlay/rules/30407005) 只匹配 `refs/heads/main`，要求来自 GitHub Actions（应用 ID `15368`）的 `browser-e2e`，没有绕过者。原 [Protect main](https://github.com/sky1wu/Bili-SyncPlay/rules/18553583) 的签名、评审线程、线性历史、禁止删除和强推，以及 `verify`、`redis-integration`、`benchmark-baseline` 三项必需检查继续生效。
+
+[PR #349](https://github.com/sky1wu/Bili-SyncPlay/pull/349) 按以下顺序验证切换，全程保留原始检查结果。
+
+1. 在 `main` 的 [`browser-e2e` 通过](https://github.com/sky1wu/Bili-SyncPlay/actions/runs/51537015503/job/159276604436)后启用规则。读取实际生效的规则及 PR 必需检查列表，确认检查名称和来源。
+2. 提交 `122401a` 在核验前临时移除 `journey` 的一条 `room.create/server-result`。[`browser-e2e` 拒绝该执行组](https://github.com/sky1wu/Bili-SyncPlay/actions/runs/51540542268/job/159288137306)，即便 `late-join` 验证了同一操作、[旧冒烟任务成功](https://github.com/sky1wu/Bili-SyncPlay/actions/runs/51540542295/job/159288138338)，PR 仍为 `BLOCKED`。其余五项检查全部成功。
+3. 提交 `f269962` 恢复原始证据处理代码并保留回归测试。[完整矩阵通过](https://github.com/sky1wu/Bili-SyncPlay/actions/runs/51541871557/job/159292514347)，53 个场景、312 个操作键、811 条断言均有执行证据。确认四项必需检查全部成功后，才移除独立的 `browser-e2e-smoke` 作业。
+
+完整矩阵仍先执行两条冒烟场景，再启动后续场景。保留本地 `npm run test:e2e:browser:smoke` 排障入口。GitHub 故障时按[平台故障处理流程](../development.zh-CN.md#托管平台故障)保留首次证据并暂停合并。
+
 ## 第二批首次作业
 
 下表链接到每轮的 GitHub 作业。耗时包含环境准备、完整矩阵、上传和清理。两组列均按轮次排列。

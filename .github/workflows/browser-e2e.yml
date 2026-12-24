@@ -13,8 +13,7 @@ permissions:
   contents: read
 
 jobs:
-  # Non-required until hosted soak and traceability sign-off. Keep the
-  # separate browser-e2e-smoke check in ci.yml throughout this phase.
+  # Required on main. Keep the PR check name stable. Soak jobs use their own names.
   browser-e2e:
     name: ${{ inputs.soak_round && format('soak-round-{0}', inputs.soak_round) || 'browser-e2e' }}
     runs-on: ubuntu-24.04

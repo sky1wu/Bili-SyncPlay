@@ -1,6 +1,6 @@
 # 自动化实机测试：技术设计
 
-**M4 已合入，M5 首批接入非必需的完整浏览器检查。** 参见[运行指南](../development.zh-CN.md#m5-完整浏览器检查)。
+**M5 已启用 `main` 的 `browser-e2e` 必需检查，冒烟场景在完整矩阵内先执行。** 参见[运行指南](../development.zh-CN.md#m5-完整浏览器检查)。
 
 **设计基线为 `14b5cfb`（#343）。** 后续托管实测和本次切换的预算例外见[E2E-506 一次性验收记录](../reference/browser-e2e-gate.zh-CN.md)。
 
@@ -443,7 +443,7 @@ Ownership  = none | owner | peer
 
 ### 7.1 GitHub 托管 PR job
 
-最终完整门禁 job：`browser-e2e`；M2 的 E2E-207 先接入独立且非 required 的阶段性 `browser-e2e-smoke`。
+完整门禁使用 `browser-e2e`。M2 引入的独立 `browser-e2e-smoke` 已在 [E2E-506 切换验证](../reference/browser-e2e-gate.zh-CN.md)后移除。
 
 - Ubuntu GitHub-hosted runner。
 - `npm ci` 后安装与锁定版本匹配的 Playwright Chromium。
