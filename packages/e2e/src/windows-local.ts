@@ -75,7 +75,7 @@ export function requireCleanCheckout(commit: unknown, cwd = workspace) {
 }
 
 export async function packWindowsReport(
-  browser: WindowsBrowser | "firefox",
+  browser: WindowsBrowser | "firefox" | "chrome-live",
   dir: string,
   files: string[],
   hashes: Record<string, string>,

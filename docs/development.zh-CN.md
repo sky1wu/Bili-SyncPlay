@@ -158,6 +158,26 @@ npm.cmd --prefix $repo run test:e2e:windows:firefox -- --allow-system-access
 
 要求退出 0，且本轮 `.tmp/e2e-artifacts/<runId>/firefox-local.zip` 的 `metadata.json` 记录 `windows-firefox-sync`、`ok=true`、两个不同的扩展 Origin 和 XPI 摘要。核对 `evidence.json` 的 8 项操作及 `playback.json` 的双端采样。诊断仅保存视频区域截图、事件页和驱动事件标签、命令路径模板、控制台类型、服务端事件等脱敏信息。没有 Playwright trace、原始 HAR、请求头、响应正文或完整控制台文本。
 
+### 真实 Bilibili 公开页面巡检
+
+**这条命令会访问线上站点。** 仅在可信、干净、无凭据的 Windows x64 本地副本中手动运行，使用默认位置的稳定版 Chrome。先按[本机浏览器检查](#windows-本机浏览器检查)安装依赖。入口不接受额外参数或登录配置，不参与 PR 检查。
+
+```powershell
+npm.cmd --prefix $repo run test:e2e:windows:live
+```
+
+每轮按[固定目标](../packages/e2e/src/live-policy.ts)串行访问普通视频、番剧和活动页，每类只导航一次，两次巡检之间至少间隔 15 秒。每页单独创建未登录配置和本地内存服务。先判断站点和媒体能否使用，再检查页面桥、分享按钮和视频身份。通过扩展弹窗页面建房，使用注入的按钮只向本机房间分享，并核对播放、快进、1.5 倍速和暂停的本地回传。活动页需用实际播放器确认 BVID 和 CID。
+
+遇到验证码、风控或登录拦截立即停止，不重试、不处理验证。查看终端摘要的 `results`、`notRun` 和各轮 `.tmp/e2e-artifacts/<runId>/chrome-live-local.zip` 中的 `metadata.json`、`steps.json`。不保存页面截图、正文、网络头或原始日志。
+
+| 退出码 | 判定                                                                                  |
+| ------ | ------------------------------------------------------------------------------------- |
+| 0      | 三页全部 `passed`                                                                     |
+| 2      | 存在 `external-blocked`，没有产品失败。未执行页面不算通过                             |
+| 1      | 存在 `product-failed`，或启动、清理、报告等基础设施出错。基础设施错误不能给出站点结论 |
+
+公开页面可能改版、下架或限制地区。保留首次结果，核对阻塞原因后再决定是否调整目标。登录场景、定时告警和发布门禁另行接入。仅验证适配器时，在准备好 Chromium 和 FFmpeg 的 WSL 副本根目录运行 `npm run build -w @bili-syncplay/protocol` 和 `node --import tsx --test packages/e2e/test/live.manual.ts`。这组测试拦截外部请求，只使用本地夹具。
+
 ### 浏览器准备
 
 在 Linux 或 WSL 中安装 OpenSSL、NSS 的 `certutil`（Ubuntu 包 `libnss3-tools`）和支持 VP8、Opus 的 FFmpeg。在 `npm ci` 后安装与锁文件匹配的 Chromium。
