@@ -415,11 +415,9 @@ export const adminAudit: Scenario = {
               page: 1,
             });
             const table = await admin.auditTable();
-            const texts: string[][] = await until(
-              async () => {
-                const value = await admin.rowTexts(table);
-                return value.length === expected.items.length ? value : false;
-              },
+            const texts = await admin.waitForResultRows(
+              table,
+              expected.items,
               "audit " + filter.key + " rows",
             );
             await check(
@@ -458,10 +456,11 @@ export const adminAudit: Scenario = {
           page: 1,
         });
         const table = await admin.auditTable();
-        const texts: string[][] = await until(async () => {
-          const value = await admin.rowTexts(table);
-          return value.length === expected.items.length ? value : false;
-        }, "audit target type rows");
+        const texts = await admin.waitForResultRows(
+          table,
+          expected.items,
+          "audit target type rows",
+        );
         await check(
           "initiator-visible",
           admin.search().targetType === "room" &&
@@ -493,10 +492,11 @@ export const adminAudit: Scenario = {
           page: 1,
         });
         const table = await admin.auditTable();
-        const texts: string[][] = await until(async () => {
-          const value = await admin.rowTexts(table);
-          return value.length === expected.items.length ? value : false;
-        }, "audit result rows");
+        const texts = await admin.waitForResultRows(
+          table,
+          expected.items,
+          "audit result rows",
+        );
         await check(
           "initiator-visible",
           admin.search().result === "ok" &&
@@ -534,7 +534,11 @@ export const adminAudit: Scenario = {
           pageSize: 20,
           page: 1,
         });
-        await waitRows(expected.items.length, "audit time range rows");
+        await admin.waitForResultRows(
+          await admin.auditTable(),
+          expected.items,
+          "audit time range rows",
+        );
         const values = await admin.rangeValues();
         await check(
           "initiator-visible",

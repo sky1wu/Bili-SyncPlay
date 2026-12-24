@@ -1,5 +1,7 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { MemoryRouter } from "react-router";
+import { RequireAuth } from "../src/auth/require-auth.js";
 import { AuthProvider, useAuth } from "../src/auth/auth-context.js";
 
 const STORAGE_KEY = "bili-syncplay-admin-token";
@@ -57,6 +59,54 @@ describe("AuthProvider bootstrap", () => {
       ),
     ).toBeTruthy();
     expect(localStorage.getItem(STORAGE_KEY)).toBe("token-1");
+  });
+
+  it("keeps protected content unmounted until the retried identity resolves", async () => {
+    localStorage.setItem(STORAGE_KEY, "token-1");
+    let resolveRetry!: (response: Response) => void;
+    const retry = new Promise<Response>((resolve) => {
+      resolveRetry = resolve;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          jsonResponse(503, {
+            ok: false,
+            error: { code: "unavailable", message: "Temporarily unavailable" },
+          }),
+        )
+        .mockReturnValueOnce(retry),
+    );
+    function Protected() {
+      const { me } = useAuth();
+      return <div>Account {me?.username ?? "missing"}</div>;
+    }
+    render(
+      <AuthProvider>
+        <MemoryRouter>
+          <RequireAuth>
+            <Protected />
+          </RequireAuth>
+        </MemoryRouter>
+      </AuthProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /重\s*试/ }));
+    expect(screen.queryByText(/Account/)).toBeNull();
+    resolveRetry(
+      jsonResponse(200, {
+        ok: true,
+        data: {
+          id: "admin-1",
+          username: "ops",
+          role: "admin",
+          expiresAt: 0,
+          lastSeenAt: 0,
+        },
+      }),
+    );
+    expect(await screen.findByText("Account ops")).toBeTruthy();
   });
 
   it("clears the session on 401 during bootstrap", async () => {

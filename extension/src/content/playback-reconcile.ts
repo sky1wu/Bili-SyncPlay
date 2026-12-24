@@ -23,6 +23,10 @@ export function formatPlaybackReconcileDecision(
 }
 
 const PAUSED_HARD_SEEK_THRESHOLD_SECONDS = 0.15;
+// Even assigning the same currentTime restarts the decoder. A seek can be
+// delivered by several events and retries, so only force alignment when the
+// playheads are more than 50 ms apart, well below ordinary playing tolerance.
+const EXPLICIT_SEEK_ALIGNMENT_SECONDS = 0.05;
 const PLAYING_IGNORE_THRESHOLD_SECONDS = 0.45;
 /**
  * Ignore threshold while a catch-up is already running for this video.
@@ -141,6 +145,9 @@ export function decidePlaybackReconcileMode(args: {
   }
 
   if (args.isExplicitSeek) {
+    if (delta <= EXPLICIT_SEEK_ALIGNMENT_SECONDS) {
+      return { mode: "ignore", delta, reason: "within-threshold" };
+    }
     return {
       mode: "hard-seek",
       delta,

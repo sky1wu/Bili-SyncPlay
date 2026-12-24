@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - ".github/workflows/browser-spike.yml"
+      - "scripts/install-browser-ffmpeg.sh"
       - "bench/spike/**"
       - "bench/browser-spike.test.mjs"
       - "bench/lib/playback-browser.mjs"
@@ -25,11 +26,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version-file: ".nvmrc"
-      - run: npm ci
+          cache: npm
+      - run: npm ci --prefer-offline
       - name: Install probe prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg libnss3-tools redis-server redis-tools xvfb xauth
+          bash scripts/install-browser-ffmpeg.sh
+          sudo apt-get install -y --no-install-recommends libnss3-tools redis-server redis-tools xvfb xauth
           npm run bench:weak-network:setup
       - name: Validate the browser test infrastructure
         run: |

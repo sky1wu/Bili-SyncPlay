@@ -305,19 +305,38 @@ export class AdminPage {
       });
     return locator.first();
   }
-  async rowTexts(table: Locator): Promise<string[][]> {
+  private async tableRows(table: Locator) {
     return table
       .locator(".ant-table-tbody tr.ant-table-row")
       .evaluateAll((rows) =>
-        rows.map((row) =>
-          Array.from(row.querySelectorAll("td")).map((cell) => {
+        rows.map((row) => ({
+          key: row.getAttribute("data-row-key"),
+          cells: Array.from(row.querySelectorAll("td")).map((cell) => {
             const element = cell as HTMLElement;
             return (
               element.innerText.trim() || (element.textContent ?? "").trim()
             );
           }),
-        ),
+        })),
       );
+  }
+  async rowTexts(table: Locator) {
+    return (await this.tableRows(table)).map((row) => row.cells);
+  }
+  async waitForResultRows(
+    table: Locator,
+    items: ReadonlyArray<{ id: string }>,
+    label: string,
+  ): Promise<string[][]> {
+    // keepPreviousData can leave an equally long, stale page on screen.
+    // Match IDs and read the visible cells in the same DOM snapshot.
+    return until(async () => {
+      const rows = await this.tableRows(table);
+      return rows.length === items.length &&
+        rows.every((row, i) => row.key === items[i].id)
+        ? rows.map((row) => row.cells)
+        : false;
+    }, label);
   }
   async rowKeys(table: Locator) {
     return table

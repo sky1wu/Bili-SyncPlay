@@ -39,6 +39,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version-file: ".nvmrc"
+          cache: npm
       - name: Classify changed paths
         id: changes
         env:
@@ -54,9 +55,10 @@ jobs:
       - name: Install dependencies and Chromium
         if: steps.changes.outputs.run == 'true'
         run: |
-          npm ci
+          npm ci --prefer-offline
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg libnss3-tools redis-tools time
+          bash scripts/install-browser-ffmpeg.sh
+          sudo apt-get install -y --no-install-recommends libnss3-tools redis-tools time
           node node_modules/playwright-core/cli.js install --no-shell chromium
           test "$(redis-cli -h 127.0.0.1 -p 6379 ping)" = PONG
       - name: Verify catalog and evidence rules

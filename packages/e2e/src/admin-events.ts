@@ -457,11 +457,9 @@ export const adminEvents: Scenario = {
               page: 1,
             });
             const table = await admin.eventsTable();
-            const texts: string[][] = await until(
-              async () => {
-                const value = await admin.rowTexts(table);
-                return value.length === expected.items.length ? value : false;
-              },
+            const texts = await admin.waitForResultRows(
+              table,
+              expected.items,
               "events " + filter.key + " rows",
             );
             const rowsMatch = filter.rowCheck
@@ -506,7 +504,11 @@ export const adminEvents: Scenario = {
           pageSize: 20,
           page: 1,
         });
-        await waitRows(expected.items.length, "events time range rows");
+        await admin.waitForResultRows(
+          await admin.eventsTable(),
+          expected.items,
+          "events time range rows",
+        );
         const values = await admin.rangeValues();
         await check(
           "initiator-visible",
@@ -558,10 +560,11 @@ export const adminEvents: Scenario = {
             page: 1,
           });
           const table = await admin.eventsTable();
-          const texts: string[][] = await until(async () => {
-            const value = await admin.rowTexts(table);
-            return value.length === expected.items.length ? value : false;
-          }, "system events rows");
+          const texts = await admin.waitForResultRows(
+            table,
+            expected.items,
+            "system events rows",
+          );
           await check(
             "initiator-visible",
             admin.search().includeSystem === "true" &&

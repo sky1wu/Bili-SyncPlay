@@ -35,9 +35,8 @@ test("the seek's own events carry explicit-seek", () => {
 test("the periodic timeupdate heartbeat never carries explicit-seek", () => {
   // `timeupdate` broadcasts fire once ~2s have passed since the last one, so
   // after a seek there is reliably one inside the 2.5s intent window. Receivers
-  // turn `playing` + `explicit-seek` into an unconditional hard-seek that also
-  // tears down in-flight corrections, so tagging the heartbeat made every peer
-  // jump ~2s after each seek even when already in sync.
+  // bypass ordinary drift thresholds for explicit seeks, so tagging the
+  // heartbeat can make peers jump again ~2s after each seek.
   assert.equal(deriveAfterSeek("timeupdate", 22_100), undefined);
   // Not merely a window question — it must not carry the intent at any point.
   assert.equal(deriveAfterSeek("timeupdate", 20_100), undefined);

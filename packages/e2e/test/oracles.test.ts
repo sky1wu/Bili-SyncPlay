@@ -5,6 +5,7 @@ import test from "node:test";
 import type { RoomDetail } from "../../../server/src/admin/types.js";
 import {
   matchesRoom,
+  showsSharer,
   latePosition,
   accepted,
   checkTraffic,
@@ -40,6 +41,27 @@ function sample(at: number): Pair {
   };
   return { at, duration: 5, owner: video, member: { ...video } };
 }
+test("the popup must show the exact sharer even when guest names collide", () => {
+  const view = {
+    members: ["Guest-123", "Guest-123"],
+    owner: "Shared by Guest-123",
+  };
+  assert.equal(showsSharer(view, "Guest-123"), true);
+  assert.equal(
+    showsSharer({ ...view, owner: "由 Guest-123 共享" }, "Guest-123"),
+    true,
+  );
+  assert.equal(
+    showsSharer({ ...view, owner: "Shared by Guest-1234" }, "Guest-123"),
+    false,
+  );
+  assert.equal(
+    showsSharer({ ...view, members: ["Guest-456"] }, "Guest-123"),
+    false,
+  );
+  assert.equal(showsSharer(view, undefined), false);
+});
+
 test("both popup and server must agree on members, video and current sharing identity", () => {
   const view = {
     room: "ROOM01",
