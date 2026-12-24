@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { traceMarkdown } from "./trace-markdown.js";
 import { scan } from "./artifacts.js";
 import { requireRunId } from "./run.js";
 import { catalog } from "./catalog.js";
@@ -103,6 +104,12 @@ export async function verifyTrace(
   assert.deepEqual(
     trace,
     JSON.parse(JSON.stringify({ suiteId, commit, ...rebuilt })),
+  );
+  const markdown = await readFile(join(dir, "traceability.md"));
+  scan("traceability.md", markdown, []);
+  assert.ok(
+    markdown.equals(Buffer.from(traceMarkdown(rebuilt, suiteId, commit))),
+    "Traceability summary differs from verified evidence",
   );
   return {
     totals: rebuilt.totals,

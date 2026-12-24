@@ -70,7 +70,7 @@ test("an empty, incomplete or repeated domain cannot pass", () => {
   };
   const item = {
     ...control,
-    browser: "test",
+    browser: "153.0",
     pages: ["popup", "video"],
     operations: [],
   };
@@ -110,7 +110,7 @@ test("a valid operation needs complete evidence bound to its original attempt", 
   const counts = { operations: 1, groups: 1 };
   const operations = verifyRun(receipt, attempt, counts);
   const partial = partialTraceability([
-    { ...receipt, browser: "test", pages: ["video", "popup"], operations },
+    { ...receipt, browser: "153.0", pages: ["video", "popup"], operations },
   ]);
   assert.equal(partial.complete, false);
   assert.equal(

@@ -132,7 +132,24 @@ function report(results: Result[], complete: boolean) {
     const { runId, attemptId, scenarioId } = result;
     assert.ok(!runs.has(requireRunId(runId)), "Duplicate run");
     runs.add(runId);
+    requireRunId(attemptId);
+    assert.ok(/^[a-z0-9-]+$/.test(scenarioId), "Invalid scenario tag");
+    assert.ok(
+      Array.isArray(result.pages) &&
+        result.pages.length &&
+        result.pages.every(
+          (tag) => typeof tag === "string" && /^[a-z0-9-]+$/.test(tag),
+        ),
+      "Invalid observed page tags",
+    );
+    if (complete)
+      assert.match(
+        result.browser,
+        /^\d+(?:\.\d+)*$/,
+        "Missing browser version",
+      );
     for (const { operationKey, operationExecutionId } of result.operations) {
+      requireRunId(operationExecutionId);
       assert.ok(!seen.has(operationExecutionId), "Reused execution ID");
       seen.add(operationExecutionId);
       const list = byKey.get(operationKey) ?? [];
@@ -158,31 +175,56 @@ function report(results: Result[], complete: boolean) {
       requirementId: "REQ-F033",
       outcome: "passed",
     }));
+  const operations = catalog.map((rule) => ({
+    ...rule,
+    groups: byKey.get(rule.operationKey) ?? [],
+  }));
+  const byOperation = new Map(operations.map((op) => [op.operationKey, op]));
+  const scenarios = results.map((r) => ({
+    ...r,
+    automationLayer: "browser-e2e",
+    engine: "chromium",
+    outcome: "passed",
+    owner: "packages/e2e",
+    requirementIds: [
+      ...new Set([
+        ...r.operations.map(
+          (op) => byOperation.get(op.operationKey)!.requirementId,
+        ),
+        ...controls
+          .filter((c) => c.runId === r.runId)
+          .map((c) => c.requirementId),
+      ]),
+    ],
+  }));
+  // Keep the full catalog in partial reports. Only verified execution groups
+  // can link a requirement to a covering scenario, never the memory control.
+  const requirements = [...new Set(operations.map((op) => op.requirementId))]
+    .sort()
+    .map((requirementId) => {
+      const rules = operations.filter(
+        (op) => op.requirementId === requirementId,
+      );
+      return {
+        requirementId,
+        operationKeys: rules.map((op) => op.operationKey),
+        missingOperationKeys: rules
+          .filter((op) => !op.groups.length)
+          .map((op) => op.operationKey),
+        scenarioIds: [
+          ...new Set(rules.flatMap((op) => op.groups.map((g) => g.scenarioId))),
+        ].sort(),
+        controlScenarioIds: controls
+          .filter((c) => c.requirementId === requirementId)
+          .map((c) => c.scenarioId),
+      };
+    });
   return {
     complete,
     controls,
-    scenarios: results.map((r) => ({
-      ...r,
-      engine: "chromium",
-      outcome: "passed",
-      owner: "packages/e2e",
-      requirementIds: [
-        ...new Set([
-          ...r.operations.map(
-            (op) =>
-              catalog.find((c) => c.operationKey === op.operationKey)!
-                .requirementId,
-          ),
-          ...controls
-            .filter((c) => c.runId === r.runId)
-            .map((c) => c.requirementId),
-        ]),
-      ],
-    })),
-    operations: catalog.map((rule) => ({
-      ...rule,
-      groups: byKey.get(rule.operationKey) ?? [],
-    })),
+    requirements,
+    scenarios,
+    operations,
     totals: {
       scenarios: results.length,
       groups: seen.size,

@@ -1,3 +1,4 @@
+import { traceMarkdown } from "./trace-markdown.js";
 import { markSuite } from "./suite-files.js";
 import { appendFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
@@ -113,6 +114,7 @@ async function run(domain: Domain) {
   if (failed || rows.length !== receipts.length) throw Error("Domain failed");
   verifyDomain(domain, rows);
 }
+let report: ReturnType<typeof traceability> | undefined;
 let phase = "catalog";
 try {
   checkContract();
@@ -125,48 +127,47 @@ try {
   phase = "browser scenarios";
   await schedule(run);
   phase = "coverage";
-  const report = traceability(results);
-  files.push(
-    await writeReport(
-      root,
-      "traceability.json",
-      JSON.stringify({ suiteId: suite.id, commit, ...report }),
-    ),
-  );
-  summary.push(
-    "",
-    "Verified " +
-      report.totals.operations +
-      " operations across " +
-      results.length +
-      " scenarios (" +
-      report.totals.P0 +
-      " P0, " +
-      report.totals.P1 +
-      " P1).",
-  );
+  report = traceability(results);
 } catch {
   issues.push("Browser E2E failed during " + phase);
   process.exitCode = 1;
-  // Keep earlier verified groups available even if a later worker failed.
+} finally {
   try {
-    const partial = partialTraceability(results);
+    // A failed suite retains verified groups for diagnosis, without credit.
+    const trace = report ?? partialTraceability(results);
+    const json = {
+      suiteId: suite.id,
+      commit,
+      ...trace,
+      ...(!trace.complete && { failedScenarios }),
+    };
     files.push(
+      await writeReport(root, "traceability.json", JSON.stringify(json)),
       await writeReport(
         root,
-        "traceability.json",
-        JSON.stringify({
-          suiteId: suite.id,
-          commit,
-          ...partial,
-          failedScenarios,
-        }),
+        "traceability.md",
+        traceMarkdown(trace, suite.id, commit, failedScenarios),
       ),
     );
+    summary.push(
+      "",
+      (trace.complete
+        ? "Verified "
+        : "Incomplete suite. Diagnostic groups only for ") +
+        trace.totals.operations +
+        " operations across " +
+        trace.totals.scenarios +
+        " scenarios (" +
+        trace.totals.P0 +
+        " P0, " +
+        trace.totals.P1 +
+        " P1).",
+      "See `traceability.md` and `traceability.json` in this suite for requirement and scenario links.",
+    );
   } catch {
-    issues.push("Partial traceability rejected");
+    issues.push("Traceability report rejected");
+    process.exitCode = 1;
   }
-} finally {
   const elapsed = Math.round(performance.now() - started);
   const browsers = [...new Set(results.map((r) => r.browser))];
   summary.push(
