@@ -82,37 +82,45 @@ Run these commands from the repository root with Node.js 22.22 or later. Start w
 
 `npm test` includes server tests and self-tests for the browser harness. It does not run the full browser matrix. Smoke, domain and single-scenario results cannot satisfy the full gate. The old `test:e2e:smoke:plan` script only printed a plan and has been removed.
 
-### Manual local Edge check
+### Local Windows browser checks
 
-Use a clean, trusted, local Git checkout on Windows x64 with Node.js 22.22+, Git, Windows PowerShell 5.1, CIM and stable Edge at `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`. Use a checkout path without commas and keep Windows dependencies separate from WSL. Replace the example path below. The commands work from any directory.
+Use a clean, trusted local Git checkout on Windows x64 with Node.js 22.22+, Git, Windows PowerShell 5.1, CIM and the selected stable browser. Use a path without commas and keep Windows dependencies separate from WSL. Replace the example path below. The commands work from any directory.
+
+| Browser        | Default installation                                           | Report             |
+| -------------- | -------------------------------------------------------------- | ------------------ |
+| Google Chrome  | `C:\Program Files\Google\Chrome\Application\chrome.exe`        | `chrome-local.zip` |
+| Microsoft Edge | `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe` | `edge-local.zip`   |
 
 ```powershell
 $repo = 'C:\work\Bili-SyncPlay'
 npm.cmd --prefix $repo ci
+npm.cmd --prefix $repo run test:e2e:windows:chrome
 npm.cmd --prefix $repo run test:e2e:windows:edge
 ```
 
 - Use a credential-free local shell. The command rejects `CI` and environment names starting with `GITHUB_`, `RUNNER_` or `ACTIONS_` to prevent accidental use. Keep this command out of Actions and external PRs. [Dedicated runner acceptance](operations/windows-browser-runner.zh-CN.md) (Chinese) is separate.
-- The command builds the current commit in isolation and starts headless Edge with a fresh profile. It checks the extension worker, the `popup.html` tab and its private loopback address, the page bridge and the share button on a local fixture. Media stays muted and unloaded. Toolbar popups, two-client sync, Chrome, Firefox and the live site remain unverified.
-- Require exit code 0 and `ok: true` in `metadata.json` inside the new `.tmp/e2e-artifacts/<runId>/edge-local.zip`. Check the commit, extension SHA-256, browser version and step records. Only verified files enter the archive. Check `steps.json` on failure. Cleanup or scanning failures can prevent packaging. Keep work directories, raw logs and other runs out of uploads.
+- Each command builds the current commit in isolation and uses a fresh profile. It checks the extension worker, the `popup.html` tab and its private loopback address, the page bridge and the share button on a local fixture. Media stays muted and unloaded.
+- Only the temporary headless Chrome process gets `--enable-unsafe-extension-debugging`. The harness calls [Extensions.loadUnpacked](https://github.com/ChromeDevTools/devtools-protocol/blob/master/pdl/domains/Extensions.pdl) over the launch pipe and checks the enabled state, directory and worker ID. Edge uses `--load-extension`. Two-client tests also use temporary loopback debugging ports to observe popups and playback broadcasts. Never enable these options on personal profiles. A failed load stops the test without browser fallback.
+- Require exit code 0 and `ok: true` in `metadata.json` in the corresponding archive under `.tmp/e2e-artifacts/<runId>/`. Check product, version, loader, commit and extension SHA-256. Only verified files enter the archive. Check `steps.json` on failure. Cleanup or scanning failures can prevent packaging. Keep work directories, raw logs and other runs out of uploads.
 
-After setup, run `node --import tsx --test packages/e2e/test/windows-edge.manual.ts` from the checkout root to inject a page crash, an early browser exit and a slow close into disposable Edge instances. The first two scenarios must fail, the slow close must pass and all three must release their temporary directories. The default `npm test` never starts Edge.
+After setup, run `node --import tsx --test packages/e2e/test/windows-chrome.manual.ts` from the checkout root to verify a successful load before checking cleanup after Chrome rejects a directory without a manifest. Use `windows-edge.manual.ts` for page crashes, early exits and slow closes on Edge. The default `npm test` never starts either browser.
 
-#### Edge two-client sync
+#### Chrome and Edge two-client sync
 
-Use the same local checkout and put FFmpeg with `testsrc2`, `sine`, VP8 and Opus support on `PATH` in the current shell. No Redis or system certificate changes are needed.
+Put FFmpeg with `testsrc2`, `sine`, VP8 and Opus support on `PATH` in the current shell. No Redis or system certificate changes are needed.
 
 ```powershell
+npm.cmd --prefix $repo run test:e2e:windows:chrome:sync
 npm.cmd --prefix $repo run test:e2e:windows:edge:sync
 ```
 
-Two fresh Edge profiles load the same isolated build and use real toolbar popups to connect to a private loopback WebSocket server. The owner creates a room, the member joins with the button, and the owner shares a fixture video, plays, seeks forward five seconds, switches to 1.5× and pauses. The member then leaves. The invitation passes in memory from the popup state response. This scenario leaves the system clipboard untouched. Chromium still covers the copy button.
+Each command uses two fresh profiles of the selected browser with the same isolated build. Real toolbar popups connect to a private loopback WebSocket server. The owner creates a room, the member joins with the button, and the owner shares a fixture video, plays, seeks forward five seconds, switches to 1.5× and pauses. The member then leaves. The invitation passes in memory from the popup state response. This scenario leaves the system clipboard untouched. Chromium still covers the copy button.
 
-Check the following evidence in the new `edge-local.zip`.
+Check the evidence for each browser separately.
 
-- `metadata.json` identifies `windows-edge-sync` and `manual-dual-client-sync`, the Edge version, commit and extension SHA-256.
+- `metadata.json` identifies `windows-chrome-sync` or `windows-edge-sync` with scope `manual-dual-client-sync`.
 - In `playback.json`, `observations.beforePlay` records both players muted, paused and without user activation or fixture play calls. Inspect the samples, frames and broadcasts for all four controls.
-- All eight operations in `evidence.json` must pass. Each playback control requires at least 650 ms of continuous agreement between players and a matching update and peer snapshot. This result covers local Edge with fixtures only. Chrome, the live site and protected runners require separate acceptance.
+- All eight operations in `evidence.json` must pass. Each playback control requires at least 650 ms of continuous agreement between players and a matching update and peer snapshot. The live site, Firefox and protected runners require separate acceptance.
 
 ### Browser setup
 

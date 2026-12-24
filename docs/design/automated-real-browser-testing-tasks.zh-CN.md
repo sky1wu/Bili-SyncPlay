@@ -506,7 +506,7 @@ M3 和 M4 可在 M2 合并后并行开发，但会同时修改 `packages/e2e` �
 
 ### E2E-602：实现 Windows 编排器
 
-已提供[本机手动 Edge 加载检查](../development.zh-CN.md#本机手动检查-edge)。仅验证编排和清理，受保护 Runner 验收依赖 E2E-601，双端同步留给 E2E-603。
+已提供[本机手动加载检查](../development.zh-CN.md#windows-本机浏览器检查)。仅验证编排和清理，受保护 Runner 验收依赖 E2E-601，双端同步留给 E2E-603。
 
 - **依赖**：E2E-601
 - **需求**：REQ-F002、REQ-F006、REQ-F050
@@ -516,7 +516,7 @@ M3 和 M4 可在 M2 合并后并行开发，但会同时修改 `packages/e2e` �
 
 ### E2E-603：Chrome/Edge 稳定版 smoke
 
-已提供[本机 Edge 双端同步入口](../development.zh-CN.md#edge-双端同步)。Chrome 稳定版及受保护 Runner 仍待单独验收。
+已提供[本机 Chrome 和 Edge 双端同步入口](../development.zh-CN.md#chrome-和-edge-双端同步)。两款稳定版分别验收，受保护 Runner 仍待 E2E-601。
 
 - **依赖**：E2E-006、E2E-602
 - **需求**：REQ-F050

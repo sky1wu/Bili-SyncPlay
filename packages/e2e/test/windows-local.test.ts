@@ -12,14 +12,19 @@ import { Diagnostics } from "../src/artifacts.js";
 import { createRun, requireRemoved, withRun, workspace } from "../src/run.js";
 import { smoke, smokeRequirements } from "../src/smoke.js";
 import { verifyColdStart } from "../src/site.js";
-import { edgeProfile } from "../src/windows-edge.js";
 import {
-  packEdgeReport,
+  windowsProfile,
+  verifyChromeExtension,
+  windowsLoad,
+} from "../src/windows-browser.js";
+import {
+  packWindowsReport,
+  windowsOptions,
   requireCleanCheckout,
   requireManualWindows,
 } from "../src/windows-local.js";
 
-test("the local Edge command rejects automation and other platforms", () => {
+test("the local browser commands reject automation and other platforms", () => {
   requireManualWindows("win32", "x64", ["Path"]);
   for (const key of [
     "CI",
@@ -58,12 +63,12 @@ test("the temporary Windows home has standard shell folders and never reuses a p
   const other = await createRun(base);
   t.after(() => other.close());
   t.after(() => rm(base, { recursive: true }));
-  const { profile: previous } = await edgeProfile(other);
+  const { profile: previous } = await windowsProfile("edge", other);
   const marker = join(previous, "keep");
   await writeFile(marker, "other");
   await assert.rejects(
     withRun(run, async () => {
-      const { profile, env } = await edgeProfile(run);
+      const { profile, env } = await windowsProfile("edge", run);
       assert.equal(profile, join(run.runtime, "edge", "profile"));
       for (const [folder, key] of [
         ["Local", env.LOCALAPPDATA],
@@ -83,7 +88,7 @@ test("the temporary Windows home has standard shell folders and never reuses a p
         "USERPROFILE",
         "WINDIR",
       ]);
-      await edgeProfile(run);
+      await windowsProfile("edge", run);
     }),
     { code: "EEXIST" },
   );
@@ -101,7 +106,7 @@ test("pack only verified Edge diagnostics, preserve failure status and refuse ta
     scenarioId: "windows-edge-local",
   });
   const pack = () =>
-    packEdgeReport(run.artifacts, files, output.verifiedDigests);
+    packWindowsReport("edge", run.artifacts, files, output.verifiedDigests);
   await writeFile(join(run.artifacts, "unexpected.txt"), "never include");
   await pack();
   const data = unzipSync(await readFile(join(run.artifacts, "edge-local.zip")));
@@ -145,8 +150,8 @@ test("Edge sync runs two fresh profiles and forbids reusing either one", async (
   const run = await createRun(base);
   await withRun(run, async () => {
     const [a, b] = await Promise.all([
-      edgeProfile(run, "owner"),
-      edgeProfile(run, "member"),
+      windowsProfile("edge", run, "owner"),
+      windowsProfile("edge", run, "member"),
     ]);
     assert.notEqual(a.profile, b.profile);
     for (const name of [
@@ -158,17 +163,24 @@ test("Edge sync runs two fresh profiles and forbids reusing either one", async (
     ] as const) {
       assert.notEqual(a.env[name], b.env[name]);
     }
-    await assert.rejects(edgeProfile(run, "owner"), { code: "EEXIST" });
-    await assert.rejects(edgeProfile(run, "member"), { code: "EEXIST" });
+    await assert.rejects(windowsProfile("edge", run, "owner"), {
+      code: "EEXIST",
+    });
+    await assert.rejects(windowsProfile("edge", run, "member"), {
+      code: "EEXIST",
+    });
   });
   await requireRemoved(run.id, base);
 });
 
-test("Edge requires the journey except clipboard access and keeps sensitive diagnostics", () => {
-  const sync = smoke("windows-edge-sync");
-  assert.notEqual(sync.id, smoke("journey").id);
-  assert.equal(sync.sensitive, true);
-  assert.equal(sync.cleanupTimeoutMs, 45000);
+test("stable browsers require the journey except clipboard access and keep sensitive diagnostics", () => {
+  for (const browser of ["chrome", "edge"] as const) {
+    const sync = smoke(`windows-${browser}-sync`);
+    assert.equal(sync.id, `windows-${browser}-sync`);
+    assert.equal(windowsLoad(browser).id, `windows-${browser}-local`);
+    assert.equal(sync.sensitive, true);
+    assert.equal(sync.cleanupTimeoutMs, 45000);
+  }
   const operations = smokeRequirements(false, true).map(
     (op) => op.operationKey,
   );
@@ -214,4 +226,78 @@ test("cold-start evidence rejects attempted play even when playback was blocked"
       () => verifyColdStart({ ...state, ...invalid }),
       /before play/,
     );
+});
+
+test("local commands require a single explicit stable browser without fallback", () => {
+  for (const browser of ["chrome", "edge"]) {
+    assert.deepEqual(windowsOptions([browser]), { browser, sync: false });
+    assert.deepEqual(windowsOptions([browser, "--sync"]), {
+      browser,
+      sync: true,
+    });
+  }
+  for (const args of [
+    [],
+    ["chromium"],
+    ["--sync"],
+    ["edge", "chrome"],
+    ["chrome", "--sync", "edge"],
+    ["chrome", "--user-data-dir=other"],
+  ])
+    assert.throws(() => windowsOptions(args));
+});
+
+test("Chrome must report the requested build and matching live worker", () => {
+  const id = "a".repeat(32),
+    other = "b".repeat(32);
+  const origin = "chrome-extension://" + id;
+  const path = "isolated-build";
+  const entry = { id, path, enabled: true };
+  verifyChromeExtension(id, path, origin, [entry]);
+  for (const list of [
+    [],
+    [entry, entry],
+    [{ ...entry, enabled: false }],
+    [{ ...entry, path: "other" }],
+    [{ ...entry, id: other }],
+  ])
+    assert.throws(() => verifyChromeExtension(id, path, origin, list));
+  assert.throws(() =>
+    verifyChromeExtension(id, path, "chrome-extension://" + other, [entry]),
+  );
+  assert.throws(() =>
+    verifyChromeExtension("", path, "chrome-extension://", [
+      { ...entry, id: "" },
+    ]),
+  );
+});
+
+test("Chrome profiles and verified reports stay separate from Edge", async (t) => {
+  const base = await mkdtemp(join(tmpdir(), "chrome-pair-"));
+  t.after(() => rm(base, { recursive: true }));
+  const run = await createRun(base);
+  await withRun(run, async () => {
+    const owner = await windowsProfile("chrome", run, "owner");
+    const member = await windowsProfile("chrome", run, "member");
+    const edge = await windowsProfile("edge", run, "owner");
+    assert.notEqual(owner.profile, member.profile);
+    assert.notEqual(owner.env.USERPROFILE, edge.env.USERPROFILE);
+    await assert.rejects(windowsProfile("chrome", run, "owner"), {
+      code: "EEXIST",
+    });
+  });
+  const output = new Diagnostics(run, true);
+  const files = await output.finish(true, {
+    scenarioId: "windows-chrome-sync",
+  });
+  await packWindowsReport(
+    "chrome",
+    run.artifacts,
+    files,
+    output.verifiedDigests,
+  );
+  assert.ok((await stat(join(run.artifacts, "chrome-local.zip"))).isFile());
+  await assert.rejects(stat(join(run.artifacts, "edge-local.zip")), {
+    code: "ENOENT",
+  });
 });
