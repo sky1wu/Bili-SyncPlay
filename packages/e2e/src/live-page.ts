@@ -14,48 +14,119 @@ const playerSelector =
 
 // Ignore ordinary sign-in links, recommendations and comments. Check visible
 // gates and player errors, never copy live document text into the report.
-async function gate(page: Page) {
-  return page.evaluate(() => {
-    const [risk, login, errors] = [
-      ".geetest_panel, .geetest_box, .bili-captcha, iframe[src*='captcha'], iframe[src*='geetest']",
-      ".bili-mini-login, .bili-login-dialog, .login-panel-popover, iframe[src*='passport.bilibili.com/login']",
-      ".bpx-player-error, .bpx-player-toast-wrap, .bpx-player-ending-panel, .error-container, .error-text, .error-wrap, .pay-bar",
-    ].map((selector) =>
-      Array.from(document.querySelectorAll<HTMLElement>(selector)).filter(
-        (el) =>
-          el.checkVisibility({
-            visibilityProperty: true,
-            opacityProperty: true,
-          }) && el.getClientRects().length,
-      ),
-    );
-    if (risk.length) return "risk" as const;
-    if (login.length) return "login" as const;
-    const text = [
-      document.title,
-      ...errors.map((el) => el.innerText),
-      ...(!document.querySelector("video")
-        ? [document.body?.innerText.slice(0, 500)]
-        : []),
-    ].join(" ");
-    if (
-      /安全验证|验证码|风控|请求过于频繁|访问被拒绝|访问被拦截|请求被拦截|异常请求|访问异常|captcha/i.test(
-        text,
+async function gate(page: Page, duringSeek: boolean) {
+  return page.evaluate(
+    ({ selector, duringSeek }) => {
+      const [risk, login, errors] = [
+        ".geetest_panel, .geetest_box, .bili-captcha, iframe[src*='captcha'], iframe[src*='geetest']",
+        ".bili-mini-login, .bili-login-dialog, .login-panel-popover, iframe[src*='passport.bilibili.com/login']",
+        ".bpx-player-error, .bpx-player-toast-wrap, .bpx-player-ending-panel, .error-container, .error-text, .error-wrap, .pay-bar",
+      ].map((selector) =>
+        Array.from(document.querySelectorAll<HTMLElement>(selector)).filter(
+          (el) =>
+            el.checkVisibility({
+              visibilityProperty: true,
+              opacityProperty: true,
+            }) && el.getClientRects().length,
+        ),
+      );
+      if (risk.length) return "risk" as const;
+
+      const text = [
+        document.title,
+        ...errors.map((el) => el.innerText),
+        ...login.map((el) => el.innerText),
+        ...(!document.querySelector("video")
+          ? [document.body?.innerText.slice(0, 500)]
+          : []),
+      ].join(" ");
+      if (
+        /安全验证|验证码|风控|请求过于频繁|访问被拒绝|访问被拦截|请求被拦截|异常请求|访问异常|captcha/i.test(
+          text,
+        )
       )
-    )
-      return "risk" as const;
-    if (/仅限.*地区|所在地区|地区限制|版权.*限制/.test(text))
-      return "region" as const;
-    if (/登录后观看|请先登录|登录后继续/.test(text)) return "login" as const;
-    if (
-      /已下架|视频不存在|页面不存在|稿件不可见|大会员专享|付费观看/.test(text)
-    )
-      return "unavailable" as const;
-    return null;
-  });
+        return "risk" as const;
+      if (
+        /登录(?:后)?(?:才可|方可|才能|即可|可)?(?:观看|播放|继续|解锁)|请先登录|需(?:要)?登录/.test(
+          text,
+        )
+      )
+        return "login-required" as const;
+      if (login.length) {
+        const dialog =
+          '.bili-login-dialog, dialog[open], [role="dialog"], [aria-modal="true"], iframe, input[type="password"]';
+        if (login.some((el) => el.closest(dialog) || el.querySelector(dialog)))
+          return "login-modal" as const;
+        if (login.some((el) => el.contains(document.activeElement)))
+          return "login-focus" as const;
+        // A class name alone also matches nonblocking header hints. Require
+        // positive evidence that the player is available and unobstructed.
+        const media = Array.from(
+          document.querySelectorAll<HTMLVideoElement>(selector),
+        ).find(
+          (v) =>
+            v.checkVisibility({
+              visibilityProperty: true,
+              opacityProperty: true,
+            }) && v.getClientRects().length,
+        );
+        // A seek can temporarily drop readyState to HAVE_METADATA. Playback
+        // readiness is checked independently before interaction and after seek.
+        if (
+          !media ||
+          media.error ||
+          (media.readyState < 2 &&
+            !(duringSeek && media.seeking && media.readyState === 1))
+        )
+          return "login-no-player" as const;
+        const box = media.getBoundingClientRect();
+        for (const panel of login) {
+          const rect = panel.getBoundingClientRect();
+          if (
+            rect.left < box.right &&
+            rect.right > box.left &&
+            rect.top < box.bottom &&
+            rect.bottom > box.top
+          )
+            return "login-overlay" as const;
+        }
+        // A separate backdrop can intercept input even when the panel itself
+        // sits in a corner. Never dismiss or click through that backdrop.
+        const root =
+          media.closest(".bpx-player-container, #bilibili-player") ??
+          media.closest(".bilibili-player-video, .bpx-player-video-wrap");
+        const hit = document.elementFromPoint(
+          box.left + box.width / 2,
+          box.top + box.height / 2,
+        );
+        const normalLayer =
+          hit === media ||
+          hit?.matches(
+            ".bpx-player-dm-wrap, .bpx-player-dm-wrap > canvas, .bpx-player-video-area, .bpx-player-video-wrap",
+          );
+        if (!normalLayer || !root?.contains(hit) || media.closest("[inert]"))
+          return "login-overlay" as const;
+      }
+      if (/仅限.*地区|所在地区|地区限制|版权.*限制/.test(text))
+        return "region" as const;
+      if (
+        /已下架|视频不存在|页面不存在|稿件不可见|大会员专享|付费观看/.test(text)
+      )
+        return "unavailable" as const;
+      return login.length ? ("login-hint" as const) : null;
+    },
+    { selector: playerSelector, duringSeek },
+  );
 }
 
-export function watchPublicPage(page: Page, target: PublicPage) {
+export function watchPublicPage(
+  page: Page,
+  target: PublicPage,
+  accessSignals: string[],
+) {
+  function record(label: string) {
+    if (!accessSignals.includes(label)) accessSignals.push(label);
+  }
   const player = page.locator(playerSelector).filter({ visible: true }).first();
   let signal: "risk" | "login" | undefined;
   page.on("request", (request) => {
@@ -102,13 +173,35 @@ export function watchPublicPage(page: Page, target: PublicPage) {
     return expectedVideo(target, active);
   }
 
-  async function guard(fallback?: Blocked["reason"]) {
+  async function guard({
+    fallback,
+    duringSeek = false,
+  }: { fallback?: Blocked["reason"]; duringSeek?: boolean } = {}) {
     const route = checkRoute(target, page.url());
-    if (signal) throw new Blocked(signal);
-    if (route === "risk" || route === "login") throw new Blocked(route);
-    if (fallback === "login" || fallback === "risk")
+    if (signal) {
+      record("network-" + signal);
+      throw new Blocked(signal);
+    }
+    if (route === "risk" || route === "login") {
+      record("route-" + route);
+      throw new Blocked(route);
+    }
+    if (fallback === "login" || fallback === "risk") {
+      record("http-" + fallback);
       throw new Blocked(fallback);
-    const visible = await gate(page);
+    }
+    const observed = await gate(page, duringSeek && identity !== undefined);
+    if (observed) record(observed);
+    const visible =
+      observed === "login-hint"
+        ? null
+        : observed === "login-modal" ||
+            observed === "login-required" ||
+            observed === "login-no-player" ||
+            observed === "login-focus" ||
+            observed === "login-overlay"
+          ? "login"
+          : observed;
     const block = navigationBlock(
       target,
       page.url(),
@@ -135,11 +228,13 @@ export function watchPublicPage(page: Page, target: PublicPage) {
         error instanceof errors.TimeoutError ||
         (error instanceof Error && /net::ERR_/.test(error.message))
       )
-        await guard("network");
+        await guard({ fallback: "network" });
       throw error;
     }
     status = response?.status();
-    await guard(response ? httpBlock(response.status()) : "network");
+    await guard({
+      fallback: response ? httpBlock(response.status()) : "network",
+    });
   }
 
   async function ready() {
@@ -222,16 +317,29 @@ export function watchPublicPage(page: Page, target: PublicPage) {
   }
 
   async function toggle() {
+    await guard();
     const button = page
       .locator(".bpx-player-ctrl-play, .bilibili-player-video-btn-start")
       .filter({ visible: true })
       .first();
     if (await button.count()) await button.click({ timeout: 4000 });
     else {
-      await page.evaluate(() => {
-        if (document.activeElement instanceof HTMLElement)
-          document.activeElement.blur();
+      // Only release focus held by the share button we just clicked.
+      // Never send Space to a login field or another focused control.
+      const safe = await page.evaluate(() => {
+        const focused = document.activeElement?.shadowRoot?.activeElement;
+        if (
+          focused instanceof HTMLButtonElement &&
+          focused.matches("button.share-button")
+        )
+          focused.blur();
+        return (
+          document.activeElement === document.body ||
+          document.activeElement instanceof HTMLVideoElement
+        );
       });
+      await guard();
+      if (!safe) throw Error("Cannot safely target the player shortcut");
       await page.keyboard.press("Space");
     }
   }

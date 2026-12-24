@@ -170,6 +170,8 @@ The [fixed targets](../packages/e2e/src/live-policy.ts) cover a standard video, 
 
 A CAPTCHA, access challenge or login gate stops the run without retry or interaction. Inspect `results` and `notRun` in the terminal summary and `metadata.json` and `steps.json` in each `.tmp/e2e-artifacts/<runId>/chrome-live-local.zip`. The report excludes screenshots, document text, headers and raw logs.
 
+The `accessSignals` field in `metadata.json` records fixed categories only. A corner prompt counts as `login-hint` and allows the check to continue only when the player is available and unobstructed with no required login. A required sign-in, a modal, an overlay, a focused login control or an unavailable player with a login panel stops the run with `login-required`, `login-modal`, `login-overlay`, `login-focus` or `login-no-player`. The check never interacts with login prompts. A `video_shared` server event confirms delivery only. Playback still needs its own checks.
+
 | Exit | Meaning                                                                                                       |
 | ---- | ------------------------------------------------------------------------------------------------------------- |
 | 0    | All three pages `passed`                                                                                      |

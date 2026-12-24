@@ -170,6 +170,8 @@ npm.cmd --prefix $repo run test:e2e:windows:live
 
 遇到验证码、风控或登录拦截立即停止，不重试、不处理验证。查看终端摘要的 `results`、`notRun` 和各轮 `.tmp/e2e-artifacts/<runId>/chrome-live-local.zip` 中的 `metadata.json`、`steps.json`。不保存页面截图、正文、网络头或原始日志。
 
+`metadata.json` 的 `accessSignals` 只记录固定类别。只有播放器可用、未被遮挡且没有强制登录信号时，角落提示才记作 `login-hint` 并继续。明确要求登录、模态框、遮罩、登录控件获得焦点或无法确认播放器可用时分别记作 `login-required`、`login-modal`、`login-overlay`、`login-focus` 或 `login-no-player`，并停止巡检。检查不会关闭或操作登录浮层。服务端记录 `video_shared` 仅说明分享已送达，不能代替后续播放检查。
+
 | 退出码 | 判定                                                                                  |
 | ------ | ------------------------------------------------------------------------------------- |
 | 0      | 三页全部 `passed`                                                                     |

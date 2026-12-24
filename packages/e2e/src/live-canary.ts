@@ -104,11 +104,14 @@ async function exercise(
   );
   if (before === null || (action === "rate" && before.rate === 1.5))
     throw new Blocked("media-policy");
-  await site.guard();
+  // Only the seek itself may temporarily take a ready player back to metadata.
+  // extensionCheck uses a strict guard on both completion and timeout.
+  const duringSeek = action === "seek";
+  await site.guard({ duringSeek });
   if (action === "play" || action === "pause") await site.toggle();
   const result = await until(
     async () => {
-      await site.guard();
+      await site.guard({ duringSeek });
       const state = await site.player.evaluate((el) =>
         el instanceof HTMLVideoElement
           ? {
@@ -174,7 +177,9 @@ export async function checkPublicPage(
   metadata: Record<string, unknown>,
 ) {
   const page = context.pages()[0];
-  const site = watchPublicPage(page, target);
+  const accessSignals: string[] = [];
+  metadata.accessSignals = accessSignals;
+  const site = watchPublicPage(page, target, accessSignals);
   try {
     await output.step("public-navigation", site.navigate);
   } finally {
