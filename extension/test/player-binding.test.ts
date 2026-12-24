@@ -166,6 +166,33 @@ test("explicit seek still uses hard seek for immediate alignment", () => {
   assert.equal(applied.didWriteCurrentTime, true);
 });
 
+test("aligned explicit seek retries do not restart the decoder", () => {
+  const video = createVideo();
+  const writes: number[] = [];
+  let position = video.currentTime;
+  Object.defineProperty(video, "currentTime", {
+    get: () => position,
+    set: (value: number) => {
+      writes.push(value);
+      position = value;
+    },
+  });
+  const seek = (time: number, rate = 1) =>
+    syncPlaybackPosition(video, time, "playing", "explicit-seek", rate);
+
+  seek(17);
+  // seeking, seeked and their delayed retries can arrive after alignment.
+  for (const target of [17, 17.004, 16.98, 17.03]) seek(target);
+  assert.deepEqual(writes, [17]);
+  const changed = seek(17, 1.5);
+  assert.equal(changed.didWriteCurrentTime, false);
+  assert.equal(video.playbackRate, 1.5);
+  // A new intentional adjustment inside the normal playing tolerance still lands.
+  seek(17.1, 1.5);
+  seek(16.9, 1.5);
+  assert.deepEqual(writes, [17, 17.1, 16.9]);
+});
+
 test("large playing drift still escalates to hard seek", () => {
   const video = createVideo({
     currentTime: 12,
