@@ -15,7 +15,7 @@ import type { Scenario } from "./runner.js";
 import { operations } from "./operations.js";
 
 const video = videos[0];
-const controls = [
+export const controls = [
   { name: "play", button: "Play", rate: 1, playing: true },
   { name: "seek", button: "Seek", rate: 1, playing: true },
   { name: "set-rate", button: "Rate", rate: 1.5, playing: true },

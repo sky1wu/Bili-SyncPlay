@@ -140,6 +140,24 @@ npm.cmd --prefix $repo run test:e2e:windows:clock -- $browser
 - Check `metadata.json` and `steps.json` in three separate archives. The first and last must exit 0 with `ok=true` and `clockVerdict=converged`. The middle run requires `wsl-clock-legacy`, `ok=false`, `failureKind=assertion` and `clockVerdict=sustained-overprediction`. Both `clock-evidence` and `checkout-after` must pass, and `clock-convergence` must fail. Setup, calibration, sampling, cleanup or packaging failures invalidate the control.
 - `playback.json` contains both sets of `pongs`, versioned frames, actual member compensation durations, paired player samples and `observations.windows`. Each lagged window needs a matching owner update and member snapshot plus at least 650 ms of continuous samples. The oracle compares same-clock durations, diagnostic offsets and media positions. The control requires both the compensation and the minimum member lead to exceed 450 ms in every window.
 
+#### Firefox two-client sync
+
+**Run manually in a trusted, isolated Windows x64 test environment only.** Firefox 158 rejects ordinary WebDriver and BiDi navigation to `moz-extension:` pages. This command requires an explicit [geckodriver browser UI permission](https://source.firefox.dev/docs/testing/geckodriver/Flags.html#allow-system-access). The driver gains the system access of the Firefox parent process. Fresh profiles and loopback listeners cannot contain that privilege. Keep this command away from personal profiles, external PRs, shared hosts and credentials. Default tests and Actions never launch this driver.
+
+- Prepare a clean checkout, Node.js and FFmpeg as above. Use `C:\Program Files\Mozilla Firefox\firefox.exe` and [geckodriver 0.37.1 win64](https://github.com/mozilla/geckodriver/releases/tag/v0.37.1). Extract the driver to a trusted tools directory. The launcher checks the executable SHA-256.
+- WSL Ubuntu needs OpenSSL and `/usr/bin/certutil` from `libnss3-tools`. For a different trusted installation, set `E2E_WSL_CERTUTIL` to its absolute Linux path. Avoid the Windows utility with the same name.
+
+```powershell
+$env:E2E_GECKODRIVER = 'C:\tools\geckodriver.exe'
+npm.cmd --prefix $repo run test:e2e:windows:firefox -- --allow-system-access
+```
+
+Each run packs the current Firefox build as a temporary XPI and checks the event page, random UUIDs and exact allowed origins in two fresh profiles. Only their NSS databases trust the test CA. Each profile has its own loopback proxy for the video and API fixtures. BiDi checks response markers for the current run. Certificate verification stays enabled and direct fallback is disabled. System hosts and trust stores remain unchanged.
+
+The scenario creates and joins a room in `popup.html` tabs, shares via the injected page button and checks `ws://localhost`, muted playback without warm-up, play, seek, 1.5× rate, pause and leave. Toolbar popups and the live site require separate checks.
+
+Require exit code 0 and verify `windows-firefox-sync`, `ok=true`, two distinct extension origins and the XPI digest in `metadata.json` inside `.tmp/e2e-artifacts/<runId>/firefox-local.zip`. Review eight operations in `evidence.json` and paired samples in `playback.json`. Diagnostics contain video-only images, event-page and driver labels, command path templates, console types and server events. They exclude Playwright traces, raw HAR, headers, response bodies and console text.
+
 ### Browser setup
 
 On Linux or WSL, install OpenSSL, NSS `certutil` (Ubuntu package `libnss3-tools`) and FFmpeg with VP8 and Opus support. After `npm ci`, install the Chromium build selected by the lockfile.

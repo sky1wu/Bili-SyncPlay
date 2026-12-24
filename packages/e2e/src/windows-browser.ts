@@ -31,12 +31,13 @@ const browsers = {
 } as const;
 
 type Role = "owner" | "member";
-function homeName(target: WindowsBrowser, role?: Role) {
+type ProfileBrowser = WindowsBrowser | "firefox";
+function homeName(target: ProfileBrowser, role?: Role) {
   return role ? target + "-" + role : target;
 }
 
 export async function windowsProfile(
-  target: WindowsBrowser,
+  target: ProfileBrowser,
   run: Run,
   role?: Role,
 ) {
@@ -65,17 +66,19 @@ export async function windowsProfile(
 
 // A failed Playwright launch can reject before the browser process exits.
 // Wait for this run and role only. Never kill browser processes by name.
-async function waitForExit(
-  target: WindowsBrowser,
+export async function waitForExit(
+  target: ProfileBrowser,
   run: Run,
   timeout: number,
   role?: Role,
 ) {
   const id = requireRunId(run.id);
+  const executable =
+    target === "firefox" ? "firefox.exe" : browsers[target].process;
   const check = [
     "$ErrorActionPreference='Stop'",
     "$deadline=[DateTime]::UtcNow.AddSeconds(" + timeout + ")",
-    `while (Get-CimInstance Win32_Process -Filter "Name='${browsers[target].process}' AND CommandLine LIKE '%${id}%${homeName(target, role)}%'") {`,
+    `while (Get-CimInstance Win32_Process -Filter "Name='${executable}' AND CommandLine LIKE '%${id}%${homeName(target, role)}%'") {`,
     "if ([DateTime]::UtcNow -ge $deadline) { throw 'Browser still running' }",
     "Start-Sleep -Milliseconds 250",
     "}",

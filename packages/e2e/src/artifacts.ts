@@ -105,6 +105,12 @@ export function pageTag(raw: string) {
 
 export class Diagnostics {
   private readonly pages = new Set<string>();
+  noteFirefox(
+    role: "owner" | "member",
+    logs: readonly ("javascript-error" | "console-error" | "console")[],
+  ) {
+    for (const type of logs) this.messages.push({ role, type });
+  }
   notePopup() {
     this.pages.add("popup");
   }
@@ -228,6 +234,12 @@ export class Diagnostics {
       type: "png",
       timeout: 4000,
     });
+    await this.storeMasked(role, image);
+  }
+
+  async storeMasked(role: string, image: Buffer) {
+    if (!image.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex")))
+      reject();
     const name = role + "-masked.png";
     this.captures.set(name, image);
     await writeFile(this.path(name), image, { flag: "wx" });

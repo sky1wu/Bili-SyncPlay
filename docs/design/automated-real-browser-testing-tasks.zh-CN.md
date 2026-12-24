@@ -536,6 +536,8 @@ M3 和 M4 可在 M2 合并后并行开发，但会同时修改 `packages/e2e` �
 
 ### E2E-605：Firefox WebDriver/XPI adapter
 
+已提供[本机 Firefox 双端入口及权限说明](../development.zh-CN.md#firefox-双端同步)。受保护 Runner 的调度和隔离验收仍依赖 E2E-601。
+
 - **依赖**：E2E-006、E2E-602
 - **需求**：REQ-F051
 - **工作**：构建 Firefox 目标，在两个隔离 profile 中临时安装 XPI、发现 UUID、配置 Origin；复用 E2E-006 选定的 profile 级代理或 DNS、临时 CA 和回环 HTTPS fixture，打开真实 Bilibili Origin 夹具与 popup，并在无预热用户激活、确定性媒体初始静音的条件下运行包含 create/join/share/play/pause/seek/永久倍速的双客户端核心同步；采集 geckodriver/Marionette、WebDriver 命令/事件、console、event page、截图和可用的 BiDi 网络事件。
