@@ -1,3 +1,4 @@
+import { AssertionError } from "node:assert";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
@@ -17,6 +18,7 @@ import { Diagnostics } from "./artifacts.js";
 function failureKind(error: unknown, crashed: boolean) {
   if (crashed) return "browser";
   if (error instanceof AggregateError) return "cleanup";
+  if (error instanceof AssertionError) return "assertion";
   const message = error instanceof Error ? error.message : "";
   if (
     /crash|browser has been closed|browserType\.launch|executable doesn.t exist/i.test(
