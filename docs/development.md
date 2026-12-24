@@ -66,6 +66,8 @@ When a high-severity audit finding appears:
 
 ## Choosing an end-to-end test
 
+Before connecting a dedicated Windows VM, follow the [isolation and offline preflight guide](operations/windows-browser-runner.zh-CN.md) (Chinese). The preflight checks the local environment only. Stable browsers and live-site tests require separate evidence.
+
 Run these commands from the repository root with Node.js 22.22 or later. Start with `npm ci` in a clean checkout. The root scripts build the protocol package as needed and build the admin UI for suites that use it.
 
 | What to check              | Root command                          | Scope                                                                                                                                 |

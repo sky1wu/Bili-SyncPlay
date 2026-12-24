@@ -496,6 +496,8 @@ M3 和 M4 可在 M2 合并后并行开发，但会同时修改 `packages/e2e` �
 
 ### E2E-601：准备受保护 Windows runner
 
+进度见[离线预检和专机验收清单](../operations/windows-browser-runner.zh-CN.md)。调度隔离和实机清理待验证。
+
 - **依赖**：M5
 - **需求**：REQ-N020～REQ-N024
 - **工作**：创建专用低权限用户、runner group/label、工作目录、浏览器和凭据边界；限制为可信 workflow/SHA。
