@@ -3,6 +3,7 @@ import { until } from "../../../bench/spike/runtime.mjs";
 import { node, cluster } from "./nodes.js";
 import { experiment, video } from "./lab.js";
 import { drive } from "./control.js";
+import { showsSharer } from "./oracles.js";
 import type { Packet } from "./link.js";
 
 const restartKey = "recovery.server-restart";
@@ -102,8 +103,22 @@ export const retries = [false, true].map((reap) => {
       const { member, owner: host } = l.links;
       const p = await l.panel("member");
       const initiator = await l.panel("owner");
-      const initial = await p.view();
-      assert.equal(initial.members.length, 2);
+      const initial = member.packets.find(
+        (f) =>
+          !f.up &&
+          f.type === "room:state" &&
+          f.members === 2 &&
+          f.sharer === owner,
+      );
+      assert.ok(initial?.name);
+      await until(async () => {
+        const view = await p.view();
+        return (
+          view.members.length === 2 &&
+          view.video === video.bvid &&
+          showsSharer(view, initial.name)
+        );
+      }, "initial sharer in survivor popup");
       const trigger = reap ? b : a;
       async function transition(
         expected: string,
@@ -145,19 +160,18 @@ export const retries = [false, true].map((reap) => {
             .every((f) => !f.up || f.type === "sync:ping"),
           "survivor must be idle",
         );
-        return until(async () => {
-          const view = await p.view();
-          const expectedName = snapshot.name;
+        const view = await until(async () => {
+          const current = await p.view();
           return (
-            view.members.length === count &&
-            view.video === video.bvid &&
-            view.owner &&
-            expectedName &&
-            view.members.includes(expectedName) &&
-            view.owner.includes(expectedName) &&
-            view
+            current.members.length === count &&
+            current.video === video.bvid &&
+            showsSharer(current, snapshot.name) &&
+            current
           );
         }, "owner in survivor popup");
+        // Guest names can collide. The frame identifies the member, while
+        // the popup must independently show that member's exact label.
+        return { view, sharer: snapshot.sharer };
       }
       await l.ops.operation(key, async (check) => {
         host.offline = true;
@@ -190,20 +204,22 @@ export const retries = [false, true].map((reap) => {
                   current.connected &&
                   current.joined &&
                   current.members.length === 2 &&
-                  current.owner === back.owner
+                  current.owner === back.view.owner
                 );
               }, "returning owner in popup"),
             );
             await proof(
               "peer-result",
-              back.owner !== remaining.owner && back.members.length === 2,
+              back.sharer !== remaining.sharer &&
+                back.view.members.length === 2,
             );
           });
         }
         assert.equal(trigger.attempts.length, reap ? 2 : 4);
         await check(
           "peer-result",
-          remaining.members.length === 1 && remaining.owner !== initial.owner,
+          remaining.view.members.length === 1 &&
+            remaining.sharer !== initial.sharer,
         );
         await check("idle-convergence", member.connections === 1);
       });

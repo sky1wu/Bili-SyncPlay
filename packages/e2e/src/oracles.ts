@@ -49,6 +49,18 @@ export interface Expected {
   late?: Frame;
 }
 
+export function showsSharer(
+  view: Pick<PopupView, "members" | "owner">,
+  name: string | undefined,
+) {
+  return (
+    !!name &&
+    view.members.includes(name) &&
+    (view.owner === "Shared by " + name ||
+      view.owner === "由 " + name + " 共享")
+  );
+}
+
 export function matchesRoom(
   view: PopupView,
   detail: Pick<RoomDetail, "room" | "members">,
@@ -74,8 +86,7 @@ export function matchesRoom(
     !!name &&
     shared?.videoId === video &&
     shared.sharedByDisplayName === name &&
-    (view.owner === "Shared by " + name ||
-      view.owner === "由 " + name + " 共享")
+    showsSharer(view, name)
   );
 }
 

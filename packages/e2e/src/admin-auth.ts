@@ -146,8 +146,9 @@ export const adminAuth: Scenario = {
           (item) =>
             item.method === "GET" &&
             item.path === "/api/admin/me" &&
-            item.status !== undefined,
-          "new /me after retry",
+            item.status === 200 &&
+            item.identity !== undefined,
+          "new /me identity after retry",
         );
         await admin.waitPath("/admin-next/overview");
         await admin.visible("连接数");
