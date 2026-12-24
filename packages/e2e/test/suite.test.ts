@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { zipSync } from "fflate";
 import { Attempt } from "../src/evidence.js";
 import { catalog } from "../src/catalog.js";
+import { smokeRequirements } from "../src/smoke.js";
 import { schedule } from "../src/coordinator.js";
 import {
   checkContract,
@@ -135,6 +136,40 @@ test("a valid operation needs complete evidence bound to its original attempt", 
         },
         counts,
       ),
+    );
+  }
+});
+
+test("a passing late join cannot replace one missing journey assertion", async () => {
+  for (const late of [true, false]) {
+    const receipt: Receipt = {
+      domain: "smoke",
+      scenarioId: late ? "late-join" : "journey",
+      runId: randomUUID(),
+      attemptId: randomUUID(),
+    };
+    const attempt = new Attempt(receipt);
+    const required = smokeRequirements(late);
+    for (const op of required) {
+      const execution = attempt.begin(op.operationKey);
+      for (const key of op.requiredAssertionKeys)
+        await execution.check(key, () => true);
+    }
+    const counts = { operations: required.length, groups: required.length };
+    assert.equal(verifyRun(receipt, attempt, counts).length, required.length);
+    if (late) continue;
+    const evidence = attempt.evidence.filter(
+      (item) => item.assertionKey !== "room.create/server-result",
+    );
+    assert.equal(evidence.length, attempt.evidence.length - 1);
+    assert.throws(
+      () =>
+        verifyRun(
+          receipt,
+          { executions: attempt.executions, evidence },
+          counts,
+        ),
+      /missing room\.create\/server-result/,
     );
   }
 });

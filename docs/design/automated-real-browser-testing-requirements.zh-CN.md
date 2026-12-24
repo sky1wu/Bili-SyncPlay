@@ -1,6 +1,6 @@
 # 自动化实机测试：需求规格
 
-**M4 已合入，M5 首批接入非必需的完整浏览器检查。** 参见[运行指南](../development.zh-CN.md#m5-完整浏览器检查)。
+**M5 已启用 `main` 的 `browser-e2e` 必需检查，冒烟场景在完整矩阵内先执行。** 参见[运行指南](../development.zh-CN.md#m5-完整浏览器检查)。
 
 **基线：`7e43f0f`（#335）。** 本文描述目标测试能力，不表示当前仓库已经具备这些能力。实现前后都应对照当前源码、浏览器支持范围和 CI 配置复核本文中的路径与命令。
 
@@ -24,7 +24,7 @@
 - `npm run test:e2e:browser:resilience` 运行双向控制、弱网、并发、重连和双节点故障场景。58 个键中有 4 个与 M2 重叠。前三套合计 165 个不同操作键。
 - `npm run test:e2e:browser:admin` 验证另外 147 个管理端与公告操作键。
 - `npm run test:e2e:browser` 统一运行四套场景并按本次执行组核验完整目录。
-- GitHub Actions 的 `verify` 构建 Chrome/Edge 与 Firefox 目标。实际加载 Chromium 扩展的任务包括 `browser-e2e-smoke`、`browser-spike` 和非必需的 `browser-e2e`。
+- GitHub Actions 的 `verify` 构建 Chrome/Edge 与 Firefox 目标。`browser-e2e` 是 `main` 的必需检查，先运行两条冒烟流程，再运行页面、故障恢复和管理端场景。`browser-spike` 单独验证可行性。
 
 本提案要让以下链路从真实用户入口跑通，并在接收端未收敛或产生反向回声时自动判失败。
 
@@ -318,7 +318,7 @@ popup → background → WebSocket server → background → content script → 
 
 ### 7.1 稳定性和耗时
 
-- **REQ-N001**：PR 硬门禁的目标总耗时为 10 分钟以内；P0 smoke 应在 5 分钟以内给出结果。
+- **REQ-N001**：PR 硬门禁的目标总耗时为 10 分钟以内；P0 smoke 应在 5 分钟以内给出结果。首次启用时的耗时例外仅适用于本次切换，详见[E2E-506 一次性验收记录](../reference/browser-e2e-gate.zh-CN.md)。
 - **REQ-N002**：确定性测试不得依赖线上 Bilibili、公共 WebSocket 服务、个人账号或浏览器商店。
 - **REQ-N003**：用例不得使用固定 `sleep` 作为成功条件；等待必须绑定可观察事件、状态或带诊断信息的超时。
 - **REQ-N004**：媒体夹具必须短小、来源明确、可在仓库许可证下使用，且能稳定产生 play/pause/seek/rate/buffering/ended 信号。

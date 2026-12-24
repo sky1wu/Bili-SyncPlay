@@ -20,11 +20,11 @@ run() {
   PATH="$dir" "$bash_bin" "$script" "$1"
 }
 
-make_stub certutil 'exit 0'
-run smoke
-test ! -e "$LOG"
-
 : > "$UPDATED"
+run matrix
+test "$(cat "$LOG")" = "apt-get install -y --no-install-recommends libnss3-tools time"
+make_stub certutil 'exit 0'
+: > "$LOG"
 run matrix
 test "$(cat "$LOG")" = "apt-get install -y --no-install-recommends time"
 rm "$UPDATED" "$LOG"

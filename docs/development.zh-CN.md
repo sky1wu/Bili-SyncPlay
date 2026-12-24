@@ -119,7 +119,7 @@ npm run test:e2e:browser:smoke -- --scenario audible
 
 两条默认流程合计核验 11 个不同操作键。稳定窗口为 650 ms，播放位置差不超过 450 ms，暂停不超过 150 ms。中途卡住、错速或采样间隔过大会重新计时。每个主动操作最多 16 条上行更新，拒绝反向回声、序号回退和反复切换播放状态。详见[判定代码](../packages/e2e/src/oracles.ts)。
 
-诊断保存在 `.tmp/e2e-artifacts/<runId>/`，包括 `playback.json`、`steps.json`、`evidence.json` 和遮罩截图。独立的 `browser-e2e-smoke` CI 任务仅上传本次扫描通过的文件，保留 7 天。日志中的 CPU 和峰值内存只统计 Node 编排进程。完整的 P0/P1 门禁留待后续阶段。
+诊断保存在 `.tmp/e2e-artifacts/<runId>/`，包括 `playback.json`、`steps.json`、`evidence.json` 和遮罩截图。本地冒烟命令保留，CPU 和峰值内存只统计 Node 编排进程。CI 在完整矩阵中先执行两条冒烟场景，失败或超过 5 分钟即停止，不启动后续场景。
 
 ## M3 弹窗、页面和导航
 
@@ -213,13 +213,19 @@ npm run test:e2e:browser
 - 解析 `traceability.json` 时，从 `requirements[].operationKeys` 找到 `operations[].groups`，按场景、运行、尝试和操作执行 ID 定位该组断言结果、证据 ID 和时间。`missingOperationKeys` 列出缺少执行组的操作，`controlScenarioIds` 单列对照。稳定性检查从同一批已核验执行组重建并比对 JSON 和 Markdown。
 - 追踪报告记录实际访问的页面类型。内存重启对照 `memory-restart` 归属 REQ-F033，不计入恢复成功。失败报告以 `complete: false` 标记，保留此前通过核验的执行组。诊断缺失或扫描失败时查看摘要。运行目录仍存在时禁止上传该场景的文件。
 - GitHub 的 `browser-e2e` 作业使用自己的固定版本 Redis 服务，独立于 `redis-integration`。只有明确允许的文档改动才跳过，权威需求表变动仍跑全套。上传前校验本次清单、文件摘要与敏感信息。成功时上传汇总与元数据，失败时增加通过扫描的诊断。上传步骤结束后只清理对应套件目录。
-- 当前作业以 10 分钟为完整检查目标。查看 Actions 作业的实际起止时间，步骤摘要另列执行时间、CPU、峰值进程内存和产物大小。100 轮托管稳定性验证和追踪验收完成前，保持非必需检查，并保留 `browser-e2e-smoke`。
+- 当前作业以 10 分钟为完整检查目标。查看 Actions 作业的实际起止时间，步骤摘要另列执行时间、CPU、峰值进程内存和产物大小。[主分支规则](https://github.com/sky1wu/Bili-SyncPlay/rules/30407005)要求来自 GitHub Actions 的 `browser-e2e`。单独运行冒烟或稳定性验证不能替代。见[切换记录与一次性耗时例外](reference/browser-e2e-gate.zh-CN.md)。
 
-浏览器作业先用 `scripts/ensure-browser-tools.sh` 检查运行器已有的工具。只有缺少工具且现有索引无法完成安装时才刷新 APT 索引。冒烟和完整矩阵使用预装的 `certutil`，完整矩阵另需 GNU `time`。可行性验证仍检查本机 Redis 7 和虚拟显示工具。
+浏览器作业先用 `scripts/ensure-browser-tools.sh` 检查运行器已有的工具。只有缺少工具且现有索引无法完成安装时才刷新 APT 索引。完整矩阵需要 `certutil` 和 GNU `time`。可行性验证仍检查本机 Redis 7 和虚拟显示工具。
 
 完整矩阵保留容器内的 `redis-cli ping` 健康检查。矩阵运行前后，宿主机通过项目已有的 `ioredis` 连接该作业的独立 Redis，执行 PING 并只读扫描 `bsp:e2e:*`。连接、扫描失败或发现残留键都会使检查失败。各场景仍只清理自己的前缀。
 
 Ubuntu 24.04 x64 浏览器作业缓存 npm 下载内容，每次仍执行全新安装。为减少 Ubuntu 编解码依赖下载，`scripts/install-browser-ffmpeg.sh` 从固定 SHA-256 的 imageio-ffmpeg 安装包中提取静态 FFmpeg。升级时同步更新下载地址、摘要和二进制文件路径。本地运行继续使用 `PATH` 中的 FFmpeg。
+
+### 托管平台故障
+
+必需检查缺失、排队异常或中断时，保持合并阻断。先核对 PR 最新提交、检查名称和来源，再查看 [GitHub 状态](https://www.githubstatus.com/) 与作业日志。保留首次尝试的链接、提交、失败步骤和脱敏诊断。区分平台事件、测试环境问题和产品回归，缺少证据时保持待查。
+
+平台恢复后，记录事件和处置依据，再对同一提交恢复受影响的检查，或将修复提交推送至 PR。复核完整矩阵、追踪报告和 Redis 清理结果后再合并。不得删除规则、临时绕过门禁或反复重跑直到变绿。稳定性统计仍保留首次结果。
 
 ### 浏览器稳定性验证
 

@@ -12,7 +12,6 @@ require_tool() {
 
 require_tool certutil libnss3-tools
 case "${1:-}" in
-  smoke) ;;
   matrix) require_tool time time ;;
   spike)
     require_tool redis-server redis-server
@@ -20,7 +19,7 @@ case "${1:-}" in
     require_tool xvfb-run xvfb
     require_tool xauth xauth
     ;;
-  *) echo "Expected smoke, matrix or spike" >&2; exit 2 ;;
+  *) echo "Expected matrix or spike" >&2; exit 2 ;;
 esac
 
 if (( ${#missing[@]} )); then
