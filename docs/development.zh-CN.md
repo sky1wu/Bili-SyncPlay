@@ -215,6 +215,10 @@ npm run test:e2e:browser
 - GitHub 的 `browser-e2e` 作业使用自己的固定版本 Redis 服务，独立于 `redis-integration`。只有明确允许的文档改动才跳过，权威需求表变动仍跑全套。上传前校验本次清单、文件摘要与敏感信息。成功时上传汇总与元数据，失败时增加通过扫描的诊断。上传步骤结束后只清理对应套件目录。
 - 当前作业以 10 分钟为完整检查目标。查看 Actions 作业的实际起止时间，步骤摘要另列执行时间、CPU、峰值进程内存和产物大小。100 轮托管稳定性验证和追踪验收完成前，保持非必需检查，并保留 `browser-e2e-smoke`。
 
+浏览器作业先用 `scripts/ensure-browser-tools.sh` 检查运行器已有的工具。只有缺少工具且现有索引无法完成安装时才刷新 APT 索引。冒烟和完整矩阵使用预装的 `certutil`，完整矩阵另需 GNU `time`。可行性验证仍检查本机 Redis 7 和虚拟显示工具。
+
+完整矩阵保留容器内的 `redis-cli ping` 健康检查。矩阵运行前后，宿主机通过项目已有的 `ioredis` 连接该作业的独立 Redis，执行 PING 并只读扫描 `bsp:e2e:*`。连接、扫描失败或发现残留键都会使检查失败。各场景仍只清理自己的前缀。
+
 Ubuntu 24.04 x64 浏览器作业缓存 npm 下载内容，每次仍执行全新安装。为减少 Ubuntu 编解码依赖下载，`scripts/install-browser-ffmpeg.sh` 从固定 SHA-256 的 imageio-ffmpeg 安装包中提取静态 FFmpeg。升级时同步更新下载地址、摘要和二进制文件路径。本地运行继续使用 `PATH` 中的 FFmpeg。
 
 ### 浏览器稳定性验证

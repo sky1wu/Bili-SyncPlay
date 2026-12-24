@@ -3,7 +3,7 @@ import { startEphemeralRedis } from "../../../bench/lib/redis-harness.js";
 import { command } from "../../../bench/spike/runtime.mjs";
 import type { Run } from "./run.js";
 
-const prefixOf = (run: Run) => "bsp:e2e:" + run.id + ":";
+const namespace = "bsp:e2e:";
 
 async function scan(redis: Redis, prefix: string, remove: boolean) {
   let cursor = "0";
@@ -24,9 +24,39 @@ async function scan(redis: Redis, prefix: string, remove: boolean) {
   } while (cursor !== "0");
 }
 
-export async function redisRuntime(run: Run, url?: string) {
-  const prefix = prefixOf(run);
-  const external = Boolean(url?.trim());
+async function connectRedis(url: string) {
+  if (!url || !/^rediss?:\/\//.test(url)) throw Error("Expected Redis URL");
+  const redis = new Redis(url, {
+    lazyConnect: true,
+    connectTimeout: 2000,
+    commandTimeout: 3000,
+    retryStrategy: () => null,
+    enableOfflineQueue: false,
+  });
+  redis.on("error", () => {}); // report the operation without exposing connection credentials
+  try {
+    await redis.connect();
+    if ((await redis.ping()) !== "PONG") throw Error();
+  } catch {
+    redis.disconnect();
+    throw Error("Redis health check failed");
+  }
+  return redis;
+}
+
+// The hosted job owns the whole service. Never delete leftover evidence here.
+export async function checkIsolatedRedis(url: string) {
+  const redis = await connectRedis(url);
+  try {
+    await scan(redis, namespace, false);
+  } finally {
+    redis.disconnect();
+  }
+}
+
+export async function redisRuntime(run: Run, url = "") {
+  const prefix = namespace + run.id + ":";
+  const external = Boolean(url.trim());
   if (!external) {
     for (const file of ["redis-server", "redis-cli"]) {
       let version;
@@ -43,24 +73,10 @@ export async function redisRuntime(run: Run, url?: string) {
     if (command("redis-cli", ["-u", url, "PING"]) !== "PONG")
       throw Error("Redis CLI health check failed");
   }
-  if (!url || !/^rediss?:\/\//.test(url)) throw Error("Expected Redis URL");
-  const redis = new Redis(url, {
-    lazyConnect: true,
-    connectTimeout: 2000,
-    commandTimeout: 3000,
-    retryStrategy: () => null,
-    enableOfflineQueue: false,
-  });
-  redis.on("error", () => {}); // report the operation without exposing connection credentials
+  const redis = await connectRedis(url);
   run.defer(() => {
     redis.disconnect();
   });
-  try {
-    await redis.connect();
-    if ((await redis.ping()) !== "PONG") throw Error();
-  } catch {
-    throw Error("Redis health check failed");
-  }
   run.defer(async () => {
     await scan(redis, prefix, true);
     await scan(redis, prefix, false);
