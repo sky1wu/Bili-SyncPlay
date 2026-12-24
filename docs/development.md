@@ -30,12 +30,12 @@ Useful command matrix:
 - `npm run lint:fix`: apply safe ESLint fixes
 - `npm run format`: rewrite files with Prettier
 - `npm run format:check`: verify formatting without rewriting
-- `npm run typecheck`: run TypeScript semantic checks across protocol, server, extension, and admin-ui — **both source and `test/**`**. The first three packages check tests through a second project (`tsconfig.test.json`); admin-ui covers them in its single `tsconfig.json`. A signature change that misses a test call site fails this command.
-- `npm run build`: build `protocol`, `server`, and `extension` in dependency order
-- `npm test`: run audit gate tests plus repository-wide protocol, server, and extension tests
+- `npm run typecheck` checks sources and tests in protocol, server, extension, admin-ui and e2e.
+- `npm run build` builds protocol, server, extension and admin-ui in order.
+- `npm test` runs audit gate tests, script tests and workspace suites. See [end-to-end tests](#choosing-an-end-to-end-test) to run browser scenarios.
 - `npm run audit`: run the dependency audit gate, failing on unallowlisted `high` or `critical` vulnerabilities
 - `npm run test:audit-gate`: run unit tests for the dependency audit gate
-- `npm run test:server:redis`: run the explicit Redis regression entry point for server persistence (requires `REDIS_URL`; CI runs it in a dedicated job with a Redis service container)
+- `npm run test:server:redis` runs server Redis regression tests. Run `npm run build -w @bili-syncplay/protocol` first and supply `REDIS_URL` for a dedicated test instance.
 
 Development constraints:
 
@@ -64,6 +64,38 @@ When a high-severity audit finding appears:
 3. Keep the expiry date short. Expired, malformed, or missing-expiry entries fail the gate automatically.
 4. Remove the allowlist entry in the same change that fixes or removes the vulnerable dependency.
 
+## Choosing an end-to-end test
+
+Run these commands from the repository root with Node.js 22.22 or later. Start with `npm ci` in a clean checkout. The root scripts build the protocol package as needed and build the admin UI for suites that use it.
+
+| What to check              | Root command                          | Scope                                                                                                                                 |
+| -------------------------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| Server protocol            | `npm run test:e2e`                    | Node WebSocket clients and one in-memory server. Covers create, join, share, playback updates and leave. No browser or Redis required |
+| Quick extension check      | `npm run test:e2e:browser:smoke`      | Two isolated Chromium clients run `journey` and `late-join`. No Redis required                                                        |
+| Full browser gate          | `npm run test:e2e:browser`            | 53 scenarios across smoke, pages, playback and recovery, and admin. Requires Redis                                                    |
+| Popup and pages            | `npm run test:e2e:browser:pages`      | 15 scenarios with local page fixtures. No Redis required                                                                              |
+| Playback and recovery      | `npm run test:e2e:browser:resilience` | 22 scenarios. The full domain requires Redis                                                                                          |
+| Admin UI and announcements | `npm run test:e2e:browser:admin`      | 14 scenarios with the local admin UI and extension. No Redis required                                                                 |
+| Check the test environment | `npm run test:e2e:infra`              | Builds, browser startup, certificates, Redis probe and diagnostics                                                                    |
+
+`npm test` includes server tests and self-tests for the browser harness. It does not run the full browser matrix. Smoke, domain and single-scenario results cannot satisfy the full gate. The old `test:e2e:smoke:plan` script only printed a plan and has been removed.
+
+### Browser setup
+
+On Linux or WSL, install OpenSSL, NSS `certutil` (Ubuntu package `libnss3-tools`) and FFmpeg with VP8 and Opus support. After `npm ci`, install the Chromium build selected by the lockfile.
+
+```bash
+node node_modules/playwright-core/cli.js install --no-shell chromium
+```
+
+### Redis modes
+
+- **Managed (default)**. Leave `REDIS_URL` unset. Install both `redis-server` and `redis-cli` 7.x (Ubuntu packages `redis-server` and `redis-tools`). Each scenario that needs Redis starts a temporary process on a random loopback port with RDB and AOF disabled, then removes the process and directory. No persistent local service is needed.
+- **External**. Supply and manage a dedicated Redis 7 test instance via `REDIS_URL`. Avoid everyday development, shared or production instances. Browser scenarios in this mode need no local Redis executables. They clean only their own `bsp:e2e:<runId>:` prefix. Allow health checks, reads, writes, scans and deletion, plus scripting and Pub/Sub for the room service. Connection or cleanup failures fail the check. There is no in-memory fallback.
+- **GitHub Actions**. The `browser-e2e` job requires external mode and owns a pinned Redis service container. The parallel `redis-integration` job tests the server separately. It cannot supply the browser job's Redis instance or satisfy the browser gate.
+
+The full matrix in either local mode must cover Redis-backed server restart (`restart`), cross-node ownership recovery (`resync`) and offline member cleanup (`reaper`, REQ-F037). The `memory-restart` control checks loss of the room and earns no recovery credit. See the [full matrix and reports](#m5-full-browser-check).
+
 ## M0 browser feasibility probe
 
 Run from the repository root on Linux or WSL after installing project dependencies. On Ubuntu 24.04 install `ffmpeg` with VP8 and Opus, `openssl`, `libnss3-tools`, `redis-server`, `redis-tools`, `xvfb` and `xauth`. Setup needs network access. The probe uses loopback services and generated media.
@@ -79,11 +111,11 @@ xvfb-run -a npm run bench:browser-spike -- --headed
 
 The blank mode checks launch and teardown. The default run checks a disposable Redis process, two isolated Chromium profiles, TLS, WSS, action popups, clipboard, worker recovery and player controls. Use `--audible` to require a real autoplay rejection or `--clock` for a drifting test server clock. Those modes and `--blank` are mutually exclusive. Always run `--headed` inside a dedicated Xvfb display to avoid overwriting the desktop clipboard. Keep raw protocol logging disabled.
 
-Use `npm run --silent bench:browser-spike` for JSON on stdout. Trust is scoped to temporary browser homes with isolated NSS databases. The Redis check ignores `REDIS_URL`. The room server uses memory. See the [probe results and limits](./design/automated-real-browser-testing-design.zh-CN.md#m0-验证结果) for the scope of these representative scenarios.
+Use `npm run --silent bench:browser-spike` for JSON on stdout. Trust is scoped to temporary browser homes with isolated NSS databases. M0 is independent of the browser matrix Redis mode. Except in blank mode, the probe uses local `redis-server` and `redis-cli` to check a temporary instance even when `REDIS_URL` is set. Its room server uses memory. See the [probe results and limits](./design/automated-real-browser-testing-design.zh-CN.md#m0-验证结果) for the scope of these representative scenarios.
 
 ## M1 infrastructure checks
 
-Run `npm ci` from the repository root and install the Linux tools and Chromium as above. Use Redis 7.x. No Bilibili or admin account is needed.
+Follow [browser setup](#browser-setup) to install dependencies and Chromium. The `clients` scenario uses the selected [Redis mode](#redis-modes). No online accounts are needed.
 
 ```bash
 npm run test:e2e:infra
@@ -96,22 +128,20 @@ The first command runs both scenarios. Unknown selections fail. The credential-f
 
 The runner prints the retained `.tmp/e2e-artifacts/<runId>/` path and removes runtime files. Inspect `metadata.json`, `steps.json` and `summary.md`. Sensitive runs include masked screenshots, playback samples, event categories, `catalog.json` and `evidence.json`. Never upload a rejected run. Root tests and type checking include the workspace tests. Browser checks run separately.
 
-The [requirements table](./design/automated-real-browser-testing-requirements.zh-CN.md#51-用户操作优先级与稳定键) drives the catalog. Review key, priority and policy changes before updating the digest in `test/catalog.test.ts`. The infrastructure check validates real evidence for room creation only.
+The [requirements table](./design/automated-real-browser-testing-requirements.zh-CN.md#51-用户操作优先级与稳定键) drives the catalog. Review key, priority and policy changes before updating the digest in `packages/e2e/test/catalog.test.ts`. The infrastructure check validates real evidence for room creation only.
 
 ## M2 two-browser smoke test
 
 Run at the repository root on Linux or WSL with Node 22.22+, OpenSSL, `libnss3-tools` and system FFmpeg with VP8 and Opus. Two isolated headless Chromium instances use local media, a temporary WSS certificate and an in-memory server. No Redis, account or live site is needed.
 
 ```bash
-npm ci
-node node_modules/playwright-core/cli.js install --no-shell chromium
 npm run test:e2e:browser:smoke
 npm run test:e2e:browser:smoke -- --scenario journey
 npm run test:e2e:browser:smoke -- --scenario late-join
 npm run test:e2e:browser:smoke -- --scenario audible
 ```
 
-The default command runs the first two scenarios. Unknown selections, missing evidence, cleanup errors and exceeding five minutes fail the command. This replaces the old plan-only script.
+The default command runs the first two scenarios. Unknown selections, missing evidence, cleanup errors and exceeding five minutes fail the command.
 
 - `journey` saves and reopens server settings in both action popups, creates a room, copies and enters an invitation, joins, shares and checks automatic navigation. The owner plays, seeks, switches to 1.5× and pauses. The member leaves. Both popups, admin API, real players and playback traffic are checked.
 - `late-join` holds incoming owner updates at the server while playback continues at 1.5×. The joining browser must catch up from a snapshot at least 1.6 seconds old. Check the age-adjusted position using local monotonic elapsed time and compare it with the owner's actual position before resuming reads.
@@ -141,7 +171,7 @@ Only `bootstrap` runs a separate diagnostic copy with a gate on real profile rea
 
 ## M3 playback and recovery
 
-Use the M2 Chromium, FFmpeg and Linux/WSL setup with Redis 7 and its CLI installed. Runs start ephemeral Redis by default. Set `REDIS_URL` only for a test instance. Cleanup removes the run's unique namespace.
+Use the M2 browser setup. The suite uses the selected [Redis mode](#redis-modes). Selecting `hold` checks the long press alone and skips Redis recovery scenarios.
 
 ```bash
 npm run test:e2e:browser:resilience
@@ -193,17 +223,22 @@ In `server.json`, `collection.status` reports `complete`, `partial` or `failed`.
 
 ## M5 full browser check
 
-Run from the repository root on Linux or WSL with the M0–M2 prerequisites. The command builds the protocol and admin UI once. Managed mode needs Redis 7.x and its CLI.
+Follow [browser setup](#browser-setup), then choose one [Redis mode](#redis-modes) at the repository root. The examples use Bash. Set the example variable `TEST_REDIS_URL` to a dedicated instance for external mode. The runner reads only `REDIS_URL`. The assignment below applies to this command alone.
 
 ```bash
-npm run test:e2e:browser
+# Managed mode ignores any inherited Redis address
+env -u REDIS_URL npm run test:e2e:browser
+
+# External mode requires a test address
+REDIS_URL="${TEST_REDIS_URL:?}" npm run test:e2e:browser
 ```
 
-- With `REDIS_URL` unset, each persistent scenario starts its own temporary Redis instance. For external mode set `REDIS_URL` to a dedicated Redis 7 test instance. Connection and cleanup failures fail the check. Each scenario removes only its own `bsp:e2e:<runId>:` keys.
-- `npm run test:e2e` runs the Node server suite only. The full browser command takes no filters. Two smoke scenarios run first. Admin scenarios then run alongside the extension lane, which runs pages followed by resilience. Use the M2–M4 domain commands for individual scenarios.
+The full browser command takes no filters. Two smoke scenarios run first. Admin scenarios then run alongside the extension lane, which runs pages followed by resilience. Use the M2–M4 domain commands for individual scenarios.
+
 - Look in `.tmp/e2e-artifacts/<suiteId>/` for `summary.md`, `traceability.md`, `traceability.json` and one subdirectory per scenario run. The check requires 53 scenarios, 94 P0 keys and 218 P1 keys. It retains separate execution groups for repeated operations. Review the requirements §5.1 table, catalog and tests before updating the contract fingerprint in `suite-coverage.ts`.
 - Open `traceability.md` in a Markdown viewer. Follow a requirement to its operation keys, policies, required assertions and categories. Each execution links to its scenario, browser version, page tags, owner and result. Scenario rows link back to the requirements. Results describe only the selected commit and suite.
 - In `traceability.json`, start with `requirements[].operationKeys` and follow `operations[].groups` to the matching scenario, run, attempt and operation execution ID. The scenario carries the assertion results, evidence IDs and timestamps. `missingOperationKeys` identifies missing groups. `controlScenarioIds` lists controls separately. Stability checks rebuild the JSON and Markdown from the same verified groups.
+- In the `scenarios` array of `traceability.json`, check the `redis` field for `restart`, `resync` and `reaper`. All three should match the selected mode (`managed` or `external`).
 - The trace records observed page families and lists the `memory-restart` control under REQ-F033 without counting it as successful recovery. On failure, `complete: false` preserves earlier verified groups for diagnosis. Check the summary for missing diagnostics or scan failures. The job rejects scenario files if the runtime directory remains.
 - The GitHub `browser-e2e` job has its own pinned Redis service, independent of `redis-integration`. Only explicitly recognized documentation changes can skip the matrix. The authoritative requirements file always runs it. The upload step rechecks the manifest, digests and sensitive data. It includes reports and metadata on success and verified diagnostics on failure. Cleanup targets only that suite after upload.
 - Compare the full Actions job duration against the 10-minute target. The summary separately records active step time, CPU, peak process RSS and artifact size. The [main branch rule](https://github.com/sky1wu/Bili-SyncPlay/rules/30407005) requires `browser-e2e` from GitHub Actions. Standalone smoke or soak results cannot satisfy it. See the [cutover evidence and one-time timing exception](reference/browser-e2e-gate.zh-CN.md) (Chinese).
@@ -338,7 +373,7 @@ npm run build -w @bili-syncplay/extension
 
 If `BILI_SYNCPLAY_EXTENSION_KEY` is set, the build writes it to `extension/dist/manifest.json` as `manifest.key`. Use the same public key as the Chrome Web Store item so locally loaded builds keep the same extension ID as the published one.
 
-Run the automated test suites:
+Run workspace tests. For real Chromium sessions see [end-to-end tests](#choosing-an-end-to-end-test).
 
 ```bash
 npm test
@@ -350,12 +385,12 @@ Current test coverage in this repository includes:
 - server WebSocket validation, auth, origin filtering, and rate-limit checks
 - background room-state race handling
 
-Workspace-level test commands are also available:
+Run workspace commands from the repository root. The explicit Redis regression uses the dedicated `TEST_REDIS_URL` described above.
 
 ```bash
 npm run test -w @bili-syncplay/protocol
 npm run test -w @bili-syncplay/server
-npm run test:redis -w @bili-syncplay/server
+REDIS_URL="${TEST_REDIS_URL:?}" npm run test:redis -w @bili-syncplay/server
 npm run test -w @bili-syncplay/extension
 ```
 
@@ -495,11 +530,11 @@ curl http://127.0.0.1:8787/
 # Server tests
 npm run test -w @bili-syncplay/server
 
-# Redis integration regression
-REDIS_URL=redis://127.0.0.1:6379 npm run test:redis -w @bili-syncplay/server
+# Set TEST_REDIS_URL to a dedicated Redis test instance before these checks
+REDIS_URL="${TEST_REDIS_URL:?}" npm run test:redis -w @bili-syncplay/server
 
 # Full multi-node regression
-REDIS_URL=redis://127.0.0.1:6379 npx tsx --test server/test/multi-node-*.test.ts
+REDIS_URL="${TEST_REDIS_URL:?}" npx tsx --test server/test/multi-node-*.test.ts
 
 # Protocol tests
 npm run test -w @bili-syncplay/protocol

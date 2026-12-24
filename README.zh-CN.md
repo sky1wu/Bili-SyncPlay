@@ -133,10 +133,15 @@ Bili-SyncPlay/
   extension/            浏览器扩展（Chrome/Edge/Firefox）
   server/               WebSocket 房间服务器
   packages/protocol/    共享协议类型
+  packages/e2e/         Chromium 端到端场景及追踪报告
   scripts/              发布打包脚本
   docs/                 运维、迁移和政策文档
   .github/workflows/    GitHub Actions 工作流
 ```
+
+## 端到端测试
+
+在仓库根目录运行 `npm run test:e2e` 验证 Node 服务端协议。要实际加载扩展，运行 `npm run test:e2e:browser:smoke` 快速检查双端播放，或使用 `npm run test:e2e:browser` 执行含管理端和 Redis 恢复场景的完整门禁。参见[环境准备与 Redis 模式](./docs/development.zh-CN.md#选择端到端测试)。
 
 ## 文档入口
 

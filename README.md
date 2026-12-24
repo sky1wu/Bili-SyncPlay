@@ -133,10 +133,15 @@ Bili-SyncPlay/
   extension/            Browser extension (Chrome/Edge/Firefox)
   server/               WebSocket room server
   packages/protocol/    Shared protocol types
+  packages/e2e/         Chromium end-to-end scenarios and traceability reports
   scripts/              Release packaging scripts
   docs/                 Operations, migration, and policy docs
   .github/workflows/    GitHub Actions workflows
 ```
+
+## End-to-end tests
+
+From the repository root, run `npm run test:e2e` for the Node server protocol. To load the extension in Chromium, run `npm run test:e2e:browser:smoke` for a quick two-client check or `npm run test:e2e:browser` for the full gate including the admin UI and Redis recovery. See [setup and Redis modes](./docs/development.md#choosing-an-end-to-end-test).
 
 ## Documentation
 
