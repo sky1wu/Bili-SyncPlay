@@ -66,6 +66,8 @@ CI 会在 `npm ci` 后执行 `npm run audit`。该门禁会运行 `npm audit --j
 
 ## 选择端到端测试
 
+Windows 专机接入前请阅读[隔离要求与离线预检](operations/windows-browser-runner.zh-CN.md)。预检通过只说明本地检查项达标，实机和真实站点结果另行验收。
+
 以下命令从仓库根目录运行。使用 Node.js 22.22 或更高版本，在干净副本中先执行 `npm ci`。根命令会构建所需的协议包，管理端测试还会构建管理界面。
 
 | 要验证的内容   | 根命令                                | 范围                                                                                            |
