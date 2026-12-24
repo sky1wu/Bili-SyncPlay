@@ -318,7 +318,7 @@ popup → background → WebSocket server → background → content script → 
 
 ### 7.1 稳定性和耗时
 
-- **REQ-N001**：PR 硬门禁的目标总耗时为 10 分钟以内；P0 smoke 应在 5 分钟以内给出结果。
+- **REQ-N001**：PR 硬门禁的目标总耗时为 10 分钟以内；P0 smoke 应在 5 分钟以内给出结果。首次启用时的耗时例外仅适用于本次切换，详见[E2E-506 一次性验收记录](../reference/browser-e2e-gate.zh-CN.md)。
 - **REQ-N002**：确定性测试不得依赖线上 Bilibili、公共 WebSocket 服务、个人账号或浏览器商店。
 - **REQ-N003**：用例不得使用固定 `sleep` 作为成功条件；等待必须绑定可观察事件、状态或带诊断信息的超时。
 - **REQ-N004**：媒体夹具必须短小、来源明确、可在仓库许可证下使用，且能稳定产生 play/pause/seek/rate/buffering/ended 信号。
