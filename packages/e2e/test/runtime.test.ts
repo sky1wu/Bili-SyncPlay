@@ -8,7 +8,8 @@ import { WebSocket } from "ws";
 import { buildExtension, validateBuild } from "../src/build.js";
 import { createRun } from "../src/run.js";
 import { prepareServer } from "../src/server.js";
-import { redisRuntime } from "../src/redis.js";
+import { Redis } from "ioredis";
+import { checkIsolatedRedis, redisRuntime } from "../src/redis.js";
 import { videos, markup } from "../src/site.js";
 import { PopupPage } from "../src/browser.js";
 import { PROTOCOL_VERSION } from "@bili-syncplay/protocol";
@@ -121,8 +122,33 @@ test("unavailable external Redis fails and does not become managed", async (t) =
   });
   const address = closed.address();
   assert.ok(address && typeof address === "object");
-  await assert.rejects(
-    redisRuntime(run, "redis://127.0.0.1:" + address.port),
-    /health check/,
+  const url = "redis://127.0.0.1:" + address.port;
+  await assert.rejects(redisRuntime(run, url), /health check/);
+  await assert.rejects(checkIsolatedRedis(url), /health check/);
+});
+
+test("the CI Redis check scans every page for leftover keys without deleting them", async (t) => {
+  const url = "redis://127.0.0.1:6379";
+  t.mock.method(Redis.prototype, "connect", async () => {});
+  const disconnect = t.mock.method(Redis.prototype, "disconnect", () => {});
+  t.mock.method(Redis.prototype, "ping", async () => "PONG");
+  const unlink = t.mock.method(Redis.prototype, "unlink", async () => 1);
+  let residue = false;
+  const scan = t.mock.method(
+    Redis.prototype,
+    "scan",
+    async (cursor: string, match: string, pattern: string) => {
+      assert.equal(match, "MATCH");
+      assert.equal(pattern, "bsp:e2e:*");
+      if (cursor === "0") return ["12", []];
+      assert.equal(cursor, "12");
+      return ["0", residue ? ["bsp:e2e:forgotten:key"] : []];
+    },
   );
+  await checkIsolatedRedis(url);
+  residue = true;
+  await assert.rejects(checkIsolatedRedis(url), /namespace cleanup/);
+  assert.equal(scan.mock.callCount(), 4);
+  assert.equal(unlink.mock.callCount(), 0);
+  assert.equal(disconnect.mock.callCount(), 2);
 });

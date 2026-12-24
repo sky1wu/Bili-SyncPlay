@@ -19,6 +19,8 @@ jobs:
     name: ${{ inputs.soak_round && format('soak-round-{0}', inputs.soak_round) || 'browser-e2e' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 18
+    env:
+      REDIS_URL: redis://127.0.0.1:6379
     services:
       redis:
         image: redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
@@ -56,11 +58,10 @@ jobs:
         if: steps.changes.outputs.run == 'true'
         run: |
           npm ci --prefer-offline
-          sudo apt-get update
+          bash scripts/ensure-browser-tools.sh matrix
           bash scripts/install-browser-ffmpeg.sh
-          sudo apt-get install -y --no-install-recommends libnss3-tools redis-tools time
           node node_modules/playwright-core/cli.js install --no-shell chromium
-          test "$(redis-cli -h 127.0.0.1 -p 6379 ping)" = PONG
+          node --import tsx packages/e2e/src/ci-redis.ts
       - name: Verify catalog and evidence rules
         if: steps.changes.outputs.run == 'true'
         run: npm test -w @bili-syncplay/e2e
@@ -69,17 +70,13 @@ jobs:
         if: steps.changes.outputs.run == 'true'
         timeout-minutes: 14
         env:
-          REDIS_URL: redis://127.0.0.1:6379
           BROWSER_REQUIRE_EXTERNAL_REDIS: "1"
         run: |
-          /usr/bin/time -o "$RUNNER_TEMP/browser-time" -f 'Matrix elapsed %e s, CPU user %U s, system %S s, peak process RSS %M KiB' npm run test:e2e:browser
+          env time -o "$RUNNER_TEMP/browser-time" -f 'Matrix elapsed %e s, CPU user %U s, system %S s, peak process RSS %M KiB' npm run test:e2e:browser
       - name: Check isolated Redis after teardown
         id: residue
         if: always() && steps.matrix.outputs.suite_id != ''
-        run: |
-          test "$(redis-cli -h 127.0.0.1 -p 6379 ping)" = PONG
-          redis-cli -h 127.0.0.1 -p 6379 --scan --pattern 'bsp:e2e:*' > "$RUNNER_TEMP/redis-residue"
-          test ! -s "$RUNNER_TEMP/redis-residue"
+        run: node --import tsx packages/e2e/src/ci-redis.ts
       - name: Recheck exact upload manifest
         id: scan
         if: always() && steps.matrix.outputs.suite_id != ''

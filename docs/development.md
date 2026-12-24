@@ -208,6 +208,10 @@ npm run test:e2e:browser
 - The GitHub `browser-e2e` job has its own pinned Redis service, independent of `redis-integration`. Only explicitly recognized documentation changes can skip the matrix. The authoritative requirements file always runs it. The upload step rechecks the manifest, digests and sensitive data. It includes reports and metadata on success and verified diagnostics on failure. Cleanup targets only that suite after upload.
 - Compare the full Actions job duration against the 10-minute target. The summary separately records active step time, CPU, peak process RSS and artifact size. The job stays non-required alongside `browser-e2e-smoke` pending 100 hosted runs and traceability sign-off.
 
+Browser jobs use `scripts/ensure-browser-tools.sh` to check the runner first. They refresh the APT index only when a missing tool cannot be installed using the existing lists. Smoke and full runs use the runner's `certutil`. Full runs also need GNU `time`. The feasibility job still checks for local Redis 7 and virtual display tools.
+
+The full matrix retains the container's `redis-cli ping` health check. Before and after the matrix, the host uses the existing `ioredis` client to ping the job's dedicated Redis service and scan `bsp:e2e:*` without deleting keys. A connection error, scan failure or leftover key fails the job. Each scenario still cleans up only its own prefix.
+
 On Ubuntu 24.04 x64, the browser jobs cache npm downloads and still run a clean install. They extract the static FFmpeg binary from a SHA-256-pinned imageio-ffmpeg wheel with `scripts/install-browser-ffmpeg.sh` to avoid downloading the full Ubuntu codec dependency tree. Update the wheel URL, digest and binary path together. Local runs continue to use FFmpeg on `PATH`.
 
 ### Browser stability runs

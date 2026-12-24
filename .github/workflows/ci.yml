@@ -96,9 +96,8 @@ jobs:
       - run: npm ci --prefer-offline
       - name: Prepare isolated Chromium
         run: |
-          sudo apt-get update
+          bash scripts/ensure-browser-tools.sh smoke
           bash scripts/install-browser-ffmpeg.sh
-          sudo apt-get install -y --no-install-recommends libnss3-tools
           node node_modules/playwright-core/cli.js install --no-shell chromium
       - name: Test playback and late join
         id: smoke
