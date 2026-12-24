@@ -140,6 +140,24 @@ npm.cmd --prefix $repo run test:e2e:windows:clock -- $browser
 - 检查三个独立压缩包中的 `metadata.json` 和 `steps.json`。首尾两轮必须退出 0、`ok=true`、`clockVerdict=converged`。中间一轮须为 `wsl-clock-legacy`、`ok=false`、`failureKind=assertion`、`clockVerdict=sustained-overprediction`，且 `clock-evidence`、`checkout-after` 通过，`clock-convergence` 失败。启动、校时、采样、清理或打包故障均不算有效对照。
 - `playback.json` 保存逐端 `pongs`、版本帧、成员端实际补偿时长、双播放器采样及 `observations.windows`。每个滞后窗口都必须有房主更新、成员快照和至少 650 毫秒的连续采样。判定使用同一时钟上的时长、诊断偏移和播放器位置差。负向对照要求每个窗口的补偿时长和成员最小超前量都超过 450 毫秒。
 
+#### Firefox 双端同步
+
+**仅在可信、隔离的 Windows x64 测试环境手动运行。** Firefox 158 的普通 WebDriver 和 BiDi 拒绝导航到 `moz-extension:`。命令需要显式传入 [geckodriver 的浏览器界面权限](https://source.firefox.dev/docs/testing/geckodriver/Flags.html#allow-system-access)。这会授予驱动与 Firefox 父进程相同的系统访问权限。临时配置和回环监听无法隔离该权限。请勿用于日常配置、外部 PR、共享主机或带凭据的任务。默认测试和 Actions 不启动该驱动。
+
+- 按上节准备干净的本地副本、Node.js 和 FFmpeg。使用 `C:\Program Files\Mozilla Firefox\firefox.exe` 和 [geckodriver 0.37.1 win64](https://github.com/mozilla/geckodriver/releases/tag/v0.37.1)。解压到受信工具目录，入口核对可执行文件的 SHA-256。
+- WSL Ubuntu 提供 OpenSSL 和 `libnss3-tools` 的 `/usr/bin/certutil`。若使用其他受信安装位置，设置 `E2E_WSL_CERTUTIL` 为 WSL 内该工具的绝对路径。不要使用 Windows 自带的同名程序。
+
+```powershell
+$env:E2E_GECKODRIVER = 'C:\tools\geckodriver.exe'
+npm.cmd --prefix $repo run test:e2e:windows:firefox -- --allow-system-access
+```
+
+每轮把当前提交的 Firefox 构建打包为临时 XPI，打开两个新配置，检查事件页、随机 UUID 和精确的 Origin 白名单。测试 CA 仅导入这两个配置的 NSS 库。两个回环代理分别处理视频和 API 夹具，BiDi 核验每个目标响应的本轮标记。保留证书校验，禁止公网回退。系统 hosts 和信任库无需修改。
+
+测试使用 `popup.html` 标签页建房和入房，通过视频页的扩展按钮分享，验证 `ws://localhost`、首播前静音与无预热、播放、快进、1.5 倍速、暂停和离房。该路径未验证 Firefox 工具栏弹窗或真实站点。
+
+要求退出 0，且本轮 `.tmp/e2e-artifacts/<runId>/firefox-local.zip` 的 `metadata.json` 记录 `windows-firefox-sync`、`ok=true`、两个不同的扩展 Origin 和 XPI 摘要。核对 `evidence.json` 的 8 项操作及 `playback.json` 的双端采样。诊断仅保存视频区域截图、事件页和驱动事件标签、命令路径模板、控制台类型、服务端事件等脱敏信息。没有 Playwright trace、原始 HAR、请求头、响应正文或完整控制台文本。
+
 ### 浏览器准备
 
 在 Linux 或 WSL 中安装 OpenSSL、NSS 的 `certutil`（Ubuntu 包 `libnss3-tools`）和支持 VP8、Opus 的 FFmpeg。在 `npm ci` 后安装与锁文件匹配的 Chromium。

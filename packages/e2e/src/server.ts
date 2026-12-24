@@ -1,3 +1,4 @@
+import { isBareMozExtensionOrigin } from "../../../server/src/origin.js";
 import { createServer } from "node:http";
 import { certificates, startServer } from "../../../bench/spike/server.mjs";
 import { listen, dispose } from "../../../bench/spike/runtime.mjs";
@@ -52,11 +53,13 @@ export async function prepareServer(
       if (closing || starting) throw Error("Invalid server lifecycle");
       if (
         !origins.length ||
-        !origins.every((origin) =>
-          /^chrome-extension:\/\/[a-p]{32}$/.test(origin),
+        !(
+          origins.every((origin) =>
+            /^chrome-extension:\/\/[a-p]{32}$/.test(origin),
+          ) || origins.every(isBareMozExtensionOrigin)
         )
       )
-        throw Error("Expected Chromium origins");
+        throw Error("Expected exact extension origins");
       const event = (label = "") => {
         if (/^[a-z_]+$/.test(label) && events.length < 500) events.push(label);
       };

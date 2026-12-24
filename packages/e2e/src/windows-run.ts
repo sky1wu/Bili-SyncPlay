@@ -1,3 +1,4 @@
+import { firefoxSync } from "./firefox-sync.js";
 import { windowsClock } from "./windows-clock.js";
 import { smoke } from "./smoke.js";
 import { execute } from "./runner.js";
@@ -15,11 +16,14 @@ async function runLocalBrowser() {
     Object.keys(process.env),
   );
   const { browser, sync, clock } = windowsOptions(process.argv.slice(2));
-  const scenario = clock
-    ? windowsClock(browser, clock === "legacy")
-    : sync
-      ? smoke(`windows-${browser}-sync`)
-      : windowsLoad(browser);
+  const scenario =
+    browser === "firefox"
+      ? firefoxSync
+      : clock
+        ? windowsClock(browser, clock === "legacy")
+        : sync
+          ? smoke(`windows-${browser}-sync`)
+          : windowsLoad(browser);
   let report: Parameters<typeof packWindowsReport> | undefined;
   try {
     await execute([scenario], undefined, {
@@ -37,7 +41,7 @@ try {
 } catch {
   // Playwright errors can contain local paths and process arguments.
   console.error(
-    "Local browser check failed. Check Windows x64, a clean checkout outside CI, FFmpeg for playback, Ubuntu WSL for clock tests and any verified report.",
+    "Local browser check failed. Check Windows x64, a clean checkout outside CI, FFmpeg for playback, Ubuntu WSL for clock or Firefox checks and any verified report.",
   );
   process.exitCode = 1;
 }

@@ -8,6 +8,11 @@ import { readVerified } from "./suite-report.js";
 export type WindowsBrowser = "edge" | "chrome";
 
 export function windowsOptions(args: string[]) {
+  if (args[0] === "firefox") {
+    if (args.length !== 2 || args[1] !== "--allow-system-access")
+      throw Error("Firefox requires explicit system access");
+    return { browser: "firefox", sync: true } as const;
+  }
   if (args[0] === "clock") {
     const [, browser, option] = args;
     if (
@@ -70,7 +75,7 @@ export function requireCleanCheckout(commit: unknown, cwd = workspace) {
 }
 
 export async function packWindowsReport(
-  browser: WindowsBrowser,
+  browser: WindowsBrowser | "firefox",
   dir: string,
   files: string[],
   hashes: Record<string, string>,

@@ -8,7 +8,7 @@ import { verifyRun, type Receipt, type Result } from "./suite-coverage.js";
 
 export type Upload = { name: string; hash: string };
 const diagnostic =
-  /^(?:(?:metadata|steps|console|server|admin|playback|evidence)\.json|summary\.md|[a-z0-9-]+-masked\.png|[a-z0-9-]+-trace\.zip)$/;
+  /^(?:(?:metadata|steps|console|server|admin|playback|evidence|webdriver)\.json|summary\.md|[a-z0-9-]+-masked\.png|[a-z0-9-]+-trace\.zip)$/;
 
 export async function readVerified(
   dir: string,

@@ -28,6 +28,13 @@ export async function players(owner: Page, member: Page) {
     readPlayer(owner),
     readPlayer(member),
   ]);
+  return pairSampler(left, right);
+}
+
+export function pairSampler(
+  left: () => Promise<Player>,
+  right: () => Promise<Player>,
+) {
   return async (): Promise<Pair> => {
     const start = performance.now();
     const [a, b] = await Promise.all([left(), right()]);
