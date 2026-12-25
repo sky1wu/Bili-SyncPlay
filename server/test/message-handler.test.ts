@@ -446,7 +446,7 @@ test("message handler skips room state publish when playback update is ignored",
         throw new Error("unreachable");
       },
       async updatePlaybackForSession() {
-        return { room: { code: "ROOM01" }, ignored: true };
+        return { room: null, ignored: true };
       },
       async updateProfileForSession() {
         throw new Error("unreachable");
@@ -731,8 +731,16 @@ test("message handler records monitored duration metrics for critical room paths
       async shareVideoForSession() {
         return { room: { code: "ROOM01" } };
       },
-      async updatePlaybackForSession() {
-        return { room: { code: "ROOM01" }, ignored: false };
+      async updatePlaybackForSession(_session, _token, playback) {
+        return {
+          room: {
+            code: "ROOM01",
+            joinToken: "test-join-token",
+            version: 2,
+            playback,
+          },
+          ignored: false,
+        };
       },
       async updateProfileForSession() {
         throw new Error("unreachable");

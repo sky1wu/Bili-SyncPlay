@@ -1,5 +1,5 @@
 import type { ErrorCode, RoomCode } from "./common.js";
-import type { RoomMember, RoomState } from "./domain.js";
+import type { PlaybackState, RoomMember, RoomState } from "./domain.js";
 
 export interface RoomCreatedMessage {
   type: "room:created";
@@ -44,10 +44,23 @@ export interface RoomJoinedMessage {
  * arrived snapshot is current).
  */
 export interface RoomStatePayload extends RoomState {
+  /** v7: persisted room revision, scoped to this room lifetime. */
+  roomVersion?: number;
   playbackAgeMs?: number;
   /** v6: monotonic milliseconds since the first playback snapshot sent
    * on this socket. Only differences on the same connection are meaningful. */
   relayElapsedMs?: number;
+}
+
+export interface RoomPlaybackUpdatedMessage {
+  type: "room:playback-updated";
+  payload: Pick<
+    RoomStatePayload,
+    "roomCode" | "playbackAgeMs" | "relayElapsedMs"
+  > & {
+    roomVersion: number;
+    playback: PlaybackState;
+  };
 }
 
 export interface RoomStateMessage {
@@ -133,6 +146,7 @@ export interface ServerAnnouncementMessage {
 export type ServerMessage =
   | RoomCreatedMessage
   | RoomJoinedMessage
+  | RoomPlaybackUpdatedMessage
   | RoomStateMessage
   | RoomMemberJoinedMessage
   | RoomMemberLeftMessage

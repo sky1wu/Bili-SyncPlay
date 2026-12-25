@@ -8,8 +8,8 @@
 
 | 常量                       | 位置                                    | 当前值 | 含义                                              |
 | -------------------------- | --------------------------------------- | ------ | ------------------------------------------------- |
-| `PROTOCOL_VERSION`         | `packages/protocol/src/types/common.ts` | `6`    | 扩展在 `room:create` / `room:join` 中携带的版本号 |
-| `CURRENT_PROTOCOL_VERSION` | `server/src/messages.ts`                | `6`    | 服务端当前使用的版本                              |
+| `PROTOCOL_VERSION`         | `packages/protocol/src/types/common.ts` | `7`    | 扩展在 `room:create` / `room:join` 中携带的版本号 |
+| `CURRENT_PROTOCOL_VERSION` | `server/src/messages.ts`                | `7`    | 服务端当前使用的版本                              |
 | `MIN_PROTOCOL_VERSION`     | `server/src/messages.ts`                | `1`    | 服务端仍接受的最老客户端版本                      |
 
 客户端在 `room:create` / `room:join` 的 payload 中携带 `protocolVersion`；低于 `MIN_PROTOCOL_VERSION` 的客户端会被以 `unsupported_protocol_version` 错误码拒绝。未携带 `protocolVersion` 的旧客户端按 `server/src/messages.ts` 中的兼容策略处理。
@@ -71,20 +71,27 @@
 
 ## 服务端消息（`ServerMessage`）
 
-| 类型                  | Payload                                                                  | 用途                                                                                  |
-| --------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------- |
-| `room:created`        | `{ roomCode, memberId, joinToken, memberToken, serverProtocolVersion? }` | 房间已创建，携带邀请与会话 token                                                      |
-| `room:joined`         | `{ roomCode, memberId, memberToken, serverProtocolVersion? }`            | 加入成功，返回本次会话的 `memberToken`（重连携带仍有效的旧 token 时复用，否则新签发） |
-| `room:state`          | `RoomState & { playbackAgeMs?, relayElapsedMs? }`                        | 房间完整快照（加入后、按请求、共享视频/播放状态变化时）                               |
-| `room:member-joined`  | `{ roomCode, member: RoomMember }`                                       | 成员加入（增量消息，发给 `protocolVersion >= 2` 客户端）                              |
-| `room:member-left`    | `{ roomCode, member: RoomMember }`                                       | 成员离开（增量消息，发给 `protocolVersion >= 2` 客户端）                              |
-| `error`               | `{ code: ErrorCode, message }`                                           | 请求失败                                                                              |
-| `sync:pong`           | `{ clientSendTime, serverReceiveTime, serverSendTime }`                  | 时钟偏移探测响应                                                                      |
-| `server:announcement` | `{ announcement: Announcement \| null }`                                 | 当前生效的运营公告，`null` 表示没有（发给 `protocolVersion >= 5` 客户端）             |
+| 类型                    | Payload                                                                  | 用途                                                                                  |
+| ----------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------- |
+| `room:created`          | `{ roomCode, memberId, joinToken, memberToken, serverProtocolVersion? }` | 房间已创建，携带邀请与会话 token                                                      |
+| `room:joined`           | `{ roomCode, memberId, memberToken, serverProtocolVersion? }`            | 加入成功，返回本次会话的 `memberToken`（重连携带仍有效的旧 token 时复用，否则新签发） |
+| `room:state`            | `RoomState & { roomVersion?, playbackAgeMs?, relayElapsedMs? }`          | 房间完整快照（加入、主动同步、分享、改名、归属变化和旧版回退）                        |
+| `room:playback-updated` | `{ roomCode, roomVersion, playback, playbackAgeMs?, relayElapsedMs? }`   | v7 起的播放增量                                                                       |
+| `room:member-joined`    | `{ roomCode, member: RoomMember }`                                       | 成员加入（增量消息，发给 `protocolVersion >= 2` 客户端）                              |
+| `room:member-left`      | `{ roomCode, member: RoomMember }`                                       | 成员离开（增量消息，发给 `protocolVersion >= 2` 客户端）                              |
+| `error`                 | `{ code: ErrorCode, message }`                                           | 请求失败                                                                              |
+| `sync:pong`             | `{ clientSendTime, serverReceiveTime, serverSendTime }`                  | 时钟偏移探测响应                                                                      |
+| `server:announcement`   | `{ announcement: Announcement \| null }`                                 | 当前生效的运营公告，`null` 表示没有（发给 `protocolVersion >= 5` 客户端）             |
 
 ### 成员增量消息
 
 成员变更按协议版本分流（`server/src/room-event-consumer.ts` 中 `MEMBER_DELTA_PROTOCOL_VERSION = 2`）：`protocolVersion >= 2` 的客户端收到 `room:member-joined` / `room:member-left` 增量，必须据此维护成员列表——成员变更不会重新广播 `room:state`；旧客户端（v1 或未携带版本号）则收到完整 `room:state`。
+
+### 播放增量（v7）
+
+已接受的播放更新通过原有 `room_state_updated` 总线事件携带可选快照。旧节点忽略快照，新节点收到无快照事件时也按原路径读取全量状态，因此可滚动升级服务端，再发布扩展。新节点仅向同一房间实例的 v7+ 连接直发增量。有本地 v1～v6 或未声明版本的接收者时，每节点每事件共用一次全量查询。入房、`sync:request`、分享、改名和共享归属重算继续发送全量状态。
+
+`roomVersion` 是本房间实例持久化的非负整数版本。v7 客户端忽略旧版本和相同版本的重复增量，仍接受同版本全量状态以更新成员与共享归属。仅在当前房间已完成初始化且归一化视频 URL 相同时替换播放快照。缺少基线、等待初始化、URL 不符、版本跳跃或全量状态落后时请求 `sync:request`。持续收到增量且距上次全量已满 60 秒时也校准一次，以修复漏收的成员变化。补拉间隔至少 3 秒。限频期间的请求合并为一次延后补拉，直到收到不低于已见最高版本的全量状态或会话重置才取消。空闲时不轮询。两个计时字段在全量和增量中共用同一连接时间线，仅在发送时计算，在存储前剥离。
 
 ### 播放快照年龄
 
@@ -99,7 +106,7 @@
 
 ### 连接内的发送间隔（v6）
 
-服务端仅向声明 `protocolVersion >= 6` 的连接发送 `relayElapsedMs`。这是自本连接首次发送含播放快照的 `room:state` 以来经过的单调毫秒数，首条为 0。接收端在同一连接和房间内比较两次读数，扣除各自的快照年龄，再与视频推进时长及本地到达间隔核对。服务端校时不会改变单调间隔。两个下发字段都在进入房间存储之前剥离。
+服务端仅向声明 `protocolVersion >= 6` 的连接发送 `relayElapsedMs`。这是自本连接首次发送含播放快照的全量或增量消息 以来经过的单调毫秒数，首条为 0。接收端在同一连接和房间内比较两次读数，扣除各自的快照年龄，再与视频推进时长及本地到达间隔核对。服务端校时不会改变单调间隔。两个下发字段都在进入房间存储之前剥离。
 
 这是兼容性新增字段，最低版本仍为 1。建议先升级服务端。新版扩展连接旧服务端时会使用相邻 `serverTime` 的差值，若校时与延迟同时发生，估计可能失效。旧版扩展继续收到原格式。
 

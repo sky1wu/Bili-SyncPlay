@@ -480,7 +480,11 @@ export function attachPlaybackLatencyObservers(
       };
 
       const seq = message.payload?.playback?.seq;
-      if (message.type === "room:state" && typeof seq === "number") {
+      if (
+        (message.type === "room:state" ||
+          message.type === "room:playback-updated") &&
+        typeof seq === "number"
+      ) {
         onPlayback(watcherIndex, seq, Date.now());
       }
     };

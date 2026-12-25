@@ -22,7 +22,7 @@ import {
 import { createPendingResyncQueue } from "./pending-resync-queue.js";
 import { RoomServiceError, type LeaveRoomReason } from "./room-service.js";
 import { withPlaybackAge } from "./room-state-age.js";
-import type { RoomEventBusMessage } from "./room-event-bus.js";
+import { roomDeliveryId, type RoomEventBusMessage } from "./room-event-bus.js";
 import { hasAttachedSocket } from "./types.js";
 import type { LogEvent, SendError, SendMessage, Session } from "./types.js";
 
@@ -96,7 +96,13 @@ export function createMessageHandler(options: {
         ClientMessage,
         { type: "playback:update" }
       >["payload"]["playback"],
-    ) => Promise<{ room: { code: string } | null; ignored: boolean }>;
+    ) => Promise<{
+      room: Pick<
+        import("./types.js").PersistedRoom,
+        "code" | "joinToken" | "playback" | "version"
+      > | null;
+      ignored: boolean;
+    }>;
     updateProfileForSession: (
       session: Session,
       memberToken: string,
@@ -652,8 +658,8 @@ export function createMessageHandler(options: {
    * channel, so their order survives.
    *
    * Retried, unlike every other publish in this file, because it is the only
-   * ONE-SHOT one. The rest are re-sent by the next `video:share` /
-   * `playback:update` / `profile:update`, so dropping one costs a moment. This
+   * ONE-SHOT one. Active rooms recover through repeated playback and
+   * full refreshes driven by incoming deltas. This
    * one goes out precisely because the room has stopped advancing, so nothing
    * follows it to correct it, and an idle room never sends `sync:request`
    * either — the user has to reload the page (#242).
@@ -1250,6 +1256,13 @@ export function createMessageHandler(options: {
                 {
                   type: "room_state_updated",
                   roomCode: result.room.code,
+                  snapshot: result.room.playback
+                    ? {
+                        deliveryId: roomDeliveryId(result.room.joinToken),
+                        roomVersion: result.room.version,
+                        playback: result.room.playback,
+                      }
+                    : undefined,
                 },
                 {
                   reason: "playback_update_broadcast_failed",

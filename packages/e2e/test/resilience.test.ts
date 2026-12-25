@@ -53,6 +53,9 @@ const write: Packet = {
 };
 test("accepted updates require a matching sender and sequence in the current window", () => {
   assert.equal(traffic([write], [frame], 1000).length, 1);
+  const delta = { ...frame, type: "room:playback-updated" };
+  assert.equal(traffic([write], [delta], 1000).length, 1);
+  assert.ok(delayed(delta, 1500));
   for (const change of [
     { actor: "b" },
     { seq: 0 },

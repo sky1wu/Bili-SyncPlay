@@ -39,7 +39,11 @@ export function createDiagnosticsController(args: {
     type: string,
     now = Date.now(),
   ): boolean {
-    if (type !== "playback:update" && type !== "room:state") {
+    if (
+      type !== "playback:update" &&
+      type !== "room:state" &&
+      type !== "room:playback-updated"
+    ) {
       return true;
     }
 

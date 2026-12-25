@@ -167,6 +167,7 @@ test("roomStateOf serializes persisted room state with active members", () => {
 
   assert.deepEqual(roomStateOf(persistedRoom, activeRoom), {
     roomCode: "ROOM01",
+    roomVersion: persistedRoom.version,
     sharedVideo: persistedRoom.sharedVideo,
     playback: persistedRoom.playback,
     members: [{ id: "member-1", name: "Alice" }],

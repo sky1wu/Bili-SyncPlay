@@ -6,7 +6,10 @@ import {
 } from "./types.js";
 import type { RoomEventBus, RoomEventBusMessage } from "./room-event-bus.js";
 import type { ServerMessage } from "@bili-syncplay/protocol";
-import { withPlaybackAge } from "./room-state-age.js";
+import {
+  PLAYBACK_DELTA_PROTOCOL_VERSION,
+  withPlaybackAge,
+} from "./room-state-age.js";
 
 const MEMBER_DELTA_PROTOCOL_VERSION = 2;
 type MemberDeltaMessage = Extract<
@@ -140,9 +143,34 @@ export async function createRoomEventConsumer(options: {
       // one room-store read per node — O(nodes x message rate) of pure waste,
       // and a full network round trip each once a node is not co-located with
       // Redis. The member-delta branch above already defers its read lazily.
-      const recipients = localSessions.filter((session) =>
-        isRoomEventRecipient(session, message.roomCode),
-      );
+      // Deliver committed snapshots before starting any shared fallback read.
+      // A slow/failed legacy lookup must not stall v7 recipients.
+      const snapshot =
+        message.type === "room_state_updated" ? message.snapshot : undefined;
+      const recipients: AttachedSession[] = [];
+      for (const session of localSessions) {
+        if (!isRoomEventRecipient(session, message.roomCode)) continue;
+        if (
+          !snapshot ||
+          (session.protocolVersion ?? 1) < PLAYBACK_DELTA_PROTOCOL_VERSION
+        ) {
+          recipients.push(session);
+          continue;
+        }
+        if (session.deliveryId !== snapshot.deliveryId) continue;
+        options.send(session.socket, {
+          type: "room:playback-updated",
+          payload: withPlaybackAge(
+            {
+              roomCode: message.roomCode,
+              roomVersion: snapshot.roomVersion,
+              playback: snapshot.playback,
+            },
+            now(),
+            session,
+          ),
+        });
+      }
 
       if (recipients.length > 0) {
         const state =

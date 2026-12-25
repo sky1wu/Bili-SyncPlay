@@ -121,8 +121,12 @@ test("cross-node room broadcasts sync join, shared video, playback updates, and 
       }),
     );
 
-    const ownerPlaybackState = await ownerCollector.next("room:state");
-    const joinerPlaybackState = await joinerCollector.next("room:state");
+    const ownerPlaybackState = await ownerCollector.next(
+      "room:playback-updated",
+    );
+    const joinerPlaybackState = await joinerCollector.next(
+      "room:playback-updated",
+    );
     assert.equal(
       (
         ownerPlaybackState.payload as {

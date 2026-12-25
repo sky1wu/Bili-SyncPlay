@@ -20,7 +20,7 @@
   手里这份快照已经陈旧了多久（服务端的 `withPlaybackAge`，接收端的 `resolvePlaybackAnchorAtMs`）。
   age 只在它被发出的那一刻为真，所以一旦存下来它就退化回时刻——这正是它挂在 `room:state` 载荷上、
   而不是挂在 `PlaybackState` 上的原因：后者是服务端持久化、客户端又回传的那个结构。
-  每一处 `room:state` 发送点都必须打上它（共四处：bootstrap、`sync:request`、以及 `room-event-consumer` 里的两处），
+  每一处 `room:state` 和 v7 `room:playback-updated` 发送点都必须打上它，
   扩展端则在状态进入存储或被 member-delta 重新包装之前把它剥掉。
 
 - **播放快照的到达时刻，必须记录在快照可被观测之前。** 一旦它写进 `roomSessionState.roomState`，
@@ -290,8 +290,8 @@
 
 ## 一次性广播需要重试轨迹，重复发送的则不需要
 
-几乎每一条 `room_state_updated` 都会被下一次 `video:share` / `playback:update` / `profile:update` 重发，
-所以丢一条只值一瞬。有两条是一次性的，一旦总线拒收，它们就永久丢掉这个房间（#242）：
+下一次播放更新可修复漏收的播放状态。v7 客户端收到增量时会在版本跳跃时补拉全量，也会定期校准遗漏的成员变化。
+空闲房间仍需保证两类一次性事件可靠送达（#242）。
 
 - **共享归属 resync**（`publishSharedOwnerResync`）之所以触发，恰恰是因为房间已经停止推进，
   所以它后面什么都不会跟着来，而空闲的房间也不会发 `sync:request`——只有刷新页面才能恢复。

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { until } from "../../../bench/spike/runtime.mjs";
 import { other, video, type Side, type Lab, type Check } from "./lab.js";
-import type { Packet } from "./link.js";
+import { isPlaybackFrame, type Packet } from "./link.js";
 import { stableWindow, timing, type Expected } from "./oracles.js";
 
 export const controls = [
@@ -67,7 +67,7 @@ export function traffic(
       !f.up &&
       f.at >= start &&
       f.sent > 0 &&
-      f.type === "room:state" &&
+      isPlaybackFrame(f) &&
       writes.some((w) => w.actor && f.actor === w.actor && w.seq === f.seq),
   );
   assert.ok(
@@ -112,7 +112,7 @@ export async function drive(
   };
   const resultFrame = (f: Packet) =>
     !f.up &&
-    f.type === "room:state" &&
+    isPlaybackFrame(f) &&
     f.at >= start &&
     f.sent > 0 &&
     f.rate === rate &&

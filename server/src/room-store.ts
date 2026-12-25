@@ -455,6 +455,7 @@ export function roomStateFromSessions(
 
   return {
     roomCode: room.code,
+    roomVersion: room.version,
     sharedVideo: withResolvedSharedOwner(room.sharedVideo, members, candidates),
     playback: room.playback,
     members: Array.from(members.values()),

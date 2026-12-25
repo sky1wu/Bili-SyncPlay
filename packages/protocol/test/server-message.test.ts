@@ -720,3 +720,35 @@ test("accepts announcements at the exact length bounds", () => {
     true,
   );
 });
+
+test("v7 playback deltas require a valid snapshot, revision and nonnegative delivery durations", () => {
+  const playback = {
+    url: "https://www.bilibili.com/video/BV1xx411c7mD",
+    currentTime: 1,
+    playState: "playing",
+    playbackRate: 1,
+    updatedAt: 1,
+    serverTime: 1,
+    actorId: "member-1",
+    seq: 2,
+  };
+  const valid = (fields: Record<string, unknown>) =>
+    isServerMessage({
+      type: "room:playback-updated",
+      payload: { roomCode: "ABC123", roomVersion: 3, playback, ...fields },
+    });
+  assert.ok(valid({}));
+  assert.ok(valid({ playbackAgeMs: 0, relayElapsedMs: 10 }));
+  for (const fields of [
+    { playback: null },
+    { playback: { ...playback, url: "bad" } },
+    { playback: { ...playback, seq: NaN } },
+    { roomCode: "?" },
+    { roomVersion: undefined },
+    { roomVersion: 1.5 },
+    { roomVersion: -1 },
+    { playbackAgeMs: -1 },
+    { relayElapsedMs: Infinity },
+  ])
+    assert.equal(valid(fields), false);
+});

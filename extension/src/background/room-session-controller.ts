@@ -30,6 +30,9 @@ type PendingMemberDelta = {
   member: RoomMember;
 };
 
+// Driven by incoming playback, so idle rooms never poll.
+const FULL_REFRESH_INTERVAL_MS = 60_000;
+const REFRESH_RETRY_MS = 3_000;
 const DEFAULT_BOOTSTRAP_ROOM_STATE_TIMEOUT_MS = 5_000;
 
 export interface RoomSessionController {
@@ -104,6 +107,45 @@ export function createRoomSessionController(args: {
   const bootstrapRoomStateTimeoutMs =
     args.bootstrapRoomStateTimeoutMs ?? DEFAULT_BOOTSTRAP_ROOM_STATE_TIMEOUT_MS;
   const monotonicNow = () => args.getMonotonicNow?.() ?? performance.now();
+
+  // Highest revision observed in this session, including deltas that cannot
+  // yet be applied. A full read can be overtaken while loading membership.
+  let roomVersion: number | undefined;
+  let lastFullAt = 0;
+  let lastRefreshAt = -Infinity;
+
+  let refreshTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+
+  function cancelQueuedRefresh(): void {
+    if (refreshTimer !== null) globalThis.clearTimeout(refreshTimer);
+    refreshTimer = null;
+  }
+
+  function requestFullState(now: number): void {
+    const { memberToken, roomCode } = args.roomSessionState;
+    if (!memberToken || !roomCode) return;
+    const remaining = lastRefreshAt + REFRESH_RETRY_MS - now;
+    if (remaining > 0) {
+      // A pause may be the last frame. Coalesce requests at the trailing
+      // edge too, without depending on another heartbeat to wake us up.
+      if (refreshTimer !== null) return;
+      const { socketGeneration } = args.connectionState;
+      refreshTimer = globalThis.setTimeout(() => {
+        refreshTimer = null;
+        if (
+          args.connectionState.connected &&
+          args.connectionState.socketGeneration === socketGeneration &&
+          args.roomSessionState.roomCode === roomCode &&
+          args.roomSessionState.memberToken === memberToken
+        )
+          requestFullState(monotonicNow());
+      }, Math.ceil(remaining));
+      return;
+    }
+    cancelQueuedRefresh();
+    lastRefreshAt = now;
+    args.sendToServer({ type: "sync:request", payload: { memberToken } });
+  }
 
   function clearPendingMemberDeltas(): void {
     pendingMemberDeltas = [];
@@ -191,7 +233,13 @@ export function createRoomSessionController(args: {
     );
   }
 
-  function stopWaitingForBootstrapRoomState(): void {
+  function stopWaitingForBootstrapRoomState(resetBaseline = true): void {
+    cancelQueuedRefresh();
+    if (resetBaseline) {
+      roomVersion = undefined;
+      lastFullAt = 0;
+      lastRefreshAt = -Infinity;
+    }
     waitingForBootstrapRoomState = false;
     args.roomSessionState.awaitingFreshRoomState = false;
     bootstrapRoomStateGeneration += 1;
@@ -396,12 +444,63 @@ export function createRoomSessionController(args: {
         args.flushPendingShare();
         args.notifyAll();
         return;
+      case "room:playback-updated":
       case "room:state": {
-        // Both durations belong to this delivery, never to the stored room or
-        // a member delta. Remove the same server age from both observations.
-        const { playbackAgeMs, relayElapsedMs, ...state } = message.payload;
+        const {
+          playbackAgeMs,
+          relayElapsedMs,
+          roomVersion: version,
+        } = message.payload;
+        let state: RoomState;
+        const current = args.roomSessionState.roomState;
+        if (message.type === "room:playback-updated") {
+          const { roomCode, playback, roomVersion: revision } = message.payload;
+          if (roomCode !== args.roomSessionState.roomCode) return;
+          if (roomVersion !== undefined && revision <= roomVersion) return;
+          const sharedUrl = args.normalizeUrl(current?.sharedVideo?.url);
+          if (
+            !current ||
+            current.roomCode !== roomCode ||
+            args.roomSessionState.awaitingFreshRoomState ||
+            isAwaitingRoomBootstrapFor(roomCode) ||
+            !sharedUrl ||
+            sharedUrl !== args.normalizeUrl(playback.url)
+          ) {
+            roomVersion = revision;
+            requestFullState(receivedAtMs);
+            return;
+          }
+          // A dropped share of the same URL or a profile update is invisible
+          // in a playback frame. Refresh on gaps and periodically for roster loss.
+          if (
+            (roomVersion !== undefined && revision > roomVersion + 1) ||
+            receivedAtMs - lastFullAt >= FULL_REFRESH_INTERVAL_MS
+          ) {
+            requestFullState(receivedAtMs);
+          }
+          state = { ...current, playback };
+        } else {
+          const { roomCode, sharedVideo, members, playback } = message.payload;
+          // A full read can finish after a newer delta. Equal revisions still
+          // carry authoritative membership and share ownership.
+          if (
+            args.roomSessionState.roomCode === roomCode &&
+            version !== undefined &&
+            roomVersion !== undefined &&
+            version < roomVersion
+          ) {
+            requestFullState(receivedAtMs);
+            return;
+          }
+          state = { roomCode, sharedVideo, members, playback };
+        }
         await handleRoomStateMessage(
           state,
+          {
+            version,
+            receivedAtMs,
+            delta: message.type === "room:playback-updated",
+          },
           resolvePlaybackAnchorAtMs(receivedAtMs, playbackAgeMs),
           relayElapsedMs === undefined
             ? undefined
@@ -546,6 +645,11 @@ export function createRoomSessionController(args: {
 
   async function handleRoomStateMessage(
     nextState: RoomState,
+    delivery: {
+      version: number | undefined;
+      receivedAtMs: number;
+      delta: boolean;
+    },
     playbackAnchorAtMs: number,
     relayAnchorMs: number | undefined,
   ): Promise<void> {
@@ -579,8 +683,14 @@ export function createRoomSessionController(args: {
       args.shareState.pendingShareToast = createPendingShareToast(nextState);
     }
 
-    const resolvedState = consumePendingMemberDeltas(nextState);
-    stopWaitingForBootstrapRoomState();
+    const resolvedState = delivery.delta
+      ? nextState
+      : consumePendingMemberDeltas(nextState);
+    if (!delivery.delta) {
+      stopWaitingForBootstrapRoomState(false);
+      lastFullAt = delivery.receivedAtMs;
+    }
+    roomVersion = delivery.version;
     // Anchored before the state becomes observable and before anything awaits:
     // from here a rehydrating content script can read it and a member delta can
     // rewrap it, and whichever of those compensates first must find the arrival
@@ -595,7 +705,7 @@ export function createRoomSessionController(args: {
     args.roomSessionState.roomCode = resolvedState.roomCode;
     args.connectionState.lastError = null;
 
-    if (decision.confirmedPendingLocalShare) {
+    if (!delivery.delta && decision.confirmedPendingLocalShare) {
       args.log(
         "background",
         `Confirmed shared video switch to ${args.shareState.pendingLocalShareUrl}`,
@@ -604,7 +714,17 @@ export function createRoomSessionController(args: {
     }
 
     await args.persistState();
-    await args.ensureSharedVideoOpen(args.roomSessionState.roomState);
+    // A member delta can rewrap this share while persistence waits. It
+    // delivers playback itself but does not open the shared tab.
+    const current = args.roomSessionState.roomState;
+    if (
+      !current ||
+      current.roomCode !== resolvedState.roomCode ||
+      current.sharedVideo !== resolvedState.sharedVideo ||
+      current.playback !== resolvedState.playback
+    )
+      return;
+    await args.ensureSharedVideoOpen(current);
 
     // Handlers are started with `void handleServerMessage(...)` per socket message
     // and do not serialize, so a later state can take over while this one is
@@ -640,7 +760,7 @@ export function createRoomSessionController(args: {
       payload: compensatedRoomState,
       shareToast: getPendingShareToastFor(nextState),
     });
-    args.notifyAll();
+    if (args.roomSessionState.roomState === resolvedState) args.notifyAll();
   }
 
   function createPendingShareToast(

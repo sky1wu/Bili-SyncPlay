@@ -12,7 +12,11 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import test from "node:test";
 import { WebSocket, type RawData } from "ws";
-import { isRoomStatePayload, PROTOCOL_VERSION } from "@bili-syncplay/protocol";
+import {
+  isRoomPlaybackPayload,
+  isRoomStatePayload,
+  PROTOCOL_VERSION,
+} from "@bili-syncplay/protocol";
 import { CURRENT_PROTOCOL_VERSION } from "../src/messages.js";
 import {
   createSyncServer,
@@ -105,12 +109,19 @@ async function closeSocket(socket: WebSocket) {
 }
 
 function checkRelayTime(message: Record<string, unknown>, version: number) {
-  assert.ok(isRoomStatePayload(message.payload));
+  if (message.type === "room:playback-updated") {
+    assert.ok(isRoomPlaybackPayload(message.payload));
+    assert.ok(!("members" in message.payload));
+  } else {
+    assert.ok(isRoomStatePayload(message.payload));
+    assert.equal("roomVersion" in message.payload, version >= 7);
+  }
   assert.equal("relayElapsedMs" in message.payload, version >= 6);
 }
 
 for (const [ownerVersion, joinerVersion] of [
   [PROTOCOL_VERSION, PROTOCOL_VERSION],
+  [6, PROTOCOL_VERSION],
   [5, PROTOCOL_VERSION],
   [PROTOCOL_VERSION, 5],
 ]) {
@@ -257,9 +268,15 @@ async function runSmoke(ownerVersion: number, joinerVersion: number) {
       }),
     );
 
-    // Both owner and joiner receive a room:state broadcast for the playback update
-    checkRelayTime(await ownerMsg.next("room:state"), ownerVersion);
-    const joinerPlaybackState = await joinerMsg.next("room:state");
+    const playbackType = (version: number) =>
+      version >= 7 ? "room:playback-updated" : "room:state";
+    checkRelayTime(
+      await ownerMsg.next(playbackType(ownerVersion)),
+      ownerVersion,
+    );
+    const joinerPlaybackState = await joinerMsg.next(
+      playbackType(joinerVersion),
+    );
     checkRelayTime(joinerPlaybackState, joinerVersion);
     assert.equal(
       (

@@ -1,11 +1,17 @@
-import type { RoomState, RoomStatePayload } from "@bili-syncplay/protocol";
+import type {
+  RoomPlaybackUpdatedMessage,
+  RoomStatePayload,
+} from "@bili-syncplay/protocol";
 
+export const PLAYBACK_DELTA_PROTOCOL_VERSION = 7;
+type Recipient = { socket: object | null; protocolVersion?: number };
+type PlaybackDelta = RoomPlaybackUpdatedMessage["payload"];
 const RELAY_ELAPSED_PROTOCOL_VERSION = 6;
 // Per recipient, never room data. A replacement socket starts a new timeline.
 const firstPlaybackSend = new WeakMap<object, number>();
 
 /**
- * Stamp a `room:state` payload with how stale its playback snapshot is.
+ * Stamp a full or incremental room payload with how stale its playback snapshot is.
  *
  * Both operands are the server's own clock — `playback.serverTime` was written
  * by `now()` when the update was accepted — so this subtraction stays inside
@@ -33,15 +39,35 @@ const firstPlaybackSend = new WeakMap<object, number>();
  * to this function.
  */
 export function withPlaybackAge(
-  state: RoomState,
+  state: PlaybackDelta,
   sentAtMs: number,
-  recipient: { socket: object | null; protocolVersion?: number },
+  recipient: Recipient,
+  monotonicMs?: number,
+): PlaybackDelta;
+export function withPlaybackAge(
+  state: RoomStatePayload,
+  sentAtMs: number,
+  recipient: Recipient,
+  monotonicMs?: number,
+): RoomStatePayload;
+export function withPlaybackAge(
+  state: RoomStatePayload | PlaybackDelta,
+  sentAtMs: number,
+  recipient: Recipient,
   monotonicMs = performance.now(),
-): RoomStatePayload {
+): RoomStatePayload | PlaybackDelta {
+  if (
+    "members" in state &&
+    state.roomVersion !== undefined &&
+    (recipient.protocolVersion ?? 1) < PLAYBACK_DELTA_PROTOCOL_VERSION
+  ) {
+    const { roomVersion: _version, ...legacy } = state;
+    state = legacy;
+  }
   if (!state.playback) {
     return state;
   }
-  const payload: RoomStatePayload = {
+  const payload: RoomStatePayload | PlaybackDelta = {
     ...state,
     playbackAgeMs: Math.max(0, sentAtMs - state.playback.serverTime),
   };
