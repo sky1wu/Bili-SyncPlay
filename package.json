@@ -45,6 +45,8 @@
     "test:e2e:browser:resilience": "npm run resilience -w @bili-syncplay/e2e --",
     "pretest:e2e:browser:pages": "npm run build -w @bili-syncplay/protocol",
     "test:e2e:browser:pages": "npm run pages -w @bili-syncplay/e2e --",
+    "pretest:e2e:browser:model": "npm run build -w @bili-syncplay/protocol",
+    "test:e2e:browser:model": "tsx packages/e2e/src/model-run.ts",
     "pretest:e2e:browser:smoke": "npm run build -w @bili-syncplay/protocol",
     "test:e2e:browser:smoke": "npm run smoke -w @bili-syncplay/e2e --",
     "test:server:redis": "npm run --ignore-scripts test:redis -w @bili-syncplay/server",

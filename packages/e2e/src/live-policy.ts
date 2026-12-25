@@ -136,23 +136,6 @@ export function navigationBlock(
   return visible ?? fallback ?? route;
 }
 
-export function seekAdvanced(
-  start: number,
-  rate: number,
-  elapsedMs: number,
-  player: number,
-  server: number,
-) {
-  const minimum = start + 2.5 + (elapsedMs / 1000) * rate;
-  return (
-    Number.isFinite(minimum) &&
-    elapsedMs >= 0 &&
-    rate > 0 &&
-    player >= minimum &&
-    server >= minimum
-  );
-}
-
 export function expectedVideo(
   target: PublicPage,
   active?: { bvid?: string; cid?: string },

@@ -48,6 +48,7 @@ export interface Expected {
   playing: boolean;
   rate: number;
   minimum?: number;
+  seekFrom?: Pair;
   url: string;
   late?: Frame;
 }
@@ -112,8 +113,41 @@ export function latePosition(frame: Frame, now: number) {
   );
 }
 
+export function seekAdvanced(
+  start: number,
+  rate: number,
+  elapsedMs: number,
+  player: number,
+  peerOrServer: number,
+  jump = 2.5,
+) {
+  const minimum = start + jump + (elapsedMs / 1000) * rate;
+  return (
+    Number.isFinite(minimum) &&
+    elapsedMs >= 0 &&
+    rate > 0 &&
+    player >= minimum &&
+    peerOrServer >= minimum
+  );
+}
+
 export function accepted(p: Pair, target: Expected) {
   const { owner: a, member: b } = p;
+  // Both samples use the driver's monotonic clock, including time spent
+  // waiting for the click. Each fixture seek adds five seconds.
+  const prior = target.seekFrom;
+  if (
+    prior &&
+    !seekAdvanced(
+      prior.owner.time,
+      target.rate,
+      p.at - prior.at,
+      a.time,
+      b.time,
+      4,
+    )
+  )
+    return false;
   const tolerance = target.playing ? timing.playing : timing.paused;
   if (
     p.duration > timing.maxSkew ||

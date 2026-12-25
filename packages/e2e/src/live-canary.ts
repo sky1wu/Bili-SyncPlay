@@ -9,11 +9,10 @@ import {
   Blocked,
   liveResult,
   RegressionError,
-  seekAdvanced,
   verifyIdentity,
   type PublicPage,
 } from "./live-policy.js";
-import { timing } from "./oracles.js";
+import { timing, seekAdvanced } from "./oracles.js";
 import type { Scenario } from "./runner.js";
 import { prepareServer } from "./server.js";
 import { launchPublicChrome, localWindows } from "./windows-browser.js";
