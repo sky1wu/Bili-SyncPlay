@@ -166,6 +166,8 @@ serverMessageController = createServerMessageController({
   log: serverLog,
   shouldLogIncomingMessage: (messageType) =>
     diagnosticsController.shouldLogIncomingMessage(messageType),
+  consumePlayback: (playback) =>
+    outgoingMessageController?.consumePlayback(playback),
   consumeRoomState: (roomState) => {
     outgoingMessageController?.consumeRoomState(roomState);
   },

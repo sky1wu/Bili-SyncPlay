@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { ServerMessage } from "@bili-syncplay/protocol";
 import { createInMemoryRoomEventBus } from "../src/room-event-bus.js";
 import { createRoomEventConsumer } from "../src/room-event-consumer.js";
 import type { AttachedSession, Session } from "../src/types.js";
@@ -724,4 +725,86 @@ test("legacy member-delta room state reports how stale its playback snapshot is"
   }
 
   assert.deepEqual(ages, [2_100]);
+});
+
+test("v7 playback bypasses room reads even when a legacy read fails or peers leave", async () => {
+  const bus = createInMemoryRoomEventBus();
+  const modern = createSession("member-a", "ROOM01", 7);
+  const older = Array.from({ length: 6 }, (_, i) =>
+    createSession("legacy-" + i, "ROOM01", i + 1),
+  );
+  const sent: ServerMessage[] = [];
+  let sessions = [modern];
+  let reads = 0;
+  let fail = false;
+  const consumer = await createRoomEventConsumer({
+    roomEventBus: bus,
+    now: () => 8200,
+    listLocalSessionsByRoom: () => sessions,
+    async getRoomStateByCode(roomCode) {
+      reads++;
+      if (fail) throw new Error("offline");
+      older[0].roomCode = null;
+      return {
+        roomCode,
+        roomVersion: 9,
+        sharedVideo: null,
+        members: [],
+        playback: PLAYING_SNAPSHOT,
+      };
+    },
+    send(_socket, message) {
+      sent.push(message);
+    },
+  });
+  const snapshot = {
+    deliveryId: "a".repeat(64),
+    roomVersion: 9,
+    playback: PLAYING_SNAPSHOT,
+  };
+  const event = {
+    type: "room_state_updated" as const,
+    roomCode: "ROOM01",
+    emittedAt: 8100,
+    sourceInstanceId: "b",
+    snapshot,
+  };
+  modern.deliveryId = snapshot.deliveryId;
+  try {
+    await bus.publish(event);
+    assert.equal(reads, 0);
+    assert.deepEqual(sent.splice(0), [
+      {
+        type: "room:playback-updated",
+        payload: {
+          roomCode: "ROOM01",
+          roomVersion: 9,
+          playback: PLAYING_SNAPSHOT,
+          playbackAgeMs: 200,
+          relayElapsedMs: 0,
+        },
+      },
+    ]);
+    sessions = [...older, modern];
+    await bus.publish(event);
+    assert.equal(reads, 1);
+    assert.deepEqual(
+      sent.map((m) => m.type),
+      ["room:playback-updated", ...Array(5).fill("room:state")],
+    );
+    for (const m of sent.slice(1)) assert.ok(!("roomVersion" in m.payload));
+    sent.length = 0;
+    fail = true;
+    await bus.publish(event);
+    assert.deepEqual(
+      sent.splice(0).map((m) => m.type),
+      ["room:playback-updated"],
+    );
+    sessions = [modern];
+    modern.deliveryId = "b".repeat(64);
+    await bus.publish(event);
+    assert.equal(sent.length, 0);
+  } finally {
+    await consumer.close();
+  }
 });

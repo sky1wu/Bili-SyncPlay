@@ -38,6 +38,8 @@ export type SessionBase = {
   displayName: string;
   memberToken: string | null;
   protocolVersion?: number;
+  /** Local delivery guard against delayed snapshots after room code reuse. */
+  deliveryId?: string;
   joinedAt: number | null;
   invalidMessageCount: number;
   rateLimitState: SessionRateLimitState;
@@ -237,4 +239,4 @@ export type UpgradeDecision =
 
 export type UpgradeRequest = IncomingMessage;
 
-export type RoomStoreRoomState = RoomState;
+export type RoomStoreRoomState = RoomState & { roomVersion?: number };

@@ -1,3 +1,4 @@
+import { roomDeliveryId } from "./room-event-bus.js";
 import { randomUUID } from "node:crypto";
 import type { ActiveRoomRegistry } from "./active-room-registry.js";
 import type { MetricsCollector } from "./admin/metrics.js";
@@ -246,6 +247,7 @@ type JoinAdmissionLockGuard = {
 };
 
 type JoinedSessionSnapshot = {
+  deliveryId?: string;
   roomCode: string;
   memberId: string;
   memberToken: string;
@@ -569,6 +571,7 @@ export function createRoomService(options: {
 
   function clearSessionRoom(session: Session): void {
     session.roomCode = null;
+    delete session.deliveryId;
     session.memberId = null;
     session.memberToken = null;
     session.joinedAt = null;
@@ -583,6 +586,7 @@ export function createRoomService(options: {
 
     return {
       roomCode: session.roomCode,
+      deliveryId: session.deliveryId,
       memberId: session.memberId,
       memberToken: session.memberToken,
       joinedAt: session.joinedAt,
@@ -594,6 +598,7 @@ export function createRoomService(options: {
     snapshot: JoinedSessionSnapshot,
   ): void {
     session.roomCode = snapshot.roomCode;
+    session.deliveryId = snapshot.deliveryId;
     session.memberId = snapshot.memberId;
     session.memberToken = snapshot.memberToken;
     session.joinedAt = snapshot.joinedAt;
@@ -1673,6 +1678,7 @@ export function createRoomService(options: {
   }
 
   function applyJoinedSessionState(args: {
+    deliveryId: string;
     session: Session;
     roomCode: string;
     joinedAt: number;
@@ -1680,6 +1686,7 @@ export function createRoomService(options: {
   }): void {
     args.session.memberId = args.joinIdentity.memberId;
     args.session.roomCode = args.roomCode;
+    args.session.deliveryId = args.deliveryId;
     args.session.memberToken = args.joinIdentity.memberToken;
     args.session.joinedAt = args.joinedAt;
   }
@@ -2345,6 +2352,7 @@ export function createRoomService(options: {
       session.memberId = session.id;
       runtimeStore.addMember(room.code, session.memberId, session, memberToken);
       session.roomCode = room.code;
+      session.deliveryId = roomDeliveryId(room.joinToken);
       session.memberToken = memberToken;
       session.joinedAt = createdAt;
 
@@ -2417,6 +2425,7 @@ export function createRoomService(options: {
           applyJoinedSessionState({
             session,
             roomCode: joinedRoom.code,
+            deliveryId: roomDeliveryId(joinedRoom.joinToken),
             joinedAt: now(),
             joinIdentity,
           });
