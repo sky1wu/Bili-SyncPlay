@@ -6,11 +6,11 @@ export const publicTargets = {
   video: { kind: "video", url: "https://www.bilibili.com/video/BV1KaRFYWESZ/" },
   bangumi: {
     kind: "bangumi",
-    url: "https://www.bilibili.com/bangumi/play/ep32374",
+    url: "https://www.bilibili.com/bangumi/play/ep30478",
   },
   festival: {
     kind: "festival",
-    url: "https://www.bilibili.com/festival/jzj2023?bvid=BV1e8411B7w7",
+    url: "https://www.bilibili.com/festival/2026zhsk?bvid=BV1nvX5BgE1a",
   },
 } as const;
 
