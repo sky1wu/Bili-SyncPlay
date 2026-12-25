@@ -108,13 +108,41 @@ export function createRoomSessionController(args: {
     args.bootstrapRoomStateTimeoutMs ?? DEFAULT_BOOTSTRAP_ROOM_STATE_TIMEOUT_MS;
   const monotonicNow = () => args.getMonotonicNow?.() ?? performance.now();
 
+  // Highest revision observed in this session, including deltas that cannot
+  // yet be applied. A full read can be overtaken while loading membership.
   let roomVersion: number | undefined;
   let lastFullAt = 0;
   let lastRefreshAt = -Infinity;
 
-  function requestFullState(now: number) {
-    const { memberToken } = args.roomSessionState;
-    if (!memberToken || now - lastRefreshAt < REFRESH_RETRY_MS) return;
+  let refreshTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+
+  function cancelQueuedRefresh(): void {
+    if (refreshTimer !== null) globalThis.clearTimeout(refreshTimer);
+    refreshTimer = null;
+  }
+
+  function requestFullState(now: number): void {
+    const { memberToken, roomCode } = args.roomSessionState;
+    if (!memberToken || !roomCode) return;
+    const remaining = lastRefreshAt + REFRESH_RETRY_MS - now;
+    if (remaining > 0) {
+      // A pause may be the last frame. Coalesce requests at the trailing
+      // edge too, without depending on another heartbeat to wake us up.
+      if (refreshTimer !== null) return;
+      const { socketGeneration } = args.connectionState;
+      refreshTimer = globalThis.setTimeout(() => {
+        refreshTimer = null;
+        if (
+          args.connectionState.connected &&
+          args.connectionState.socketGeneration === socketGeneration &&
+          args.roomSessionState.roomCode === roomCode &&
+          args.roomSessionState.memberToken === memberToken
+        )
+          requestFullState(monotonicNow());
+      }, Math.ceil(remaining));
+      return;
+    }
+    cancelQueuedRefresh();
     lastRefreshAt = now;
     args.sendToServer({ type: "sync:request", payload: { memberToken } });
   }
@@ -206,6 +234,7 @@ export function createRoomSessionController(args: {
   }
 
   function stopWaitingForBootstrapRoomState(resetBaseline = true): void {
+    cancelQueuedRefresh();
     if (resetBaseline) {
       roomVersion = undefined;
       lastFullAt = 0;
@@ -437,6 +466,7 @@ export function createRoomSessionController(args: {
             !sharedUrl ||
             sharedUrl !== args.normalizeUrl(playback.url)
           ) {
+            roomVersion = revision;
             requestFullState(receivedAtMs);
             return;
           }
@@ -454,7 +484,7 @@ export function createRoomSessionController(args: {
           // A full read can finish after a newer delta. Equal revisions still
           // carry authoritative membership and share ownership.
           if (
-            current?.roomCode === roomCode &&
+            args.roomSessionState.roomCode === roomCode &&
             version !== undefined &&
             roomVersion !== undefined &&
             version < roomVersion
