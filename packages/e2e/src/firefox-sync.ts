@@ -201,7 +201,12 @@ export const firefoxSync: Scenario = {
           const previous = (await inspect()).room.playback;
           const minimum =
             control.name === "seek" ? before.owner.time + 4 : undefined;
-          const stable = stableWindow({ ...control, url: video.url, minimum });
+          const stable = stableWindow({
+            ...control,
+            url: video.url,
+            minimum,
+            seekFrom: control.name === "seek" ? before : undefined,
+          });
           await owner.click("#" + control.button.toLowerCase());
           const stablePair = await until(
             async () => {

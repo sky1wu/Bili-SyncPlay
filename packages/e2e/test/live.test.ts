@@ -7,7 +7,6 @@ import {
   expectedVideo,
   httpBlock,
   navigationBlock,
-  seekAdvanced,
   liveResult,
   publicPages,
   publicTargets,
@@ -15,6 +14,7 @@ import {
   serialCanary,
   verifyIdentity,
 } from "../src/live-policy.js";
+import { seekAdvanced } from "../src/oracles.js";
 import { liveScenario } from "../src/live-canary.js";
 import { suites } from "../src/suites.js";
 
