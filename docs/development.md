@@ -172,6 +172,11 @@ A CAPTCHA, access challenge or login gate stops the run without retry or interac
 
 The `accessSignals` field in `metadata.json` records fixed categories only. A corner prompt counts as `login-hint` and allows the check to continue only when the player is available and unobstructed with no required login. A required sign-in, a modal, an overlay, a focused login control or an unavailable player with a login panel stops the run with `login-required`, `login-modal`, `login-overlay`, `login-focus` or `login-no-player`. The check never interacts with login prompts. A `video_shared` server event confirms delivery only. Playback still needs its own checks.
 
+Use two fields in the same `metadata.json` to investigate an external block.
+
+- `navigation` lists main document responses in order, with status, route category and whether the request followed an HTTP redirect. A single `target` 404 means the target returned 404 directly. For a 302 followed by a 404 with `redirected=true`, check the destination category, such as `other-path` or `other-origin`. A `changed-query` label only indicates a query change. The report omits redirect URLs and query values.
+- `overlayReasons` explains `login-overlay`. Each check records its first match in this order. The login panel overlaps the video (`panel-overlap`), the video or an ancestor has `inert` (`player-inert`), or the video center hits no element (`no-center-hit`), an element outside the player (`outside-player`) or an unrecognized layer inside it (`unknown-player-layer`). These observations alone cannot prove that sign-in is required.
+
 | Exit | Meaning                                                                                                       |
 | ---- | ------------------------------------------------------------------------------------------------------------- |
 | 0    | All three pages `passed`                                                                                      |

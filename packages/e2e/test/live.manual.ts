@@ -1,11 +1,12 @@
 // Offline control for the live adapter. Never invoke launchPublicChrome here.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createServer } from "node:http";
 import { join } from "node:path";
 import { rm } from "node:fs/promises";
 import { launch } from "../../../bench/spike/browser.mjs";
 import { sampleClip } from "../../../bench/spike/clip.mjs";
-import { dispose } from "../../../bench/spike/runtime.mjs";
+import { dispose, listen } from "../../../bench/spike/runtime.mjs";
 import { Diagnostics } from "../src/artifacts.js";
 import { buildExtension } from "../src/build.js";
 import { checkPublicPage } from "../src/live-canary.js";
@@ -25,6 +26,8 @@ type Variant =
   | "hint"
   | "mini"
   | "overlay"
+  | "inert"
+  | "offscreen"
   | "modal"
   | "required"
   | "challenge"
@@ -38,7 +41,14 @@ type Variant =
 
 async function offline(
   target: PublicPage,
-  block?: "risk" | "login" | "unavailable" | "risk-503" | "ignore-seek",
+  block?:
+    | "404"
+    | "redirect-404"
+    | "risk"
+    | "login"
+    | "unavailable"
+    | "risk-503"
+    | "ignore-seek",
   variant?: Variant,
 ) {
   const run = await createRun();
@@ -61,14 +71,43 @@ async function offline(
           ? ""
           : await sampleClip(run.runtime, 24);
       let count = 0;
+      const redirectPort =
+        block === "redirect-404"
+          ? await listen(
+              createServer((_req, res) => {
+                res
+                  .writeHead(404, { "Content-Type": "text/html" })
+                  .end("private-body");
+              }),
+              clean,
+            )
+          : undefined;
       await context.route("https://**/*", (route) => {
         const url = route.request().url();
         if (url.startsWith("https://api.bilibili.com/x/web-interface/nav"))
           return route.fulfill({
             json: { code: -101, data: { isLogin: false } },
           });
+        if (url.endsWith("/private-frame"))
+          return route.fulfill({ status: 404, body: "private-frame" });
         if (url !== target.url) return route.abort();
         count++;
+        if (redirectPort)
+          return route.fulfill({
+            status: 302,
+            headers: {
+              location:
+                "http://127.0.0.1:" +
+                redirectPort +
+                "/private-path?token=private-query",
+            },
+          });
+        if (block === "404")
+          return route.fulfill({
+            status: 404,
+            contentType: "text/html",
+            body: '<iframe src="/private-frame"></iframe><script defer src="/private-script.js"></script>private-body',
+          });
         if (block && block !== "ignore-seek")
           return route.fulfill({
             status: block === "unavailable" || block === "risk-503" ? 503 : 200,
@@ -117,11 +156,14 @@ async function offline(
                 },{once:true});
               }
               if(variant==="overlay")el.style.inset="0";
+              if(variant==="inert")document.querySelector("video").inert=true;
+              if(variant==="offscreen")document.querySelector("video").style.transform="translateY(200vh)";
               if(variant==="modal")el.setAttribute("aria-modal","true");
               if(variant==="hidden")el.hidden=true;
               if(variant==="metadata")Object.defineProperty(document.querySelector("video"),"readyState",{value:1});
               if(variant==="backdrop"||variant==="inner-mask"){
                 const mask=document.createElement("div");
+                mask.className="private-layer";
                 mask.style.cssText="position:fixed;inset:0;z-index:4000";
                 const parent=variant==="inner-mask"?document.querySelector(".bpx-player-container"):document.body;
                 parent.appendChild(mask);
@@ -138,6 +180,22 @@ async function offline(
         </script>`;
         return route.fulfill({ contentType: "text/html", body: html });
       });
+      if (block === "404") {
+        // Hold DOMContentLoaded until the child response has actually reached
+        // the observer. Otherwise a missing main-frame filter could pass.
+        const frameResponse = new Promise<void>((resolve) => {
+          context.pages()[0].on("response", (response) => {
+            if (response.url().endsWith("/private-frame")) resolve();
+          });
+        });
+        await context.route("**/private-script.js", async (route) => {
+          await frameResponse;
+          await route.fulfill({
+            contentType: "text/javascript",
+            body: "/* private-script */",
+          });
+        });
+      }
       const metadata: Record<string, unknown> = {};
       const work = checkPublicPage(target, context, server, output, metadata);
       if (block === "ignore-seek") {
@@ -152,13 +210,20 @@ async function offline(
           work,
           (error) =>
             error instanceof Blocked &&
-            error.reason === (block === "risk-503" ? "risk" : block),
+            error.reason ===
+              (block === "risk-503"
+                ? "risk"
+                : block.endsWith("404")
+                  ? "unavailable"
+                  : block),
         );
         assert.equal(output.firstFailedStep, "public-navigation");
       } else if (
         variant &&
         [
           "overlay",
+          "inert",
+          "offscreen",
           "modal",
           "required",
           "challenge",
@@ -180,6 +245,28 @@ async function offline(
           variant === "stuck-seek" ? "seek" : "local-share",
         );
       } else await work;
+      if (block?.endsWith("404")) {
+        assert.equal(metadata.httpStatus, 404);
+        assert.deepEqual(
+          metadata.navigation,
+          block === "404"
+            ? [{ status: 404, route: "target", redirected: false }]
+            : [
+                { status: 302, route: "target", redirected: false },
+                { status: 404, route: "other-origin", redirected: true },
+              ],
+        );
+        assert.ok(!server.events.includes("video_shared"));
+      }
+      const overlay = new Map([
+        ["overlay", "panel-overlap"],
+        ["inert", "player-inert"],
+        ["offscreen", "no-center-hit"],
+        ["backdrop", "outside-player"],
+        ["inner-mask", "unknown-player-layer"],
+      ]).get(variant ?? "");
+      assert.deepEqual(metadata.overlayReasons, overlay ? [overlay] : []);
+      assert.doesNotMatch(JSON.stringify(metadata), /private-/);
       if (variant) {
         const signals = {
           "bvid-only": [],
@@ -187,6 +274,8 @@ async function offline(
           hint: ["login-hint"],
           mini: ["login-hint"],
           overlay: ["login-overlay"],
+          inert: ["login-overlay"],
+          offscreen: ["login-overlay"],
           backdrop: ["login-overlay"],
           "inner-mask": ["login-overlay"],
           focus: ["login-focus"],
@@ -214,6 +303,11 @@ for (const reason of ["risk", "login", "unavailable", "risk-503"] as const)
     offline(publicTargets.video, reason),
   );
 
+for (const block of ["404", "redirect-404"] as const)
+  test("festival navigation: " + block, () =>
+    offline(publicTargets.festival, block),
+  );
+
 test("a disabled seek cannot pass via normal playback heartbeats", () =>
   offline(publicTargets.video, "ignore-seek"));
 
@@ -224,6 +318,8 @@ for (const variant of [
   "mini",
   "hidden",
   "overlay",
+  "inert",
+  "offscreen",
   "modal",
   "required",
   "challenge",

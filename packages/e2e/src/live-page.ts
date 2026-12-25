@@ -2,6 +2,7 @@ import { errors, type Page, type Response } from "playwright-core";
 import {
   Blocked,
   checkRoute,
+  documentRoute,
   expectedVideo,
   httpBlock,
   navigationBlock,
@@ -88,7 +89,7 @@ async function gate(page: Page, duringSeek: boolean) {
             rect.top < box.bottom &&
             rect.bottom > box.top
           )
-            return "login-overlay" as const;
+            return { overlay: "panel-overlap" } as const;
         }
         // A separate backdrop can intercept input even when the panel itself
         // sits in a corner. Never dismiss or click through that backdrop.
@@ -104,8 +105,11 @@ async function gate(page: Page, duringSeek: boolean) {
           hit?.matches(
             ".bpx-player-dm-wrap, .bpx-player-dm-wrap > canvas, .bpx-player-video-area, .bpx-player-video-wrap",
           );
-        if (!normalLayer || !root?.contains(hit) || media.closest("[inert]"))
-          return "login-overlay" as const;
+        if (media.closest("[inert]"))
+          return { overlay: "player-inert" } as const;
+        if (!hit) return { overlay: "no-center-hit" } as const;
+        if (!root?.contains(hit)) return { overlay: "outside-player" } as const;
+        if (!normalLayer) return { overlay: "unknown-player-layer" } as const;
       }
       if (/仅限.*地区|所在地区|地区限制|版权.*限制/.test(text))
         return "region" as const;
@@ -119,13 +123,16 @@ async function gate(page: Page, duringSeek: boolean) {
   );
 }
 
-export function watchPublicPage(
-  page: Page,
-  target: PublicPage,
-  accessSignals: string[],
-) {
-  function record(label: string) {
-    if (!accessSignals.includes(label)) accessSignals.push(label);
+export function watchPublicPage(page: Page, target: PublicPage) {
+  const accessSignals: string[] = [];
+  const overlayReasons: string[] = [];
+  const navigation: {
+    status: number;
+    route: ReturnType<typeof documentRoute>;
+    redirected: boolean;
+  }[] = [];
+  function record(label: string, list = accessSignals) {
+    if (!list.includes(label)) list.push(label);
   }
   const player = page.locator(playerSelector).filter({ visible: true }).first();
   let signal: "risk" | "login" | undefined;
@@ -190,7 +197,10 @@ export function watchPublicPage(
       record("http-" + fallback);
       throw new Blocked(fallback);
     }
-    const observed = await gate(page, duringSeek && identity !== undefined);
+    const result = await gate(page, duringSeek && identity !== undefined);
+    const overlay = result !== null && typeof result === "object";
+    if (overlay) record(result.overlay, overlayReasons);
+    const observed = overlay ? "login-overlay" : result;
     if (observed) record(observed);
     const visible =
       observed === "login-hint"
@@ -216,6 +226,17 @@ export function watchPublicPage(
 
   async function navigate() {
     let response: Response | null;
+    function noteDocument(res: Response) {
+      const request = res.request();
+      if (!request.isNavigationRequest() || res.frame() !== page.mainFrame())
+        return;
+      navigation.push({
+        status: res.status(),
+        route: documentRoute(target, res.url()),
+        redirected: request.redirectedFrom() !== null,
+      });
+    }
+    page.on("response", noteDocument);
     try {
       response = await page.goto(target.url, {
         waitUntil: "domcontentloaded",
@@ -230,6 +251,8 @@ export function watchPublicPage(
       )
         await guard({ fallback: "network" });
       throw error;
+    } finally {
+      page.off("response", noteDocument);
     }
     status = response?.status();
     await guard({
@@ -353,5 +376,8 @@ export function watchPublicPage(
     player,
     toggle,
     status: () => status,
+    accessSignals,
+    overlayReasons,
+    navigation,
   };
 }

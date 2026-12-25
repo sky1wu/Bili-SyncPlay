@@ -177,9 +177,10 @@ export async function checkPublicPage(
   metadata: Record<string, unknown>,
 ) {
   const page = context.pages()[0];
-  const accessSignals: string[] = [];
-  metadata.accessSignals = accessSignals;
-  const site = watchPublicPage(page, target, accessSignals);
+  const site = watchPublicPage(page, target);
+  metadata.accessSignals = site.accessSignals;
+  metadata.overlayReasons = site.overlayReasons;
+  metadata.navigation = site.navigation;
   try {
     await output.step("public-navigation", site.navigate);
   } finally {

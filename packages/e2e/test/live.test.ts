@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   Blocked,
   checkRoute,
+  documentRoute,
   expectedVideo,
   httpBlock,
   navigationBlock,
@@ -76,6 +77,24 @@ test("public page gates take precedence over extension assertions", () => {
     "redirect",
   );
   assert.equal(checkRoute(video, video.url + "?extra=private"), undefined);
+});
+
+test("document diagnostics classify redirects without retaining paths or query values", () => {
+  for (const [location, label] of [
+    [festival.url, "target"],
+    [festival.url + "&token=private", "changed-query"],
+    ["https://www.bilibili.com/private", "other-path"],
+    ["https://private.example/private", "other-origin"],
+    ["https://passport.bilibili.com/private", "login"],
+    ["https://www.bilibili.com/verify/private", "risk"],
+    ["private", "invalid"],
+  ] as const)
+    assert.equal(documentRoute(festival, location), label);
+  assert.equal(
+    checkRoute(festival, festival.url + "&token=private"),
+    undefined,
+  );
+  assert.equal(checkRoute(festival, "private"), "redirect");
 });
 
 test("low-frequency visits are serial, with exactly one visit per page and no retries", async () => {

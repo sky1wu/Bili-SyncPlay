@@ -88,12 +88,10 @@ export function httpBlock(status: number): Block | undefined {
   if (status < 200 || status >= 300) return "unavailable";
 }
 
-export function checkRoute(
-  target: PublicPage,
-  location: string,
-): Block | undefined {
+// Only fixed labels cross into the report, including for foreign redirects.
+export function documentRoute(target: PublicPage, location: string) {
   const url = URL.parse(location);
-  if (!url) return "redirect";
+  if (!url) return "invalid";
   if (
     url.hostname === "passport.bilibili.com" ||
     url.pathname.startsWith("/login")
@@ -106,11 +104,21 @@ export function checkRoute(
   )
     return "risk";
   const expected = new URL(target.url);
+  if (url.origin !== expected.origin) return "other-origin";
   if (
-    url.origin !== expected.origin ||
     url.pathname.replace(/\/+$/, "") !== expected.pathname.replace(/\/+$/, "")
   )
-    return "redirect";
+    return "other-path";
+  return url.search === expected.search ? "target" : "changed-query";
+}
+
+export function checkRoute(
+  target: PublicPage,
+  location: string,
+): Block | undefined {
+  const route = documentRoute(target, location);
+  if (route === "login" || route === "risk") return route;
+  if (route !== "target" && route !== "changed-query") return "redirect";
 }
 
 // A challenge is terminal even when the response is a 5xx or navigation timed out.
