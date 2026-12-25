@@ -256,6 +256,8 @@ npm run test:e2e:browser:smoke -- --scenario audible
 
 诊断保存在 `.tmp/e2e-artifacts/<runId>/`，包括 `playback.json`、`steps.json`、`evidence.json` 和遮罩截图。本地冒烟命令保留，CPU 和峰值内存只统计 Node 编排进程。CI 在完整矩阵中先执行两条冒烟场景，失败或超过 5 分钟即停止，不启动后续场景。
 
+[浏览器周报与发布前检查](operations/browser-health.zh-CN.md)说明首轮预算、问题跟踪、专机接入条件和离线演练。
+
 ## 有界双端状态模型
 
 在仓库根目录按冒烟测试准备 Chromium 和 FFmpeg，运行 `npm run test:e2e:browser:model -- --seed 701 --steps 18`。种子范围 1～4294967295，步数上限 9～18。模型沿用双端建房、复制邀请、加入和分享，按当前播放状态生成播放、暂停、快进和一次永久倍速，双端暂停后离房。每步前后检查总计 90 秒的运行预算，超时不再发起下一步，进行中的操作仍按自身超时退出并清理。

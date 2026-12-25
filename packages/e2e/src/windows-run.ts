@@ -1,10 +1,9 @@
 import { firefoxSync } from "./firefox-sync.js";
 import { windowsClock } from "./windows-clock.js";
 import { smoke } from "./smoke.js";
-import { execute } from "./runner.js";
 import { windowsLoad } from "./windows-browser.js";
 import {
-  packWindowsReport,
+  runWindowsScenario,
   requireManualWindows,
   windowsOptions,
 } from "./windows-local.js";
@@ -24,16 +23,8 @@ async function runLocalBrowser() {
         : sync
           ? smoke(`windows-${browser}-sync`)
           : windowsLoad(browser);
-  let report: Parameters<typeof packWindowsReport> | undefined;
-  try {
-    await execute([scenario], undefined, {
-      verified: (...args) => {
-        report = [browser, ...args];
-      },
-    });
-  } finally {
-    if (report) await packWindowsReport(...report);
-  }
+  const failure = await runWindowsScenario(browser, scenario);
+  if (failure) throw failure.error;
 }
 
 try {

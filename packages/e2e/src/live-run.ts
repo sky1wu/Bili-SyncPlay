@@ -1,23 +1,11 @@
-import { execute } from "./runner.js";
 import { liveScenario } from "./live-canary.js";
 import { liveResult, serialCanary, type PublicPage } from "./live-policy.js";
-import { packWindowsReport, requireManualWindows } from "./windows-local.js";
+import { runWindowsScenario, requireManualWindows } from "./windows-local.js";
 
 async function visit(target: PublicPage) {
-  let report: Parameters<typeof packWindowsReport> | undefined;
-  let failure: { error: unknown } | undefined;
-  try {
-    await execute([liveScenario(target)], undefined, {
-      verified: (...args) => {
-        report = ["chrome-live", ...args];
-      },
-    });
-  } catch (error) {
-    failure = { error };
-  }
-  if (!report) throw Error("No verified live report");
-  await packWindowsReport(...report);
-  return liveResult(failure);
+  return liveResult(
+    await runWindowsScenario("chrome-live", liveScenario(target)),
+  );
 }
 
 try {

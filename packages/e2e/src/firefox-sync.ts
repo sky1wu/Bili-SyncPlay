@@ -17,7 +17,7 @@ import {
 import { firefoxCertificates, firefoxSite } from "./firefox-site.js";
 import { operations } from "./operations.js";
 import { stableWindow, timing, type Pair } from "./oracles.js";
-import { pairSampler } from "./playback.js";
+import { pairSampler, expectEventually } from "./playback.js";
 import type { Scenario } from "./runner.js";
 import { prepareServer } from "./server.js";
 import { videos } from "./site.js";
@@ -154,14 +154,14 @@ export const firefoxSync: Scenario = {
       await readyFirefox(owner);
       await operation("page.video.share", async (check) => {
         await shareFirefox(owner);
-        const shared = await until(
+        const shared = await expectEventually(
           () =>
             owner.script(
               "return [...document.body.children].some(e=>[...e.shadowRoot?.querySelectorAll('.toast')??[]].some(t=>t.getClientRects().length && /Current page video synced|已同步当前页视频/.test(t.textContent)))",
             ),
           "share toast",
         );
-        const tab = await until(
+        const tab = await expectEventually(
           async () => (await member.handles()).find((h) => h !== popup),
           "shared tab",
         );
@@ -208,7 +208,7 @@ export const firefoxSync: Scenario = {
             seekFrom: control.name === "seek" ? before : undefined,
           });
           await owner.click("#" + control.button.toLowerCase());
-          const stablePair = await until(
+          const stablePair = await expectEventually(
             async () => {
               const pair = await read();
               samples.push(pair);
@@ -255,7 +255,7 @@ export const firefoxSync: Scenario = {
         await member.click("#leave-room");
         await check(
           "initiator-visible",
-          await until(
+          await expectEventually(
             () =>
               member.script(
                 "return !document.querySelector('#room-panel-idle').hidden",
@@ -265,7 +265,7 @@ export const firefoxSync: Scenario = {
         );
         await check(
           "server-result",
-          await until(
+          await expectEventually(
             async () => (await inspect()).members.length === 1,
             "member left",
           ),

@@ -1,0 +1,3 @@
+# Install only under the protected controller user, after isolated VM acceptance.
+# Use UTC on the controller. The controller and workspace are separate.
+17 2 * * * cd /var/lib/bili-browser && /bin/bash /opt/bili-browser/scripts/browser-controller.sh daily

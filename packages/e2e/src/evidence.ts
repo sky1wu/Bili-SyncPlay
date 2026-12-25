@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { catalog, type Category, type Operation } from "./catalog.js";
 
@@ -40,7 +41,7 @@ export class Attempt {
         let passed = false;
         try {
           passed = (await assertion()) === true;
-          if (!passed) throw Error("Failed assertion " + assertionKey);
+          if (!passed) assert.fail("Failed assertion " + assertionKey);
         } finally {
           this.evidence.push({
             ...execution,
