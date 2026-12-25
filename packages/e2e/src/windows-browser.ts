@@ -121,11 +121,27 @@ async function loadChromeExtension(context: BrowserContext, dir: string) {
   }
 }
 
-export async function launchWindows(
+export function launchWindows(
   target: WindowsBrowser,
   run: Run,
   dir: string,
   role?: Role,
+) {
+  return launch(target, run, dir, role, false);
+}
+
+// Only the dedicated live command gets normal network access. Keep its CDP
+// connection on the launch pipe and use a disposable, muted profile.
+export function launchPublicChrome(run: Run, dir: string) {
+  return launch("chrome", run, dir, undefined, true);
+}
+
+async function launch(
+  target: WindowsBrowser,
+  run: Run,
+  dir: string,
+  role: Role | undefined,
+  live: boolean,
 ) {
   // Chromium interprets a comma as a second extension path.
   if (dir.includes(",")) throw Error("Ambiguous extension directory");
@@ -140,8 +156,12 @@ export async function launchWindows(
       timeout: 15000,
       env,
       args: [
-        "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-        "--no-proxy-server",
+        ...(live
+          ? ["--mute-audio"]
+          : [
+              "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+              "--no-proxy-server",
+            ]),
         ...(role ? ["--remote-debugging-port=0"] : []),
         ...(target === "chrome"
           ? ["--enable-unsafe-extension-debugging"]
@@ -153,7 +173,10 @@ export async function launchWindows(
       throw error;
     });
   let errors = 0;
-  context.on("weberror", () => errors++);
+  context.on("weberror", (event) => {
+    if (!live || event.page()?.url().startsWith("chrome-extension://"))
+      errors++;
+  });
   run.defer(async () => {
     const browser = context.browser();
     const connected = browser?.isConnected();
@@ -178,6 +201,7 @@ export async function launchWindows(
 export function localWindows(
   target: WindowsBrowser,
   scope:
+    | "live-site"
     | "manual-extension-load"
     | "manual-dual-client-sync"
     | "wsl-clock"

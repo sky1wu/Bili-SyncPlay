@@ -158,6 +158,33 @@ The scenario creates and joins a room in `popup.html` tabs, shares via the injec
 
 Require exit code 0 and verify `windows-firefox-sync`, `ok=true`, two distinct extension origins and the XPI digest in `metadata.json` inside `.tmp/e2e-artifacts/<runId>/firefox-local.zip`. Review eight operations in `evidence.json` and paired samples in `playback.json`. Diagnostics contain video-only images, event-page and driver labels, command path templates, console types and server events. They exclude Playwright traces, raw HAR, headers, response bodies and console text.
 
+### Public Bilibili canary
+
+**This command visits the live site.** Run manually from a trusted, clean, credential-free Windows x64 checkout with stable Chrome at its default location. Install dependencies as in [local Windows browser checks](#local-windows-browser-checks). The command takes no arguments or login profile and stays out of PR checks.
+
+```powershell
+npm.cmd --prefix $repo run test:e2e:windows:live
+```
+
+The canary visits three [fixed targets](../packages/e2e/src/live-policy.ts) in order. It checks the standard video and festival page before the episode, where a login gate may stop the run. Each gets one navigation, a fresh signed-out profile and a local in-memory server. Visits run sequentially at least 15 seconds apart. After checking site and media availability, the canary verifies the page bridge, share button and video identity. It creates a room through the extension popup page, shares only to that local room via the injected button and checks playback, seek, 1.5× rate and pause against the local server. The festival player must corroborate the BVID and CID.
+
+A CAPTCHA, access challenge or login gate stops the run without retry or interaction. Inspect `results` and `notRun` in the terminal summary and `metadata.json` and `steps.json` in each `.tmp/e2e-artifacts/<runId>/chrome-live-local.zip`. The report excludes screenshots, document text, headers and raw logs.
+
+The `accessSignals` field in `metadata.json` records fixed categories only. A corner prompt counts as `login-hint` and allows the check to continue only when the player is available and unobstructed with no required login. A required sign-in, a modal, an overlay, a focused login control or an unavailable player with a login panel stops the run with `login-required`, `login-modal`, `login-overlay`, `login-focus` or `login-no-player`. The check never interacts with login prompts. A `video_shared` server event confirms delivery only. Playback still needs its own checks.
+
+Use two fields in the same `metadata.json` to investigate an external block.
+
+- `navigation` lists main document responses in order, with status, route category and whether the request followed an HTTP redirect. A single `target` 404 means the target returned 404 directly. For a 302 followed by a 404 with `redirected=true`, check the destination category, such as `other-path` or `other-origin`. A `changed-query` label only indicates a query change. The report omits redirect URLs and query values.
+- `overlayReasons` explains `login-overlay`. Each check records its first match in this order. The login panel overlaps the video (`panel-overlap`), the video or an ancestor has `inert` (`player-inert`), or the video center hits no element (`no-center-hit`), an element outside the player (`outside-player`) or an unrecognized layer inside it (`unknown-player-layer`). These observations alone cannot prove that sign-in is required.
+
+| Exit | Meaning                                                                                                       |
+| ---- | ------------------------------------------------------------------------------------------------------------- |
+| 0    | All three pages `passed`                                                                                      |
+| 2    | At least one `external-blocked` and no product failure. Unvisited pages remain untested                       |
+| 1    | A `product-failed` result or a setup, cleanup or reporting error. Infrastructure errors yield no site verdict |
+
+Keep the first result when public pages change, disappear or impose regional restrictions. Review the cause before changing targets. Login checks, scheduled alerts and release gates are separate work. For offline adapter checks, use a WSL checkout with Chromium and FFmpeg. From its root run `npm run build -w @bili-syncplay/protocol` and `node --import tsx --test packages/e2e/test/live.manual.ts`. These tests intercept external requests and use local fixtures only.
+
 ### Browser setup
 
 On Linux or WSL, install OpenSSL, NSS `certutil` (Ubuntu package `libnss3-tools`) and FFmpeg with VP8 and Opus support. After `npm ci`, install the Chromium build selected by the lockfile.
