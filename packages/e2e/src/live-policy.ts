@@ -2,13 +2,23 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { parseBilibiliVideoRef } from "@bili-syncplay/protocol";
 
 // Fixed public targets only. Never accept a URL, cookies or a profile from CLI.
-export const publicPages = [
-  { kind: "video", url: "https://www.bilibili.com/video/BV1KaRFYWESZ/" },
-  { kind: "bangumi", url: "https://www.bilibili.com/bangumi/play/ep32374" },
-  {
+export const publicTargets = {
+  video: { kind: "video", url: "https://www.bilibili.com/video/BV1KaRFYWESZ/" },
+  bangumi: {
+    kind: "bangumi",
+    url: "https://www.bilibili.com/bangumi/play/ep32374",
+  },
+  festival: {
     kind: "festival",
     url: "https://www.bilibili.com/festival/jzj2023?bvid=BV1e8411B7w7",
   },
+} as const;
+
+// A login gate ends the run, so probe the public festival before the episode.
+export const publicPages = [
+  publicTargets.video,
+  publicTargets.festival,
+  publicTargets.bangumi,
 ] as const;
 export type PublicPage = (typeof publicPages)[number];
 type Block =

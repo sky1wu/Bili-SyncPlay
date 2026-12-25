@@ -166,7 +166,7 @@ npm.cmd --prefix $repo run test:e2e:windows:firefox -- --allow-system-access
 npm.cmd --prefix $repo run test:e2e:windows:live
 ```
 
-每轮按[固定目标](../packages/e2e/src/live-policy.ts)串行访问普通视频、番剧和活动页，每类只导航一次，两次巡检之间至少间隔 15 秒。每页单独创建未登录配置和本地内存服务。先判断站点和媒体能否使用，再检查页面桥、分享按钮和视频身份。通过扩展弹窗页面建房，使用注入的按钮只向本机房间分享，并核对播放、快进、1.5 倍速和暂停的本地回传。活动页需用实际播放器确认 BVID 和 CID。
+每轮按[固定目标](../packages/e2e/src/live-policy.ts)依次访问普通视频、活动页、番剧，每类只导航一次，相邻页面之间至少间隔 15 秒。活动页排在番剧前，避免番剧登录拦截导致活动页未执行。每页单独创建未登录配置和本地内存服务。先判断站点和媒体能否使用，再检查页面桥、分享按钮和视频身份。通过扩展弹窗页面建房，使用注入的按钮只向本机房间分享，并核对播放、快进、1.5 倍速和暂停的本地回传。活动页需用实际播放器确认 BVID 和 CID。
 
 遇到验证码、风控或登录拦截立即停止，不重试、不处理验证。查看终端摘要的 `results`、`notRun` 和各轮 `.tmp/e2e-artifacts/<runId>/chrome-live-local.zip` 中的 `metadata.json`、`steps.json`。不保存页面截图、正文、网络头或原始日志。
 

@@ -13,6 +13,7 @@ import {
   Blocked,
   RegressionError,
   publicPages,
+  publicTargets,
   type PublicPage,
 } from "../src/live-policy.js";
 import { createRun, withRun } from "../src/run.js";
@@ -210,14 +211,14 @@ for (const target of publicPages)
   test("offline canary: " + target.kind, () => offline(target));
 for (const reason of ["risk", "login", "unavailable", "risk-503"] as const)
   test("offline stops before sharing: " + reason, () =>
-    offline(publicPages[0], reason),
+    offline(publicTargets.video, reason),
   );
 
 test("a disabled seek cannot pass via normal playback heartbeats", () =>
-  offline(publicPages[0], "ignore-seek"));
+  offline(publicTargets.video, "ignore-seek"));
 
 test("festival playback works without adding a CID to the address bar", () =>
-  offline(publicPages[2], undefined, "bvid-only"));
+  offline(publicTargets.festival, undefined, "bvid-only"));
 for (const variant of [
   "hint",
   "mini",
@@ -234,5 +235,5 @@ for (const variant of [
   "stuck-seek",
 ] as const)
   test("episode login signal during sharing: " + variant, () =>
-    offline(publicPages[1], undefined, variant),
+    offline(publicTargets.bangumi, undefined, variant),
   );

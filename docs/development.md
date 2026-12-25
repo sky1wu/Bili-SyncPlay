@@ -166,7 +166,7 @@ Require exit code 0 and verify `windows-firefox-sync`, `ok=true`, two distinct e
 npm.cmd --prefix $repo run test:e2e:windows:live
 ```
 
-The [fixed targets](../packages/e2e/src/live-policy.ts) cover a standard video, an episode and a festival page. Each gets one navigation, a fresh signed-out profile and a local in-memory server. Visits run sequentially at least 15 seconds apart. After checking site and media availability, the canary verifies the page bridge, share button and video identity. It creates a room through the extension popup page, shares only to that local room via the injected button and checks playback, seek, 1.5× rate and pause against the local server. The festival player must corroborate the BVID and CID.
+The canary visits three [fixed targets](../packages/e2e/src/live-policy.ts) in order. It checks the standard video and festival page before the episode, where a login gate may stop the run. Each gets one navigation, a fresh signed-out profile and a local in-memory server. Visits run sequentially at least 15 seconds apart. After checking site and media availability, the canary verifies the page bridge, share button and video identity. It creates a room through the extension popup page, shares only to that local room via the injected button and checks playback, seek, 1.5× rate and pause against the local server. The festival player must corroborate the BVID and CID.
 
 A CAPTCHA, access challenge or login gate stops the run without retry or interaction. Inspect `results` and `notRun` in the terminal summary and `metadata.json` and `steps.json` in each `.tmp/e2e-artifacts/<runId>/chrome-live-local.zip`. The report excludes screenshots, document text, headers and raw logs.
 

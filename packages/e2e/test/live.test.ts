@@ -9,6 +9,7 @@ import {
   seekAdvanced,
   liveResult,
   publicPages,
+  publicTargets,
   RegressionError,
   serialCanary,
   verifyIdentity,
@@ -16,14 +17,14 @@ import {
 import { liveScenario } from "../src/live-canary.js";
 import { suites } from "../src/suites.js";
 
-const [video, episode, festival] = publicPages;
+const { video, bangumi: episode, festival } = publicTargets;
 test("live targets are distinct, isolated from the deterministic suites and never traced", () => {
   const other = Object.values(suites)
     .flat()
     .map((s) => s.id);
   assert.deepEqual(
     publicPages.map((p) => p.kind),
-    ["video", "bangumi", "festival"],
+    ["video", "festival", "bangumi"],
   );
   for (const p of publicPages) {
     const scenario = liveScenario(p);
@@ -94,7 +95,7 @@ test("low-frequency visits are serial, with exactly one visit per page and no re
       calls.push("pause");
     },
   );
-  assert.deepEqual(calls, ["video", "pause", "bangumi", "pause", "festival"]);
+  assert.deepEqual(calls, ["video", "pause", "festival", "pause", "bangumi"]);
   assert.equal(result.exitCode, 0);
   assert.deepEqual(result.notRun, []);
 });
@@ -106,9 +107,29 @@ test("challenge or login stops immediately and never turns a partial run green",
       async () => assert.fail("must stop"),
     );
     assert.equal(result.exitCode, 2);
-    assert.deepEqual(result.notRun, ["bangumi", "festival"]);
+    assert.deepEqual(result.notRun, ["festival", "bangumi"]);
     assert.equal(result.results[0].result.outcome, "external-blocked");
   }
+});
+
+test("a login gate on the episode preserves both earlier visits and still exits blocked", async () => {
+  const result = await serialCanary(
+    async (target) =>
+      target.kind === "bangumi"
+        ? liveResult({ error: new Blocked("login") })
+        : liveResult(),
+    async () => {},
+  );
+  assert.deepEqual(
+    result.results.map(({ kind, result }) => [kind, result.outcome]),
+    [
+      ["video", "passed"],
+      ["festival", "passed"],
+      ["bangumi", "external-blocked"],
+    ],
+  );
+  assert.deepEqual(result.notRun, []);
+  assert.equal(result.exitCode, 2);
 });
 
 test("a later block cannot hide a regression and cleanup errors cannot pass as external", async () => {
@@ -124,7 +145,7 @@ test("a later block cannot hide a regression and cleanup errors cannot pass as e
   );
   assert.equal(result.exitCode, 1);
   assert.equal(result.results[0].result.outcome, "product-failed");
-  assert.deepEqual(result.notRun, ["festival"]);
+  assert.deepEqual(result.notRun, ["bangumi"]);
   const invalid = liveResult({
     error: new AggregateError([new Blocked("network")], "private"),
   });
@@ -134,10 +155,10 @@ test("a later block cannot hide a regression and cleanup errors cannot pass as e
     async () => assert.fail("must stop"),
   );
   assert.equal(aborted.exitCode, 1);
-  assert.deepEqual(aborted.notRun, ["bangumi", "festival"]);
+  assert.deepEqual(aborted.notRun, ["festival", "bangumi"]);
   const partial = await serialCanary(
     async (p) =>
-      p.kind === "bangumi"
+      p.kind === "festival"
         ? liveResult({ error: new Blocked("region") })
         : liveResult(),
     async () => {},
