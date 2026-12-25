@@ -123,14 +123,18 @@ export async function createRoomEventConsumer(options: {
           });
         }
 
-        options.logEvent?.("room_event_consumed", {
-          roomCode: message.roomCode,
-          eventType: message.type,
-          sourceInstanceId: message.sourceInstanceId,
-          instanceId: options.instanceId ?? null,
-          localSessionCount: localSessions.length,
-          result: "ok",
-        });
+        options.logEvent?.(
+          "room_event_consumed",
+          {
+            roomCode: message.roomCode,
+            eventType: message.type,
+            sourceInstanceId: message.sourceInstanceId,
+            instanceId: options.instanceId ?? null,
+            localSessionCount: localSessions.length,
+            result: "ok",
+          },
+          { level: "debug" },
+        );
         return;
       }
 
@@ -171,14 +175,18 @@ export async function createRoomEventConsumer(options: {
         }
       }
 
-      options.logEvent?.("room_event_consumed", {
-        roomCode: message.roomCode,
-        eventType: message.type,
-        sourceInstanceId: message.sourceInstanceId,
-        instanceId: options.instanceId ?? null,
-        localSessionCount: localSessions.length,
-        result: "ok",
-      });
+      options.logEvent?.(
+        "room_event_consumed",
+        {
+          roomCode: message.roomCode,
+          eventType: message.type,
+          sourceInstanceId: message.sourceInstanceId,
+          instanceId: options.instanceId ?? null,
+          localSessionCount: localSessions.length,
+          result: "ok",
+        },
+        { level: "debug" },
+      );
     } catch (error) {
       options.logEvent?.("room_event_consume_failed", {
         roomCode: message.roomCode,
