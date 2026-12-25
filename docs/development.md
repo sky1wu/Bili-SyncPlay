@@ -256,6 +256,8 @@ The two default scenarios verify 11 distinct operation keys. The [oracles](../pa
 
 Inspect `playback.json`, `steps.json`, `evidence.json` and masked screenshots under `.tmp/e2e-artifacts/<runId>/`. The local smoke command reports CPU time and peak memory for the Node coordinator. CI runs both smoke scenarios first in the full matrix. A failure or a duration over five minutes prevents the remaining scenarios from starting.
 
+See [browser health and pre-tag checks](operations/browser-health.zh-CN.md) for first-attempt budgets, triage, isolated runner prerequisites and offline exercises.
+
 ## Bounded two-browser model
 
 Prepare Chromium and FFmpeg as for smoke, then run `npm run test:e2e:browser:model -- --seed 701 --steps 18` from the repository root. Seeds range from 1 to 4294967295. The step limit is 9 to 18. After room creation, invite copy, join and share, the model selects legal play, pause, seek and persistent rate changes. The member leaves after both players pause. The 90-second budget is checked at operation boundaries. Pending work keeps its own timeout and cleanup.

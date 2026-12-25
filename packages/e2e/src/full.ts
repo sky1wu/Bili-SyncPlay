@@ -113,6 +113,11 @@ async function run(domain: Domain) {
   );
   if (failed || rows.length !== receipts.length) throw Error("Domain failed");
   verifyDomain(domain, rows);
+  if (
+    domain === "smoke" &&
+    Date.now() - Number(process.env.BROWSER_SMOKE_START_MS) > 300000
+  )
+    await output("slow_smoke", "true");
 }
 let report: ReturnType<typeof traceability> | undefined;
 let phase = "catalog";

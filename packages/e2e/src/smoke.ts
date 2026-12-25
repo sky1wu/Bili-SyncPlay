@@ -10,7 +10,7 @@ import { buildExtension, validateBuild } from "./build.js";
 import { prepareServer } from "./server.js";
 import { launchPair } from "./pair.js";
 import { routeSite, BilibiliPage, videos } from "./site.js";
-import { converge, players } from "./playback.js";
+import { converge, players, expectEventually } from "./playback.js";
 import { matchesRoom, timing, type Frame, type Pair } from "./oracles.js";
 import type { Scenario } from "./runner.js";
 import { operations } from "./operations.js";
@@ -161,14 +161,14 @@ export function smoke(
             else await b.join(invite);
             if (late) await member.page.waitForURL(video.url);
             const joined = late ? await member.open(service.url) : b;
-            const detail = await until(async () => {
+            const detail = await expectEventually(async () => {
               const d = await inspect();
               return d.members.length === 2 && d;
             }, "second member");
             await check("server-result", detail.members.length === 2);
             await check(
               "initiator-visible",
-              await until(
+              await expectEventually(
                 async () =>
                   matchesRoom(
                     await joined.view(),
@@ -183,7 +183,7 @@ export function smoke(
         const share = async () => {
           const popup = await owner.open(service.url);
           await popup.share();
-          await until(async () => {
+          await expectEventually(async () => {
             const detail = await inspect();
             return (
               detail.room.sharedVideo?.url === video.url &&
@@ -214,7 +214,7 @@ export function smoke(
           await player.verifyStart();
           await player.control("Rate");
           await player.control("Play");
-          await until(async () => {
+          await expectEventually(async () => {
             const playback = (await inspect()).room.playback;
             return (
               playback?.playState === "playing" &&
@@ -377,12 +377,12 @@ export function smoke(
             assert.equal((await left.view()).members.length, 2);
             await right.leave();
             await check("initiator-visible", !(await right.view()).joined);
-            const detail = await until(async () => {
+            const detail = await expectEventually(async () => {
               const d = await inspect();
               return d.members.length === 1 && d;
             }, "leave on server");
             await check("server-result", detail.members.length === 1);
-            await until(
+            await expectEventually(
               async () => matchesRoom(await left.view(), detail, video.bvid),
               "owner received leave",
             );

@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { zipSync } from "fflate";
+import { execute, type Scenario } from "./runner.js";
 import { requireRunId, workspace } from "./run.js";
 import { readVerified } from "./suite-report.js";
 
@@ -91,4 +92,26 @@ export async function packWindowsReport(
   const archive = join(dir, browser + "-local.zip");
   await writeFile(archive, zipSync(entries), { flag: "wx" });
   console.log("Local " + browser + " report:", archive);
+}
+
+// A missing or unpackageable report is an infrastructure failure, even if
+// the browser previously observed a product failure or a site challenge.
+export async function runWindowsScenario(
+  browser: Parameters<typeof packWindowsReport>[0],
+  scenario: Scenario,
+) {
+  let report: Parameters<typeof packWindowsReport> | undefined;
+  let failure: { error: unknown } | undefined;
+  try {
+    await execute([scenario], undefined, {
+      verified: (...args) => {
+        report = [browser, ...args];
+      },
+    });
+  } catch (error) {
+    failure = { error };
+  }
+  if (!report) throw Error("No verified Windows report");
+  await packWindowsReport(...report);
+  return failure;
 }
