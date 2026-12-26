@@ -4918,13 +4918,96 @@ for (const next of ["pause", "play", "switch video", "leave"]) {
   );
 }
 
+test("seek follow-ups stay bounded even when the player reports no explicit action", (t) => {
+  const dom = installDomStub();
+  t.after(dom.restore);
+  const timers: Array<() => void> = [];
+  Object.assign(window, { setTimeout: (fn: () => void) => timers.push(fn) });
+  const state = createContentRuntimeState();
+  const sent: string[] = [];
+  const c = createEchoHarness(
+    state,
+    () => 5000,
+    async (_, source) => {
+      sent.push(source ?? "manual");
+    },
+  );
+  c.attachPlaybackListeners();
+  for (let i = 0; i < 20; i++) {
+    for (const type of ["seeked", "canplay", "playing"])
+      dom.listeners.get(type)?.(new Event(type));
+  }
+  sent.length = 0;
+  for (const fire of timers) fire();
+  assert.deepEqual(sent, ["seeked", "canplay", "playing"]);
+});
+
+for (const source of [
+  "slider",
+  "unrelated control",
+  "other value",
+  "expired input",
+  "element change",
+  "remote seek",
+  "video change",
+  "room change",
+]) {
+  test(
+    "delayed first seek requires fresh matching slider input: " + source,
+    (t) => {
+      const dom = installDomStub();
+      t.after(dom.restore);
+      const state = createContentRuntimeState();
+      state.intendedPlayState = "playing";
+      state.lastUserGestureAt = 5000;
+      dom.video.currentTime = 26;
+      const press = {
+        video: dom.video,
+        moved: true,
+        seek:
+          source === "unrelated control"
+            ? null
+            : {
+                at: source === "expired input" ? 5100 : 6500,
+                video: dom.video,
+                position: source === "other value" ? 0.5 : 26,
+              },
+      };
+      state.playerPointer = press;
+      if (source === "element change") {
+        dom.replaceVideo(false);
+        dom.video.currentTime = 26;
+      }
+      createEchoHarness(state, () => 6510).attachPlaybackListeners();
+      if (source === "remote seek") {
+        state.programmaticApplyAt = 6505;
+        state.programmaticApplyUntil = 7205;
+      }
+      if (source === "video change") invalidatePlaybackContext(state);
+      if (source === "room change") invalidatePlayerSession(state);
+      const seek = () => dom.listeners.get("seeking")?.(new Event("seeking"));
+      seek();
+      assert.deepEqual(
+        state.lastExplicitUserAction,
+        source === "slider" ? { kind: "seek", at: 6510 } : null,
+      );
+      assert.equal(state.lastUserGestureAt, 5000);
+      if (source === "other value") {
+        dom.video.currentTime = 0.5;
+        seek();
+        assert.equal(state.lastExplicitUserAction, null);
+      }
+    },
+  );
+}
+
 test("only a continuing player drag renews a seek beyond gesture grace", (t) => {
   const dom = installDomStub();
   t.after(dom.restore);
   const state = createContentRuntimeState();
   state.intendedPlayState = "playing";
   state.lastUserGestureAt = 5000;
-  state.playerPointerDown = true;
+  state.playerPointer = { video: dom.video, moved: true, seek: null };
   let now = 5050;
   createEchoHarness(state, () => now).attachPlaybackListeners();
   const seek = () => dom.listeners.get("seeking")?.(new Event("seeking"));
@@ -4934,7 +5017,7 @@ test("only a continuing player drag renews a seek beyond gesture grace", (t) => 
   assert.deepEqual(state.lastExplicitUserAction, { kind: "seek", at: 7100 });
   assert.equal(state.explicitSeekOriginPlayState, "playing");
   assert.equal(state.lastUserGestureAt, 5000);
-  state.playerPointerDown = false;
+  state.playerPointer = null;
   now = 7200;
   seek();
   assert.equal(state.lastExplicitUserAction?.at, 7100);

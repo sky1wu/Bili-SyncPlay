@@ -54,6 +54,8 @@ Supporting modules handle server-message dispatch (`server-message-controller.ts
 
 State lives in `content-store.ts`. The main concerns are playback binding and broadcast (`playback-binding-controller.ts`, `playback-broadcast.ts`), applying and reconciling remote state (`room-state-apply-controller.ts`, `playback-reconcile.ts`, `soft-apply-controller.ts`), SPA navigation tracking (`navigation-controller.ts`), page-world bridging for player internals and festival pages (`page-bridge*.ts`, `festival-bridge.ts`), sharing (`share-controller.ts`, `auto-share-next-controller.ts`), and in-page toasts (`toast.ts`).
 
+During a drag, `gesture-tracker.ts` records pointer movement and observes whether a trusted event changed the playhead. `seek-broadcast-controller.ts` coalesces intermediate updates until release. Only a confirmed user seek can retain `explicit-seek` on a delayed send. If intent is uncertain, the controller samples ordinary playback instead. A newer control, a video change or leaving the room invalidates pending work.
+
 ### Popup (`extension/src/popup/`)
 
 Local UI state lives in `popup-store.ts`; template, refs/render, actions, and the background port connection are separate modules (`popup-template.ts`, `popup-render.ts`, `popup-actions.ts`, `popup-port.ts`).

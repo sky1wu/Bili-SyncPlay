@@ -18,8 +18,17 @@ export async function verifyPausedScrub(
     range.value = "0";
     range.style.cssText = "display:block;width:366px";
     range.oninput = (event) => {
-      if (event.isTrusted)
-        document.querySelector("video")!.currentTime = range.valueAsNumber;
+      if (event.isTrusted) {
+        range.dataset.moved = "yes";
+        const time = (range.valueAsNumber * 35) / Number(range.max);
+        const video = document.querySelector("video")!;
+        if (range.dataset.deferred) {
+          event.stopPropagation();
+          requestAnimationFrame(() => {
+            video.currentTime = time;
+          });
+        } else video.currentTime = time;
+      }
     };
     document.querySelector(".bpx-player-container")!.append(range);
   });
@@ -29,14 +38,30 @@ export async function verifyPausedScrub(
   const x = (time: number) => box.x + 8 + time * 10;
   const y = box.y + box.height / 2;
 
-  for (const { from, targets, pauseAfter, steps = 8, stepDelay = 0 } of [
+  for (const {
+    from,
+    targets,
+    pauseAfter,
+    steps = 8,
+    stepDelay = 0,
+    holdBefore = 0,
+    deferred = false,
+  } of [
     { from: 0, targets: [5] },
     { from: 5, targets: [35] },
     { from: 35, targets: [10] },
     { from: 10, targets: [30, 15] },
     { from: 15, targets: [30], pauseAfter: 40 },
-    { from: 30, targets: [5], pauseAfter: 320, steps: 120 },
-    { from: 5, targets: [15], pauseAfter: 40, steps: 18, stepDelay: 135 },
+    { from: 30, targets: [5], pauseAfter: 320, steps: 120, holdBefore: 1500 },
+    {
+      from: 5,
+      targets: [15],
+      pauseAfter: 40,
+      steps: 18,
+      stepDelay: 135,
+      holdBefore: 1500,
+      deferred: true,
+    },
   ]) {
     const target = targets.at(-1)!;
     if (pauseAfter) {
@@ -44,6 +69,25 @@ export async function verifyPausedScrub(
       await wait(2300);
       const pair = await read();
       assert.ok(!pair.owner.paused && !pair.member.paused);
+    }
+    if (holdBefore) {
+      // Press the thumb itself. No seek occurs until after gesture grace.
+      const range = page.locator('input[type="range"]');
+      await range.evaluate(
+        (element: HTMLInputElement, { from, deferred }) => {
+          // The control's units need not be seconds.
+          element.max = "100";
+          element.step = "any";
+          element.value = String((from * 100) / 35);
+          if (deferred) element.dataset.deferred = "yes";
+          delete element.dataset.moved;
+        },
+        { from, deferred },
+      );
+      await page.mouse.move(x(from), y);
+      await page.mouse.down();
+      await wait(holdBefore);
+      assert.equal(await range.getAttribute("data-moved"), null);
     }
     const start = l.links.owner.packets.length;
     let expected = target;
@@ -53,8 +97,10 @@ export async function verifyPausedScrub(
       else {
         let current = from;
         for (const next of targets) {
-          await page.mouse.move(x(current), y);
-          await page.mouse.down();
+          if (!holdBefore) {
+            await page.mouse.move(x(current), y);
+            await page.mouse.down();
+          }
           if (stepDelay) {
             for (let i = 1; i <= steps; i++) {
               await page.mouse.move(
@@ -81,11 +127,11 @@ export async function verifyPausedScrub(
         expected = owner.time;
       }
       assert.equal(owner.time, expected);
-      assert.ok(
-        l.links.owner.packets
-          .slice(start)
-          .some((p) => p.up && p.intent === "explicit-seek" && !p.sent),
-      );
+      const held = l.links.owner.packets
+        .slice(start)
+        .filter((p) => p.up && p.type === "playback:update" && !p.sent);
+      if (!deferred) assert.ok(held.some((p) => p.intent === "explicit-seek"));
+      if (pauseAfter) assert.ok(held.some((p) => p.state === "paused"));
     } finally {
       release();
     }

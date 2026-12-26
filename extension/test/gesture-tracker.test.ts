@@ -217,7 +217,10 @@ test("player pointer tracking ends on matching release, cancellation, blur or pa
   const stubs = installEventTargetStubs();
   t.after(stubs.restore);
   const changes: boolean[] = [];
-  startPlayerPointerTracking((down) => changes.push(down));
+  startPlayerPointerTracking(
+    (press) => changes.push(press !== null),
+    () => null,
+  );
   withElementStub(() => {
     const slider = new FakeElement({
       [PLAYER_SELECTOR]: true,
@@ -230,6 +233,7 @@ test("player pointer tracking ends on matching release, cancellation, blur or pa
       handler(
         Object.assign(fakeEvent(type, target), {
           pointerId,
+          isTrusted: true,
           isPrimary: true,
           button: 0,
         }),

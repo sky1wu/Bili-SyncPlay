@@ -1,3 +1,4 @@
+import type { PlayerPointer } from "./gesture-tracker";
 import type { PlaybackState, RoomState } from "@bili-syncplay/protocol";
 import type { PendingPlaybackDrift } from "./playback-drift-filter";
 
@@ -130,7 +131,7 @@ export interface ContentRuntimeState {
    * of `activeRoomCode` (a new membership), through [[invalidatePlayerSession]].
    */
   playerSessionGeneration: number;
-  playerPointerDown: boolean;
+  playerPointer: PlayerPointer | null;
   intendedPlayState: PlaybackState["playState"];
   intendedPlaybackRate: number;
   lastLocalIntentAt: number;
@@ -380,7 +381,7 @@ export function resetUserGestureState(state: ContentRuntimeState): void {
 
 export function invalidatePlaybackContext(state: ContentRuntimeState): void {
   state.playbackContextGeneration += 1;
-  state.playerPointerDown = false;
+  state.playerPointer = null;
   state.pendingPlaybackDrift = null;
 }
 
@@ -402,7 +403,7 @@ export function invalidatePlaybackContext(state: ContentRuntimeState): void {
  */
 export function invalidatePlayerSession(state: ContentRuntimeState): void {
   state.playerSessionGeneration += 1;
-  state.playerPointerDown = false;
+  state.playerPointer = null;
   state.lastBufferSignalAt = 0;
   state.pauseStartedAt = 0;
   state.pauseClassifiedAsBuffer = false;
@@ -439,7 +440,7 @@ export function createContentRuntimeState(): ContentRuntimeState {
     pendingRoomStateHydration: true,
     playbackContextGeneration: 0,
     playerSessionGeneration: 0,
-    playerPointerDown: false,
+    playerPointer: null,
     intendedPlayState: "paused",
     intendedPlaybackRate: 1,
     lastLocalIntentAt: 0,

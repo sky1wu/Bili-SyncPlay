@@ -3058,12 +3058,73 @@ test("playing scrubs leave room for the user's pause even with no echoes", async
   assert.equal(sent[1].userInitiated, true);
 });
 
+for (const next of [
+  "release",
+  "pause",
+  "stall",
+  "remote apply",
+  "switch element",
+]) {
+  test(
+    "untagged drag traffic stays bounded without gaining explicit intent: " +
+      next,
+    async (t) => {
+      const { harness, state, video, sent, flush, timers } =
+        createScrubHarness(true);
+      t.after(timers.restore);
+      const c = harness.controller;
+      c.setPlayerPointer({ video, moved: true, seek: null });
+      for (let time = 10; time < 30; time++) {
+        video.currentTime = time;
+        video.readyState = 2;
+        await c.broadcastPlayback(video, "seeking");
+        await c.broadcastPlayback(video, "waiting");
+        video.readyState = 4;
+        for (const source of [
+          "seeked",
+          "canplay",
+          "playing",
+          "timeupdate",
+        ] as const)
+          await c.broadcastPlayback(video, source);
+        await flush();
+      }
+      c.setPlayerPointer(null);
+      if (next === "pause") {
+        video.paused = true;
+        state.lastExplicitUserAction = { kind: "pause", at: 20_000 };
+        await c.broadcastPlayback(video, "pause");
+      }
+      if (next === "stall") video.readyState = 2;
+      if (next === "remote apply") state.programmaticApplyAt = 20_001;
+      if (next === "switch element") harness.setVideoElement(createVideo());
+      await flush();
+      await flush();
+      if (next === "remote apply" || next === "switch element") {
+        assert.equal(sent.length, 0);
+        return;
+      }
+      assert.equal(sent.length, 1);
+      assert.equal(
+        sent[0].playState,
+        next === "pause"
+          ? "paused"
+          : next === "stall"
+            ? "buffering"
+            : "playing",
+      );
+      assert.equal(sent[0].currentTime, 29);
+      assert.equal(sent[0].syncIntent, undefined);
+    },
+  );
+}
+
 test("slow drag steps and heartbeats share one pending seek until release", async (t) => {
   const { harness, video, sent, seek, flush, timers } =
     createScrubHarness(true);
   t.after(timers.restore);
   const { controller } = harness;
-  controller.setPlayerPointerDown(true);
+  controller.setPlayerPointer({ video, moved: true, seek: null });
   for (const time of [10, 15, 20, 25, 30]) {
     await seek(time);
     await controller.broadcastPlayback(video, "timeupdate");
@@ -3073,7 +3134,7 @@ test("slow drag steps and heartbeats share one pending seek until release", asyn
     sent.map((p) => p.currentTime),
     [10],
   );
-  controller.setPlayerPointerDown(false);
+  controller.setPlayerPointer(null);
   await flush();
   assert.deepEqual(
     sent.map((p) => p.currentTime),
@@ -3090,12 +3151,12 @@ for (const heartbeat of [false, true]) {
         createScrubHarness(true);
       t.after(timers.restore);
       const { controller } = harness;
-      controller.setPlayerPointerDown(true);
+      controller.setPlayerPointer({ video, moved: true, seek: null });
       await seek(40);
       await seek(5);
       harness.setNow(23_000);
       video.currentTime = 8;
-      controller.setPlayerPointerDown(false);
+      controller.setPlayerPointer(null);
       if (heartbeat) await controller.broadcastPlayback(video, "timeupdate");
       await flush();
       assert.equal(sent.length, 2);
@@ -3109,14 +3170,41 @@ for (const heartbeat of [false, true]) {
   );
 }
 
+test("an early echo only confirms the transmitted target of a held drag", async (t) => {
+  const { harness, video, sent, seek, flush, timers } =
+    createScrubHarness(true);
+  t.after(timers.restore);
+  const c = harness.controller;
+  c.setPlayerPointer({ video, moved: true, seek: null });
+  await seek(10);
+  await seek(20);
+  await echoOwnState(harness, sent[0]);
+  await flush();
+  assert.equal(sent.length, 1);
+  c.setPlayerPointer(null);
+  c.setPlayerPointer({ video, moved: true, seek: null });
+  await seek(35);
+  await flush();
+  assert.equal(sent.length, 1);
+  c.setPlayerPointer(null);
+  await flush();
+  assert.deepEqual(
+    sent.map((p) => p.currentTime),
+    [10, 35],
+  );
+  await echoOwnState(harness, sent[1]);
+  await flush();
+  assert.equal(sent.length, 2);
+});
+
 test("a genuine stall after a drag cancels the delayed playing seek", async (t) => {
   const { harness, video, sent, seek, flush, timers } =
     createScrubHarness(true);
   t.after(timers.restore);
-  harness.controller.setPlayerPointerDown(true);
+  harness.controller.setPlayerPointer({ video, moved: true, seek: null });
   await seek(10);
   await seek(20);
-  harness.controller.setPlayerPointerDown(false);
+  harness.controller.setPlayerPointer(null);
   harness.setNow(21_000);
   video.readyState = 2;
   await harness.controller.broadcastPlayback(video, "stalled");

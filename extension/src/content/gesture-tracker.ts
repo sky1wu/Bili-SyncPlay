@@ -109,34 +109,86 @@ export function isGestureInsidePlayer(event: Event): boolean {
   return target.closest(PLAYER_CONTAINER_SELECTOR) !== null;
 }
 
+export interface PlayerPointer {
+  readonly video: HTMLVideoElement | null;
+  moved: boolean;
+  seek: { at: number; position: number } | null;
+}
+
 // Track the lifetime of a press independently of play authorization. A native
 // range is an input, so it deliberately fails isGestureInsidePlayer. Neither
 // holding nor releasing a pointer should refresh the general gesture clock.
-export function startPlayerPointerTracking(onChange: (down: boolean) => void) {
-  let pointer: number | null = null;
+export function startPlayerPointerTracking(
+  onChange: (press: PlayerPointer | null) => void,
+  getVideo: () => HTMLVideoElement | null,
+) {
+  let pointer: { id: number; target: Element; press: PlayerPointer } | null =
+    null;
   const release = () => {
     if (pointer === null) return;
     pointer = null;
-    onChange(false);
+    onChange(null);
   };
   const end = (event: PointerEvent) => {
-    if (event.pointerId === pointer) release();
+    if (event.pointerId === pointer?.id) release();
   };
   window.addEventListener(
     "pointerdown",
     (event) => {
-      if (!event.isPrimary || event.button !== 0) return;
+      if (!event.isTrusted || !event.isPrimary || event.button !== 0) return;
       release();
       if (
         event.target instanceof Element &&
         event.target.closest(PLAYER_CONTAINER_SELECTOR)
       ) {
-        pointer = event.pointerId;
-        onChange(true);
+        pointer = {
+          id: event.pointerId,
+          target: event.target,
+          press: { video: getVideo(), moved: false, seek: null },
+        };
+        onChange(pointer.press);
       }
     },
     true,
   );
+  // Only a trusted interaction that actually moved this player can start a
+  // seek after gesture grace. Compare capture and bubble on the same event:
+  // a range can use arbitrary units and a custom progress bar has no value.
+  const before = new WeakMap<
+    Event,
+    { press: PlayerPointer; position: number }
+  >();
+  const capture = (event: Event) => {
+    if (!pointer || !event.isTrusted) return;
+    if (event.type === "input" && event.target !== pointer.target) return;
+    if (
+      event.type === "pointermove" &&
+      (event as PointerEvent).pointerId !== pointer.id
+    )
+      return;
+    const { press } = pointer;
+    press.moved = true;
+    if (press.video)
+      before.set(event, { press, position: press.video.currentTime });
+  };
+  const confirm = (event: Event) => {
+    if (!pointer) return;
+    const start = before.get(event);
+    if (!start || start.press !== pointer.press) return;
+    const { video } = start.press;
+    if (video?.seeking && video.currentTime !== start.position) {
+      start.press.seek = { at: performance.now(), position: video.currentTime };
+    }
+  };
+  for (const type of [
+    "input",
+    "pointermove",
+    "mousemove",
+    "touchmove",
+  ] as const) {
+    window.addEventListener(type, capture, true);
+    window.addEventListener(type, confirm);
+  }
   window.addEventListener("pointerup", end, true);
   window.addEventListener("pointercancel", end, true);
   window.addEventListener("blur", release);

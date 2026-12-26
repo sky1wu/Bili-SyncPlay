@@ -291,7 +291,7 @@ function activatePauseHold(durationMs = PAUSE_HOLD_MS): void {
 }
 
 async function init(): Promise<void> {
-  startPlayerPointerTracking(syncController.setPlayerPointerDown);
+  startPlayerPointerTracking(syncController.setPlayerPointer, getVideoElement);
   startUserGestureTracking((insidePlayer, rateControl) => {
     const now = performance.now();
     runtimeState.lastUserGestureAt = now;
