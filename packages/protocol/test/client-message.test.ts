@@ -750,3 +750,22 @@ test("rejects room:join when protocolVersion is a float", () => {
     false,
   );
 });
+
+test("video:share accepts only safe positive integer receipt IDs", () => {
+  const message = (shareRequestId: unknown) => ({
+    type: "video:share",
+    payload: {
+      memberToken: VALID_TOKEN,
+      video: {
+        videoId: "BV1xx411c7mD",
+        url: "https://www.bilibili.com/video/BV1xx411c7mD",
+        title: "Video",
+      },
+      shareRequestId,
+    },
+  });
+  for (const id of [1, undefined, Number.MAX_SAFE_INTEGER])
+    assert.equal(isClientMessage(message(id)), true);
+  for (const id of [0, -1, 0.1, "1", null, 2 ** 53])
+    assert.equal(isClientMessage(message(id)), false);
+});

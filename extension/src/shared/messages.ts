@@ -154,6 +154,7 @@ export interface ShareContextResponse {
 }
 
 export interface ShareCurrentVideoResponse {
+  outcome?: "sent" | "confirmed" | "unconfirmed";
   ok: boolean;
   error?: string;
   /**
@@ -278,10 +279,15 @@ export function isShareCurrentVideoResponse(
     ok?: unknown;
     error?: unknown;
     deferred?: unknown;
+    outcome?: unknown;
   };
   return (
     typeof record.ok === "boolean" &&
     (record.error === undefined || typeof record.error === "string") &&
+    (record.outcome === undefined ||
+      record.outcome === "sent" ||
+      record.outcome === "confirmed" ||
+      record.outcome === "unconfirmed") &&
     (record.deferred === undefined || typeof record.deferred === "boolean")
   );
 }

@@ -26,7 +26,13 @@ type RuntimeSendMessage = (
 ) => Promise<unknown>;
 
 export type PageShareActionResult =
-  "shared" | "cancelled" | "no-video" | "context-error" | "share-error";
+  | "shared"
+  | "sent"
+  | "unconfirmed"
+  | "cancelled"
+  | "no-video"
+  | "context-error"
+  | "share-error";
 
 export interface PageSharePopoverViewModel {
   status: string | null;
@@ -130,21 +136,32 @@ export async function shareCurrentPageVideoFromContent(args: {
       }
     }
 
-    const shareResponse = await args.runtimeSendMessage({
-      type: "content:share-current-video",
-    });
-    if (!isShareCurrentVideoResponse(shareResponse) || !shareResponse.ok) {
-      const error = isShareCurrentVideoResponse(shareResponse)
-        ? shareResponse.error
-        : undefined;
+    const shareResponse = await args
+      .runtimeSendMessage({
+        type: "content:share-current-video",
+      })
+      .catch(() => undefined);
+    if (!isShareCurrentVideoResponse(shareResponse)) {
+      args.showToast(t("pageShareInterrupted"));
+      return "unconfirmed";
+    }
+    if (shareResponse.outcome === "unconfirmed") {
+      args.showToast(shareResponse.error ?? t("pageShareInterrupted"));
+      return "unconfirmed";
+    }
+    if (!shareResponse.ok) {
       args.showToast(
         t("pageShareFailed", {
-          error: error ?? t("popupErrorCannotReadCurrentVideo"),
+          error: shareResponse.error ?? t("popupErrorCannotReadCurrentVideo"),
         }),
       );
       return "share-error";
     }
 
+    if (shareResponse.outcome !== "confirmed") {
+      args.showToast(t("pageShareSent"));
+      return "sent";
+    }
     args.showToast(t("pageShareSuccess"));
     return "shared";
   } catch (error) {
@@ -281,7 +298,7 @@ export function isBilibiliVideoFullscreenActive(): boolean {
 export function createPageShareButtonController(args: {
   resolveCurrentSharePayload: () => Promise<ActiveVideoResponsePayload | null>;
   runtimeSendMessage: RuntimeSendMessage;
-  toastPresenter: { show(message: string): void };
+  toastPresenter: { show(message: string): void | (() => void) };
   confirm?: (message: string) => boolean;
   loadPosition?: () => Promise<PageShareButtonPosition | null>;
   savePosition?: (position: PageShareButtonPosition) => Promise<void>;
@@ -295,6 +312,7 @@ export function createPageShareButtonController(args: {
   let popoverToggle: HTMLInputElement | null = null;
   let enabled = false;
   let pending = false;
+  let dismissShareToast: (() => void) | void;
   let settingsPending = false;
   let started = false;
   let position: PageShareButtonPosition | null = null;
@@ -524,6 +542,7 @@ export function createPageShareButtonController(args: {
     if (pending) {
       return;
     }
+    if (typeof dismissShareToast === "function") dismissShareToast();
     pending = true;
     render();
     try {
@@ -535,7 +554,10 @@ export function createPageShareButtonController(args: {
           ((message) => {
             return window.confirm(message);
           }),
-        showToast: (message) => args.toastPresenter.show(message),
+        showToast: (message) => {
+          if (started && enabled)
+            dismissShareToast = args.toastPresenter.show(message);
+        },
       });
       if (popoverVisible) {
         void refreshPopoverContext();
@@ -944,6 +966,7 @@ export function createPageShareButtonController(args: {
     resetMountTarget: ensureMounted,
     destroy() {
       started = false;
+      if (typeof dismissShareToast === "function") dismissShareToast();
       if (animationFrame) {
         window.cancelAnimationFrame(animationFrame);
         animationFrame = 0;

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { PROTOCOL_VERSION } from "@bili-syncplay/protocol";
+import { PROTOCOL_VERSION, type ClientMessage } from "@bili-syncplay/protocol";
 import { createBackgroundRuntimeState } from "../src/background/runtime-state";
 import { createShareController } from "../src/background/share-controller";
 import { installClockStubs, installFakeSelfTimers } from "./clock-stubs";
@@ -17,22 +17,6 @@ if (typeof (globalThis as { WebSocket?: unknown }).WebSocket === "undefined") {
   };
 }
 
-function installSelfStub() {
-  const originalSelf = globalThis.self;
-  Object.assign(globalThis, {
-    self: {
-      setTimeout,
-      clearTimeout,
-    },
-  });
-
-  return {
-    restore() {
-      Object.assign(globalThis, { self: originalSelf });
-    },
-  };
-}
-
 function setSocketReadyState(
   runtimeState: ReturnType<typeof createBackgroundRuntimeState>,
   readyState: number,
@@ -46,7 +30,7 @@ function createControllerHarness() {
   // the "send now" branch on the live socket being OPEN, not just
   // `connection.connected`, so an online harness must expose an OPEN socket.
   setSocketReadyState(runtimeState, WebSocket.OPEN);
-  const sendToServerCalls: Array<unknown> = [];
+  const sendToServerCalls: ClientMessage[] = [];
   const rememberedSharedTabs: Array<{
     tabId?: number;
     videoUrl?: string | null;
@@ -85,7 +69,7 @@ function createControllerHarness() {
 }
 
 test("background share controller forwards a share without playback when content omits stale snapshot", async () => {
-  const selfHarness = installSelfStub();
+  const selfHarness = installFakeSelfTimers();
   const harness = createControllerHarness();
   harness.runtimeState.connection.connected = true;
   harness.runtimeState.room.roomCode = "ROOM01";
@@ -132,7 +116,7 @@ test("background share controller forwards a share without playback when content
 });
 
 test("background share controller distinguishes manual and auto pending local shares", async () => {
-  const selfHarness = installSelfStub();
+  const selfHarness = installFakeSelfTimers();
   const harness = createControllerHarness();
   harness.runtimeState.connection.connected = true;
   harness.runtimeState.room.roomCode = "ROOM01";
@@ -170,7 +154,7 @@ test("background share controller distinguishes manual and auto pending local sh
 });
 
 test("background share controller queues the share for reconnect when the socket is closing", async () => {
-  const selfHarness = installSelfStub();
+  const selfHarness = installFakeSelfTimers();
   const harness = createControllerHarness();
   // `connected` lags the socket: the close event has not dispatched yet, so the
   // background still believes it is online while the socket can no longer write.
@@ -214,7 +198,7 @@ test("background share controller queues the share for reconnect when the socket
 });
 
 test("background share controller keeps the member token for a second share during the reconnect window", async () => {
-  const selfHarness = installSelfStub();
+  const selfHarness = installFakeSelfTimers();
   const harness = createControllerHarness();
   // A previous CLOSING-window share already swapped in a CONNECTING replacement
   // socket, which clears `connected`. The session is still valid.
@@ -259,12 +243,13 @@ test("background share controller keeps the member token for a second share duri
   }
 });
 
-test("background share controller replaces a still-queued share when direct-sending a newer one", async () => {
-  const selfHarness = installSelfStub();
+test("background share controller sends only the latest queued share once rejoined", async () => {
+  const selfHarness = installFakeSelfTimers();
   const harness = createControllerHarness();
   // The replacement socket opened (connected + writable) but `room:joined` has
   // not returned yet, so a prior CLOSING-window share is still queued for the
   // pending rejoin flush.
+  harness.runtimeState.room.awaitingFreshRoomState = true;
   harness.runtimeState.connection.connected = true;
   setSocketReadyState(harness.runtimeState, WebSocket.OPEN);
   harness.runtimeState.room.roomCode = "ROOM01";
@@ -290,7 +275,8 @@ test("background share controller replaces a still-queued share when direct-send
     );
 
     assert.deepEqual(result, { ok: true });
-    // The newer video is sent directly over the OPEN socket.
+    assert.deepEqual(harness.sendToServerCalls, []);
+    harness.controller.onRoomEstablished(7);
     assert.deepEqual(harness.sendToServerCalls, [
       {
         type: "video:share",
@@ -304,20 +290,14 @@ test("background share controller replaces a still-queued share when direct-send
         },
       },
     ]);
-    // The stale queued share MUST be replaced with the latest one; otherwise the
-    // post-rejoin flush would re-send the old video and roll back this share.
-    assert.deepEqual(harness.runtimeState.room.pendingSharedVideo, {
-      videoId: "BV199W9zEEcH",
-      url: "https://www.bilibili.com/video/BV199W9zEEcH",
-      title: "New Video",
-    });
+    assert.equal(harness.runtimeState.room.pendingSharedVideo, null);
   } finally {
     selfHarness.restore();
   }
 });
 
 test("background share controller keeps the member token in the error-before-close window", async () => {
-  const selfHarness = installSelfStub();
+  const selfHarness = installFakeSelfTimers();
   const harness = createControllerHarness();
   // The socket `error` handler flipped `connected` false, but the socket lingers
   // in CLOSING until its `close` event dispatches. A manual share here must keep
@@ -360,7 +340,7 @@ test("background share controller keeps the member token in the error-before-clo
 });
 
 test("background share controller sends create request with protocolVersion when sharing outside a room", async () => {
-  const selfHarness = installSelfStub();
+  const selfHarness = installFakeSelfTimers();
   const harness = createControllerHarness();
   harness.runtimeState.connection.connected = true;
   harness.runtimeState.room.displayName = "Alice";
@@ -506,4 +486,246 @@ test("background share controller keeps a pending local share across a forward w
     timers.restore();
     clock.restore();
   }
+});
+
+function setupManualShare(t: test.TestContext, version = PROTOCOL_VERSION) {
+  const timers = installFakeSelfTimers();
+  t.after(timers.restore);
+  const harness = createControllerHarness();
+  const { controller, runtimeState } = harness;
+  runtimeState.connection.connected = true;
+  runtimeState.room.roomCode = "ROOM01";
+  runtimeState.room.memberToken = "member-token-1";
+  controller.onRoomEstablished(version);
+  const start = (tabId = 123) =>
+    controller.requestManualShare(async () => ({
+      ok: true,
+      payload: PENDING_SHARE_VIDEO,
+      tabId,
+    }));
+  function requestId(index: number) {
+    const message = harness.sendToServerCalls[index];
+    assert.equal(message.type, "video:share");
+    assert.ok(message.payload.shareRequestId);
+    return message.payload.shareRequestId;
+  }
+  function reply(shareRequestId: number, accepted = true) {
+    controller.handleShareReply({
+      type: "video:share-result",
+      payload: { shareRequestId, accepted },
+    });
+  }
+  return { ...harness, start, timers, requestId, reply };
+}
+
+test("only the latest manual write can confirm, even for the same URL without playback", async (t) => {
+  const h = setupManualShare(t);
+  const old = h.start();
+  await Promise.resolve();
+  const firstId = h.requestId(0);
+  const current = h.start(456);
+  assert.deepEqual(await old, {
+    ok: false,
+    error: "Replaced by a newer share request.",
+    outcome: "unconfirmed",
+  });
+  const secondId = h.requestId(1);
+  assert.notEqual(firstId, secondId);
+  h.controller.confirmShareSnapshot();
+  h.reply(firstId);
+  assert.equal(
+    h.controller.handleShareReply({
+      type: "error",
+      payload: {
+        shareRequestId: firstId,
+        code: "member_token_invalid",
+        message: "old",
+      },
+    }),
+    true,
+  );
+  h.controller.handleShareReply({
+    type: "error",
+    payload: { code: "rate_limited", message: "other operation" },
+  });
+  assert.equal(h.controller.hasActivePendingManualShare(), true);
+  assert.deepEqual(h.rememberedSharedTabs, []);
+  h.reply(secondId);
+  assert.deepEqual(await current, { ok: true, outcome: "confirmed" });
+  assert.deepEqual(h.rememberedSharedTabs, [
+    { tabId: 456, videoUrl: PENDING_SHARE_VIDEO.video.url },
+  ]);
+  assert.equal(h.timers.pending().length, 0);
+});
+
+test("rate limiting and deduplication terminate the share without rebinding the source", async (t) => {
+  const h = setupManualShare(t);
+  const limited = h.start();
+  await Promise.resolve();
+  h.controller.handleShareReply({
+    type: "error",
+    payload: {
+      shareRequestId: h.requestId(0),
+      code: "rate_limited",
+      message: "limited",
+    },
+  });
+  assert.deepEqual(await limited, {
+    ok: false,
+    error: "Too many requests. Try again later.",
+  });
+  assert.equal(h.controller.hasActivePendingManualShare(), false);
+  const ignored = h.start();
+  await Promise.resolve();
+  h.reply(h.requestId(1), false);
+  assert.deepEqual(await ignored, {
+    ok: false,
+    error: "The server ignored this duplicate share request.",
+  });
+  assert.equal(h.timers.pending().length, 0);
+  assert.deepEqual(h.rememberedSharedTabs, []);
+});
+
+test("only a flushed request on the rejoined socket can resolve an offline share", async (t) => {
+  const h = setupManualShare(t);
+  const { connection, room } = h.runtimeState;
+  connection.connected = false;
+  setSocketReadyState(h.runtimeState, WebSocket.CLOSING);
+  const queued = h.start();
+  await Promise.resolve();
+  assert.equal(h.sendToServerCalls.length, 0);
+  h.controller.confirmShareSnapshot();
+  connection.socketGeneration++;
+  room.awaitingFreshRoomState = true;
+  setSocketReadyState(h.runtimeState, WebSocket.OPEN);
+  const latest = h.start(456);
+  assert.equal((await queued).ok, false);
+  assert.equal(h.sendToServerCalls.length, 0);
+  room.memberToken = "new-member-token";
+  h.controller.onRoomEstablished(8);
+  assert.partialDeepStrictEqual(h.sendToServerCalls, [
+    { type: "video:share", payload: { memberToken: "new-member-token" } },
+  ]);
+  assert.equal(room.pendingSharedVideo, null);
+  assert.equal(
+    h.runtimeState.share.pendingLocalShareGeneration,
+    connection.socketGeneration,
+  );
+  const id = h.requestId(0);
+  connection.socketGeneration++;
+  h.reply(id);
+  assert.equal(h.controller.hasActivePendingManualShare(), true);
+  h.controller.clearPendingLocalShare(
+    "socket closed before share confirmation",
+  );
+  assert.equal((await latest).ok, false);
+  assert.equal(h.timers.pending().length, 0);
+});
+
+test("offline expiry drops the queue and a late receipt cannot beat a delayed timer", async (t) => {
+  const clock = installClockStubs({ wall: 0, monotonic: 0 });
+  t.after(clock.restore);
+  const h = setupManualShare(t);
+  setSocketReadyState(h.runtimeState, WebSocket.CLOSING);
+  const queued = h.start();
+  await Promise.resolve();
+  clock.clocks.monotonic += 10001;
+  h.timers.runAll();
+  assert.equal((await queued).ok, false);
+  setSocketReadyState(h.runtimeState, WebSocket.OPEN);
+  h.controller.onRoomEstablished(8);
+  assert.equal(h.sendToServerCalls.length, 0);
+  const sent = h.start();
+  await Promise.resolve();
+  clock.clocks.monotonic += 10001;
+  h.reply(h.requestId(0));
+  assert.deepEqual(await sent, {
+    ok: false,
+    error: "Confirmation timed out. Check the room status.",
+    outcome: "unconfirmed",
+  });
+  assert.equal(h.timers.pending().length, 0);
+});
+
+for (const action of ["create-room", "join-room", "leave-room"] as const) {
+  test(
+    action + " cancels both a delayed lookup and a queued manual share",
+    async (t) => {
+      const h = setupManualShare(t);
+      const reading = h.start();
+      h.controller.resetRoomLifecycleTransientState(action, action);
+      assert.equal((await reading).ok, false);
+      setSocketReadyState(h.runtimeState, WebSocket.CLOSING);
+      const queued = h.start();
+      await Promise.resolve();
+      h.controller.resetRoomLifecycleTransientState(action, action);
+      assert.equal((await queued).ok, false);
+      assert.equal(h.runtimeState.room.pendingSharedVideo, null);
+      assert.equal(h.runtimeState.share.pendingLocalShareGeneration, null);
+      assert.equal(h.sendToServerCalls.length, 0);
+      assert.equal(h.timers.pending().length, 0);
+    },
+  );
+}
+
+test("a legacy rejoin releases the button on send, without a receipt or a success claim", async (t) => {
+  const h = setupManualShare(t);
+  setSocketReadyState(h.runtimeState, WebSocket.CLOSING);
+  const queued = h.start();
+  await Promise.resolve();
+  setSocketReadyState(h.runtimeState, WebSocket.OPEN);
+  h.runtimeState.connection.socketGeneration++;
+  h.controller.onRoomEstablished(7);
+  assert.deepEqual(await queued, { ok: true, outcome: "sent" });
+  assert.deepEqual(h.sendToServerCalls, [
+    {
+      type: "video:share",
+      payload: {
+        memberToken: "member-token-1",
+        video: PENDING_SHARE_VIDEO.video,
+      },
+    },
+  ]);
+  h.controller.confirmShareSnapshot();
+  assert.equal(h.timers.pending().length, 0);
+});
+
+test("a newer share uses the outstanding room creation exactly once", async (t) => {
+  const h = setupManualShare(t);
+  const { room } = h.runtimeState;
+  room.roomCode = null;
+  room.memberToken = null;
+  const first = h.start();
+  await new Promise((resolve) => setImmediate(resolve));
+  const second = h.start(456);
+  assert.equal((await first).ok, false);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.sendToServerCalls.length, 1);
+  assert.equal(h.sendToServerCalls[0].type, "room:create");
+  room.roomCode = "ROOM02";
+  room.memberToken = "new-member-token";
+  h.controller.onRoomEstablished(8);
+  h.reply(h.requestId(1));
+  assert.deepEqual(await second, { ok: true, outcome: "confirmed" });
+});
+
+test("rejection while waiting for a suppressed rejoin snapshot requests fresh state", async (t) => {
+  const h = setupManualShare(t);
+  h.runtimeState.room.awaitingFreshRoomState = true;
+  const pending = h.start();
+  await Promise.resolve();
+  h.controller.handleShareReply({
+    type: "error",
+    payload: {
+      shareRequestId: h.requestId(0),
+      code: "rate_limited",
+      message: "limited",
+    },
+  });
+  assert.equal((await pending).ok, false);
+  assert.equal(h.controller.hasActivePendingLocalShare(), false);
+  assert.deepEqual(h.sendToServerCalls[1], {
+    type: "sync:request",
+    payload: { memberToken: "member-token-1" },
+  });
 });

@@ -84,9 +84,15 @@ export interface RoomMemberLeftMessage {
   };
 }
 
+export interface ShareResultMessage {
+  type: "video:share-result";
+  payload: { shareRequestId: number; accepted: boolean };
+}
+
 export interface ErrorMessage {
   type: "error";
   payload: {
+    shareRequestId?: number;
     code: ErrorCode;
     message: string;
   };
@@ -150,6 +156,7 @@ export type ServerMessage =
   | RoomStateMessage
   | RoomMemberJoinedMessage
   | RoomMemberLeftMessage
+  | ShareResultMessage
   | ErrorMessage
   | SyncPongMessage
   | ServerAnnouncementMessage;

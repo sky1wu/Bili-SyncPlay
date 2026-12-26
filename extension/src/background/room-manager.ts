@@ -141,8 +141,9 @@ export function executeFlushPendingShare(args: {
     pendingLocalShareUrl: string | null;
     pendingLocalShareGeneration: number | null;
   };
+  shareRequestId?: number;
   sendToServer: (message: ClientMessage) => void;
-}): void {
+}): boolean {
   const plan = flushPendingShare({
     pendingSharedVideo: args.roomSessionState.pendingSharedVideo,
     pendingSharedPlayback: args.roomSessionState.pendingSharedPlayback,
@@ -152,7 +153,7 @@ export function executeFlushPendingShare(args: {
     memberToken: args.roomSessionState.memberToken,
   });
   if (!plan.shouldFlush || !plan.video) {
-    return;
+    return false;
   }
   // memberToken is guaranteed non-null when plan.shouldFlush is true
   args.sendToServer({
@@ -160,6 +161,9 @@ export function executeFlushPendingShare(args: {
     payload: {
       memberToken: args.roomSessionState.memberToken!,
       video: plan.video,
+      ...(args.shareRequestId === undefined
+        ? {}
+        : { shareRequestId: args.shareRequestId }),
       ...(plan.playback ? { playback: plan.playback } : {}),
     },
   });
@@ -177,4 +181,5 @@ export function executeFlushPendingShare(args: {
     args.shareState.pendingLocalShareGeneration =
       args.connectionState.socketGeneration;
   }
+  return true;
 }

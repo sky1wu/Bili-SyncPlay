@@ -4,6 +4,7 @@ import type {
   ServerMessage,
   ClientMessage,
 } from "@bili-syncplay/protocol";
+import type { ShareController } from "./share-controller";
 import { PROTOCOL_VERSION } from "@bili-syncplay/protocol";
 import type { BackgroundToContentMessage } from "../shared/messages";
 import {
@@ -66,7 +67,8 @@ export function createRoomSessionController(args: {
     action: RoomLifecycleAction,
     reason: string,
   ) => void;
-  flushPendingShare: () => void;
+  onRoomEstablished: ShareController["onRoomEstablished"];
+  handleShareReply: ShareController["handleShareReply"];
   ensureSharedVideoOpen: (state: RoomState) => Promise<void>;
   notifyContentScripts: (message: BackgroundToContentMessage) => Promise<void>;
   compensateRoomState: (state: RoomState, anchorAtMs?: number) => RoomState;
@@ -76,7 +78,7 @@ export function createRoomSessionController(args: {
     roomCode: string,
     relayAnchorMs?: number,
   ) => void;
-  clearPendingLocalShare: (reason: string) => void;
+  confirmShareSnapshot: () => void;
   expirePendingLocalShareIfNeeded: () => void;
   /**
    * Asked of the share controller rather than re-derived here: the marker's
@@ -421,8 +423,8 @@ export function createRoomSessionController(args: {
         args.roomSessionState.memberId = message.payload.memberId;
         args.connectionState.lastError = null;
         syncProfileAfterRoomEstablished();
+        args.onRoomEstablished(message.payload.serverProtocolVersion);
         await args.persistState();
-        args.flushPendingShare();
         args.notifyAll();
         return;
       case "room:joined":
@@ -440,8 +442,8 @@ export function createRoomSessionController(args: {
         args.connectionState.lastError = null;
         settlePendingJoinAttempt("joined");
         syncProfileAfterRoomEstablished();
+        args.onRoomEstablished(message.payload.serverProtocolVersion);
         await args.persistState();
-        args.flushPendingShare();
         args.notifyAll();
         return;
       case "room:playback-updated":
@@ -520,7 +522,13 @@ export function createRoomSessionController(args: {
           message.payload.member,
         );
         return;
+      case "video:share-result":
       case "error":
+        if (
+          args.handleShareReply(message) ||
+          message.type === "video:share-result"
+        )
+          return;
         args.connectionState.lastError = localizeServerError(
           message.payload.code,
           message.payload.message,
@@ -706,11 +714,7 @@ export function createRoomSessionController(args: {
     args.connectionState.lastError = null;
 
     if (!delivery.delta && decision.confirmedPendingLocalShare) {
-      args.log(
-        "background",
-        `Confirmed shared video switch to ${args.shareState.pendingLocalShareUrl}`,
-      );
-      args.clearPendingLocalShare("share confirmation received");
+      args.confirmShareSnapshot();
     }
 
     await args.persistState();

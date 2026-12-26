@@ -4,7 +4,6 @@ import {
 } from "@bili-syncplay/protocol";
 import type { BackgroundToContentMessage } from "../shared/messages";
 import { normalizeSharedVideoUrl } from "../shared/url";
-import { resetRoomLifecycleTransientState } from "./room-state";
 import {
   toConnectionCheckUrl as buildConnectionCheckUrl,
   toHealthcheckUrl as buildHealthcheckUrl,
@@ -20,7 +19,6 @@ import { createClockController } from "./clock-controller";
 import { createDiagnosticsController } from "./diagnostics-controller";
 import { createMessageController } from "./message-controller";
 import { createOutgoingMessageController } from "./outgoing-message-controller";
-import { executeFlushPendingShare } from "./room-manager";
 import { createPopupStateController } from "./popup-state-controller";
 import { createRoomSessionController } from "./room-session-controller";
 import {
@@ -111,7 +109,7 @@ const shareController = createShareController({
   roomSessionState,
   shareState,
   log: (scope, message) => diagnosticsController.log(scope, message),
-  sendToServer: (message) => sendToServer(message as ClientMessage),
+  sendToServer,
   connect: () => socketController.connect(),
   persistState,
   notifyAll,
@@ -129,15 +127,16 @@ const roomSessionController = createRoomSessionController({
   connect: () => socketController.connect(),
   disconnectSocket,
   resetReconnectState: () => socketController.resetReconnectState(),
-  resetRoomLifecycleTransientState: doResetRoomLifecycleTransientState,
-  flushPendingShare,
+  resetRoomLifecycleTransientState:
+    shareController.resetRoomLifecycleTransientState,
+  onRoomEstablished: shareController.onRoomEstablished,
+  handleShareReply: shareController.handleShareReply,
   ensureSharedVideoOpen: () => tabController.ensureSharedVideoOpen(),
   notifyContentScripts,
   compensateRoomState: (state, anchorAtMs) =>
     clockController.compensateRoomState(state, anchorAtMs),
   markPlaybackArrival: clockController.markPlaybackArrival,
-  clearPendingLocalShare: (reason) =>
-    shareController.clearPendingLocalShare(reason),
+  confirmShareSnapshot: shareController.confirmShareSnapshot,
   expirePendingLocalShareIfNeeded: () =>
     shareController.expirePendingLocalShareIfNeeded(),
   getActivePendingLocalShareUrl: () =>
@@ -429,15 +428,6 @@ function updateClockOffset(
   );
 }
 
-function flushPendingShare(): void {
-  executeFlushPendingShare({
-    roomSessionState,
-    connectionState,
-    shareState,
-    sendToServer,
-  });
-}
-
 function disconnectSocket(): void {
   executeDisconnectSocket({
     connectionState,
@@ -446,17 +436,6 @@ function disconnectSocket(): void {
     stopClockSyncTimer: () => clockController.stopClockSyncTimer(),
     clearPendingLocalShare: (reason) =>
       shareController.clearPendingLocalShare(reason),
-  });
-}
-
-function doResetRoomLifecycleTransientState(
-  action: Parameters<typeof resetRoomLifecycleTransientState>[0],
-  reason: string,
-): void {
-  resetRoomLifecycleTransientState(action, reason, {
-    shareState,
-    roomSessionState,
-    log: (message) => diagnosticsController.log("background", message),
   });
 }
 

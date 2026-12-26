@@ -31,6 +31,7 @@ import {
   isPlaybackPlayState,
   isRecord,
   isRoomCode,
+  isShareRequestId,
   isString,
   isToken,
   isVideoId,
@@ -200,6 +201,8 @@ export function isErrorMessage(value: unknown): value is ErrorMessage {
     isRecord(value) &&
     value.type === "error" &&
     isRecord(value.payload) &&
+    (value.payload.shareRequestId === undefined ||
+      isShareRequestId(value.payload.shareRequestId)) &&
     isBoundedString(value.payload.code, 32) &&
     isBoundedString(value.payload.message, TITLE_MAX_LENGTH)
   );
@@ -274,6 +277,12 @@ export function isServerMessage(value: unknown): value is ServerMessage {
       return isRoomMemberJoinedMessage(value);
     case "room:member-left":
       return isRoomMemberLeftMessage(value);
+    case "video:share-result":
+      return (
+        isRecord(value.payload) &&
+        isShareRequestId(value.payload.shareRequestId) &&
+        typeof value.payload.accepted === "boolean"
+      );
     case "error":
       return isErrorMessage(value);
     case "sync:pong":

@@ -752,3 +752,24 @@ test("v7 playback deltas require a valid snapshot, revision and nonnegative deli
   ])
     assert.equal(valid(fields), false);
 });
+
+test("share receipts require a request ID and an explicit write result, errors may omit the ID", () => {
+  const reply = (shareRequestId: unknown, accepted: unknown) => ({
+    type: "video:share-result",
+    payload: { shareRequestId, accepted },
+  });
+  const error = (shareRequestId: unknown) => ({
+    type: "error",
+    payload: { shareRequestId, code: "rate_limited", message: "limited" },
+  });
+  for (const accepted of [true, false])
+    assert.equal(isServerMessage(reply(1, accepted)), true);
+  assert.equal(isServerMessage(reply(undefined, true)), false);
+  assert.equal(isServerMessage(reply(1, 1)), false);
+  for (const id of [undefined, 1])
+    assert.equal(isServerMessage(error(id)), true);
+  for (const id of [0, -1, 0.1, "1", null, 2 ** 53]) {
+    assert.equal(isServerMessage(reply(id, true)), false);
+    assert.equal(isServerMessage(error(id)), false);
+  }
+});

@@ -179,6 +179,19 @@ function createControllerHarness(
       },
     },
     shareController: {
+      async requestManualShare(readVideo) {
+        const response = await readVideo();
+        const result =
+          response.ok && response.payload
+            ? await this.queueOrSendSharedVideo(
+                response.payload,
+                response.tabId,
+              )
+            : { ok: false as const, error: response.error ?? "read failed" };
+        if (!result.ok) connectionState.lastError = result.error;
+        calls.notifyAll++;
+        return result;
+      },
       async getActiveVideoPayload() {
         return {
           ok: true,
