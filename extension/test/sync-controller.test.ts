@@ -2960,6 +2960,113 @@ async function echoOwnState(
   );
 }
 
+function createPausedScrubHarness() {
+  const { harness, video, sharedVideo } = createDedupeHarness();
+  const state = harness.runtimeState;
+  state.activeRoomCode = "ROOM01";
+  state.explicitSeekOriginPlayState = "paused";
+  const sent: PlaybackState[] = [];
+  harness.setSendPlaybackUpdateOverride(async (payload) => {
+    sent.push(payload);
+    return { ok: true };
+  });
+  const seek = async (time: number) => {
+    state.lastExplicitUserAction = { kind: "seek", at: 20_000 };
+    video.currentTime = time;
+    for (const source of ["seeking", "seeked", "canplay"] as const)
+      await harness.controller.broadcastPlayback(video, source);
+  };
+  const timers = installWindowStub();
+  const flush = async () => {
+    // Run even cancelled callbacks to exercise the generation/identity check.
+    for (const callback of timers.scheduled.splice(0)) callback();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  };
+  return { harness, state, sharedVideo, sent, video, seek, flush, timers };
+}
+
+test("paused scrubs coalesce while the uplink is held and stop on the final room echo", async (t) => {
+  const { harness, state, sent, seek, flush, timers } =
+    createPausedScrubHarness();
+  t.after(timers.restore);
+  for (const position of [10, 15, 20, 25, 30, 35, 40, 45]) await seek(position);
+  assert.equal(state.pendingLocalPlaybackOverride?.targetTime, 45);
+  await echoOwnState(harness, sent[0]);
+  await flush();
+  assert.deepEqual(
+    sent.map((p) => p.currentTime),
+    [10, 45],
+  );
+  assert.ok(
+    sent.every(
+      (p) => p.playState === "paused" && p.syncIntent === "explicit-seek",
+    ),
+  );
+  await echoOwnState(harness, sent[1]);
+  await flush();
+  assert.equal(sent.length, 2);
+});
+
+test("an unconfirmed paused scrub retries only the latest target once, including a reversal", async (t) => {
+  const { harness, sent, seek, flush, timers } = createPausedScrubHarness();
+  t.after(timers.restore);
+  await seek(5);
+  await echoOwnState(harness, sent[0]);
+  await flush();
+  await seek(30);
+  await seek(5);
+  await flush();
+  await flush();
+  await flush();
+  assert.deepEqual(
+    sent.map((p) => p.currentTime),
+    [5, 30, 5, 5],
+  );
+  assert.ok(sent[3].seq > sent[2].seq);
+});
+
+for (const interruption of ["leave", "switch video", "new action", "destroy"]) {
+  test(
+    "a paused scrub cannot outlive " + interruption + " during page resolution",
+    async (t) => {
+      const { harness, state, sharedVideo, sent, seek, timers } =
+        createPausedScrubHarness();
+      t.after(timers.restore);
+      await seek(10);
+      await seek(45);
+      let resolve!: (video: SharedVideo) => void;
+      harness.setCurrentPlaybackVideoOverride(
+        () =>
+          new Promise((done) => {
+            resolve = done;
+          }),
+      );
+      timers.scheduled.at(-1)!();
+      switch (interruption) {
+        case "leave":
+          state.activeRoomCode = null;
+          harness.controller.resetPlaybackSyncState("room cleared");
+          break;
+        case "switch video":
+          state.activeSharedUrl = "https://www.bilibili.com/video/BV1xx411c7mE";
+          break;
+        case "new action":
+          state.lastExplicitUserAction = { kind: "play", at: 20_010 };
+          break;
+        case "destroy":
+          harness.controller.destroy();
+          break;
+      }
+      resolve(sharedVideo);
+      await new Promise<void>((done) => setImmediate(done));
+      assert.deepEqual(
+        sent.map((p) => p.currentTime),
+        [10],
+      );
+    },
+  );
+}
+
 test("sync controller collapses repeats once the room has echoed the state", async () => {
   const { harness, video } = createDedupeHarness();
 

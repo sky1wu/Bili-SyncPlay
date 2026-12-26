@@ -42,6 +42,7 @@ export async function link(run: Run, backend: string, origin: string) {
   const timers = new Set<NodeJS.Timeout>();
   let schedule: ReturnType<typeof createSchedule> | undefined;
   let since = 0;
+  let uplink: Array<() => void> | undefined;
   const state = {
     backend,
     offline: false,
@@ -56,6 +57,14 @@ export async function link(run: Run, backend: string, origin: string) {
           : name
             ? createSchedule(name)
             : undefined;
+    },
+    holdUplink() {
+      uplink = [];
+      return () => {
+        const queue = uplink;
+        uplink = undefined;
+        for (const deliver of queue ?? []) deliver();
+      };
     },
     drop() {
       for (const ws of sockets) ws.terminate();
@@ -178,6 +187,10 @@ export async function link(run: Run, backend: string, origin: string) {
           entry.sent = performance.now();
           to.send(data, { binary: false });
         };
+        if (up && uplink) {
+          uplink.push(deliver);
+          return;
+        }
         const due =
           !up && schedule
             ? schedule(at, at - since, !!v, v?.playState === "playing")
