@@ -329,7 +329,7 @@ export function createRoomService(options: {
     memberToken: string,
     video: SharedVideo,
     playback?: PlaybackState,
-  ) => Promise<{ room: PersistedRoom }>;
+  ) => Promise<{ room: PersistedRoom; accepted: boolean }>;
   updatePlaybackForSession: (
     session: Session,
     memberToken: string,
@@ -2508,7 +2508,7 @@ export function createRoomService(options: {
           sessionId: session.id,
           actorId,
         });
-        return { room: access.persistedRoom };
+        return { room: access.persistedRoom, accepted: false };
       }
 
       let room: PersistedRoom | null;
@@ -2604,7 +2604,7 @@ export function createRoomService(options: {
         result: "ok",
       });
 
-      return { room };
+      return { room, accepted: true };
     },
 
     async updatePlaybackForSession(session, memberToken, playback) {

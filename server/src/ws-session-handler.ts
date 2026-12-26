@@ -4,6 +4,7 @@ import type { Duplex } from "node:stream";
 import { type RawData, type WebSocket, WebSocketServer } from "ws";
 import {
   isClientMessage,
+  getShareRequestId,
   type ClientMessage,
   type ErrorCode,
   type ServerMessage,
@@ -43,8 +44,9 @@ export function sendError(
   socket: WebSocket,
   code: ErrorCode,
   message: string,
+  shareRequestId?: number,
 ): void {
-  send(socket, { type: "error", payload: { code, message } });
+  send(socket, { type: "error", payload: { code, message, shareRequestId } });
 }
 
 export function rejectUpgrade(
@@ -292,6 +294,7 @@ export function createWsConnectionHandler(args: {
               socket,
               "invalid_message",
               INVALID_CLIENT_MESSAGE_MESSAGE,
+              getShareRequestId(parsed, session.protocolVersion),
             );
             countInvalidMessage(
               session,
@@ -313,7 +316,12 @@ export function createWsConnectionHandler(args: {
               result: "error",
               error: error instanceof Error ? error.message : "unknown_error",
             });
-            sendError(socket, "internal_error", INTERNAL_SERVER_ERROR_MESSAGE);
+            sendError(
+              socket,
+              "internal_error",
+              INTERNAL_SERVER_ERROR_MESSAGE,
+              getShareRequestId(parsed, session.protocolVersion),
+            );
           }
         });
     });

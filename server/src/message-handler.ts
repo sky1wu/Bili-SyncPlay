@@ -1,4 +1,8 @@
-import type { ClientMessage, ErrorCode } from "@bili-syncplay/protocol";
+import {
+  getShareRequestId,
+  type ClientMessage,
+  type ErrorCode,
+} from "@bili-syncplay/protocol";
 import type { WebSocket } from "ws";
 import { performance } from "node:perf_hooks";
 import type {
@@ -88,7 +92,7 @@ export function createMessageHandler(options: {
             ClientMessage,
             { type: "video:share" }
           >["payload"]["playback"],
-    ) => Promise<{ room: { code: string } }>;
+    ) => Promise<{ room: { code: string }; accepted: boolean }>;
     updatePlaybackForSession: (
       session: Session,
       memberToken: string,
@@ -904,6 +908,7 @@ export function createMessageHandler(options: {
       );
     }
     const socket = session.socket;
+    const shareRequestId = getShareRequestId(message, session.protocolVersion);
 
     try {
       switch (message.type) {
@@ -1206,17 +1211,30 @@ export function createMessageHandler(options: {
             )
           ) {
             handleRateLimitedMessage(session, message.type);
-            sendError(socket, "rate_limited", RATE_LIMITED_MESSAGE);
+            sendError(
+              socket,
+              "rate_limited",
+              RATE_LIMITED_MESSAGE,
+              shareRequestId,
+            );
             return;
           }
 
           await measureMessageHandling("video:share", async () => {
-            const { room } = await roomService.shareVideoForSession(
+            const { room, accepted } = await roomService.shareVideoForSession(
               session,
               message.payload.memberToken,
               message.payload.video,
               message.payload.playback,
             );
+            // Only the writer knows whether this request committed. A later
+            // room snapshot may describe a different request for the same URL.
+            if (shareRequestId !== undefined) {
+              send(socket, {
+                type: "video:share-result",
+                payload: { shareRequestId, accepted },
+              });
+            }
             await firePublishRoomEvent(
               {
                 type: "room_state_updated",
@@ -1334,7 +1352,7 @@ export function createMessageHandler(options: {
       if (error instanceof RoomServiceError) {
         const code: ErrorCode = error.code;
         const errorMessage = error.message;
-        sendError(socket, code, errorMessage);
+        sendError(socket, code, errorMessage, shareRequestId);
         if (error.reason === "internal_error") {
           logEvent("room_persist_failed", {
             sessionId: session.id,

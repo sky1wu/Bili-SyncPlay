@@ -4,6 +4,7 @@ import type {
   ServerMessage,
   ClientMessage,
 } from "@bili-syncplay/protocol";
+import type { ShareController } from "./share-controller";
 import { PROTOCOL_VERSION } from "@bili-syncplay/protocol";
 import type { BackgroundToContentMessage } from "../shared/messages";
 import {
@@ -67,7 +68,8 @@ export function createRoomSessionController(args: {
     action: RoomLifecycleAction,
     reason: string,
   ) => void;
-  flushPendingShare: () => void;
+  onRoomEstablished: ShareController["onRoomEstablished"];
+  handleShareReply: ShareController["handleShareReply"];
   ensureSharedVideoOpen: (state: RoomState) => Promise<void>;
   notifyContentScripts: (message: BackgroundToContentMessage) => Promise<void>;
   compensateRoomState: (state: RoomState, anchorAtMs?: number) => RoomState;
@@ -77,7 +79,7 @@ export function createRoomSessionController(args: {
     roomCode: string,
     relayAnchorMs?: number,
   ) => void;
-  clearPendingLocalShare: (reason: string) => void;
+  confirmShareSnapshot: () => void;
   expirePendingLocalShareIfNeeded: () => void;
   /**
    * Asked of the share controller rather than re-derived here: the marker's
@@ -391,6 +393,7 @@ export function createRoomSessionController(args: {
     clearPendingMemberDeltas();
     stopWaitingForBootstrapRoomState();
     args.connectionState.lastError = error;
+    args.resetRoomLifecycleTransientState("join-room", "join failed");
     finishJoin();
     args.notifyAll();
   }
@@ -421,8 +424,8 @@ export function createRoomSessionController(args: {
         args.roomSessionState.memberId = message.payload.memberId;
         args.connectionState.lastError = null;
         syncProfileAfterRoomEstablished();
+        args.onRoomEstablished(message.payload.serverProtocolVersion);
         await args.persistState();
-        args.flushPendingShare();
         args.notifyAll();
         return;
       case "room:joined":
@@ -444,8 +447,8 @@ export function createRoomSessionController(args: {
         args.connectionState.lastError = null;
         finishJoin();
         syncProfileAfterRoomEstablished();
+        args.onRoomEstablished(message.payload.serverProtocolVersion);
         await args.persistState();
-        args.flushPendingShare();
         args.notifyAll();
         return;
       case "room:playback-updated":
@@ -526,13 +529,21 @@ export function createRoomSessionController(args: {
           message.payload.member,
         );
         return;
+      case "video:share-result":
+        args.handleShareReply(message);
+        return;
       case "error": {
         args.logServerError(message.payload.code, message.payload.message);
+        // A tagged error belongs to a share, never to a newer join. Only
+        // untagged errors outside an explicit join can reject a queued share.
+        const tagged = message.payload.shareRequestId !== undefined;
+        if ((tagged || !pendingJoin) && args.handleShareReply(message)) return;
         // A manual join sends no member credentials. Errors requiring a
         // membership, or arriving before the send, cannot reject it.
         if (
           pendingJoin &&
-          (!args.roomSessionState.pendingJoinRequestSent ||
+          (tagged ||
+            !args.roomSessionState.pendingJoinRequestSent ||
             message.payload.code === "not_in_room" ||
             message.payload.code === "member_token_invalid")
         )
@@ -702,11 +713,7 @@ export function createRoomSessionController(args: {
     args.connectionState.lastError = null;
 
     if (!delivery.delta && decision.confirmedPendingLocalShare) {
-      args.log(
-        "background",
-        `Confirmed shared video switch to ${args.shareState.pendingLocalShareUrl}`,
-      );
-      args.clearPendingLocalShare("share confirmation received");
+      args.confirmShareSnapshot();
     }
 
     await args.persistState();

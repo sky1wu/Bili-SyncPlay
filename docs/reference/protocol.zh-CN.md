@@ -8,8 +8,8 @@
 
 | 常量                       | 位置                                    | 当前值 | 含义                                              |
 | -------------------------- | --------------------------------------- | ------ | ------------------------------------------------- |
-| `PROTOCOL_VERSION`         | `packages/protocol/src/types/common.ts` | `7`    | 扩展在 `room:create` / `room:join` 中携带的版本号 |
-| `CURRENT_PROTOCOL_VERSION` | `server/src/messages.ts`                | `7`    | 服务端当前使用的版本                              |
+| `PROTOCOL_VERSION`         | `packages/protocol/src/types/common.ts` | `8`    | 扩展在 `room:create` / `room:join` 中携带的版本号 |
+| `CURRENT_PROTOCOL_VERSION` | `server/src/messages.ts`                | `8`    | 服务端当前使用的版本                              |
 | `MIN_PROTOCOL_VERSION`     | `server/src/messages.ts`                | `1`    | 服务端仍接受的最老客户端版本                      |
 
 客户端在 `room:create` / `room:join` 的 payload 中携带 `protocolVersion`；低于 `MIN_PROTOCOL_VERSION` 的客户端会被以 `unsupported_protocol_version` 错误码拒绝。未携带 `protocolVersion` 的旧客户端按 `server/src/messages.ts` 中的兼容策略处理。
@@ -58,16 +58,16 @@
 
 ## 客户端消息（`ClientMessage`）
 
-| 类型              | Payload                                                                 | 鉴权          | 用途                                    |
-| ----------------- | ----------------------------------------------------------------------- | ------------- | --------------------------------------- |
-| `room:create`     | `{ displayName?, protocolVersion? }?`                                   | —             | 创建房间                                |
-| `room:join`       | `{ roomCode, joinToken, memberToken?, displayName?, protocolVersion? }` | `joinToken`   | 加入房间（带旧 `memberToken` 时为重连） |
-| `profile:update`  | `{ memberToken, displayName }`                                          | `memberToken` | 修改昵称                                |
-| `room:leave`      | `{ memberToken? }?`                                                     | `memberToken` | 离开当前房间                            |
-| `video:share`     | `{ memberToken, video: SharedVideo, playback?: PlaybackState }`         | `memberToken` | 分享 / 替换房间共享视频                 |
-| `playback:update` | `{ memberToken, playback: PlaybackState }`                              | `memberToken` | 广播播放状态变化                        |
-| `sync:request`    | `{ memberToken }`                                                       | `memberToken` | 请求当前房间状态                        |
-| `sync:ping`       | `{ clientSendTime }`                                                    | —             | 时钟偏移探测                            |
+| 类型              | Payload                                                                                  | 鉴权          | 用途                                    |
+| ----------------- | ---------------------------------------------------------------------------------------- | ------------- | --------------------------------------- |
+| `room:create`     | `{ displayName?, protocolVersion? }?`                                                    | —             | 创建房间                                |
+| `room:join`       | `{ roomCode, joinToken, memberToken?, displayName?, protocolVersion? }`                  | `joinToken`   | 加入房间（带旧 `memberToken` 时为重连） |
+| `profile:update`  | `{ memberToken, displayName }`                                                           | `memberToken` | 修改昵称                                |
+| `room:leave`      | `{ memberToken? }?`                                                                      | `memberToken` | 离开当前房间                            |
+| `video:share`     | `{ memberToken, video: SharedVideo, playback?: PlaybackState, shareRequestId?: number }` | `memberToken` | 分享 / 替换房间共享视频                 |
+| `playback:update` | `{ memberToken, playback: PlaybackState }`                                               | `memberToken` | 广播播放状态变化                        |
+| `sync:request`    | `{ memberToken }`                                                                        | `memberToken` | 请求当前房间状态                        |
+| `sync:ping`       | `{ clientSendTime }`                                                                     | —             | 时钟偏移探测                            |
 
 ## 服务端消息（`ServerMessage`）
 
@@ -79,9 +79,16 @@
 | `room:playback-updated` | `{ roomCode, roomVersion, playback, playbackAgeMs?, relayElapsedMs? }`   | v7 起的播放增量                                                                       |
 | `room:member-joined`    | `{ roomCode, member: RoomMember }`                                       | 成员加入（增量消息，发给 `protocolVersion >= 2` 客户端）                              |
 | `room:member-left`      | `{ roomCode, member: RoomMember }`                                       | 成员离开（增量消息，发给 `protocolVersion >= 2` 客户端）                              |
-| `error`                 | `{ code: ErrorCode, message }`                                           | 请求失败                                                                              |
+| `video:share-result`    | `{ shareRequestId, accepted }`                                           | 仅发给请求方的分享回执（v8+）                                                         |
+| `error`                 | `{ code: ErrorCode, message, shareRequestId?: number }`                  | 请求失败                                                                              |
 | `sync:pong`             | `{ clientSendTime, serverReceiveTime, serverSendTime }`                  | 时钟偏移探测响应                                                                      |
 | `server:announcement`   | `{ announcement: Announcement \| null }`                                 | 当前生效的运营公告，`null` 表示没有（发给 `protocolVersion >= 5` 客户端）             |
+
+### 分享回执（v8）
+
+先更新服务端，再更新扩展。双方均支持 v8 时，手动分享附带连接内唯一的正安全整数 `shareRequestId`，仅用于关联回复，不参与去重，也不进入房间状态。服务器只向请求连接返回 `video:share-result`。写入成功时 `accepted` 为真，重复请求未写入时为假。限流等拒绝沿用 `error` 并带回原 ID。回执只确认写入，不保证其他成员已收到广播。
+
+扩展从读取标签页起最多等待 10 秒，排队、发送和同 URL 的房间快照均不能确认请求。超时会丢弃尚未发送的分享，已发送的写入仍可能生效。替换请求或离房后忽略旧回执。对端为 v1–v7 或未声明版本时沿用原分享流程，页面只提示已发送。
 
 ### 成员增量消息
 

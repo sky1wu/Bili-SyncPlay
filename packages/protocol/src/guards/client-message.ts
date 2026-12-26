@@ -11,6 +11,7 @@ import type {
   SyncRequestMessage,
 } from "../types/client-message.js";
 import type { PlaybackState, SharedVideo } from "../types/domain.js";
+import { SHARE_RECEIPT_PROTOCOL_VERSION } from "../types/common.js";
 import { isPlaybackSyncIntent } from "../types/domain.js";
 import {
   isActorId,
@@ -20,6 +21,7 @@ import {
   isPlaybackPlayState,
   isRecord,
   isRoomCode,
+  isShareRequestId,
   isString,
   isToken,
   isVideoId,
@@ -154,6 +156,8 @@ function isShareVideoPayload(
   return (
     isRecord(value) &&
     isToken(value.memberToken) &&
+    (value.shareRequestId === undefined ||
+      isShareRequestId(value.shareRequestId)) &&
     isSharedVideo(value.video) &&
     (value.playback === undefined || isPlaybackState(value.playback))
   );
@@ -240,4 +244,21 @@ export function isClientMessage(value: unknown): value is ClientMessage {
     default:
       return false;
   }
+}
+
+/** A malformed share may still have a valid address for its rejection. */
+export function getShareRequestId(
+  message: unknown,
+  protocolVersion = 1,
+): number | undefined {
+  if (
+    protocolVersion < SHARE_RECEIPT_PROTOCOL_VERSION ||
+    !isRecord(message) ||
+    message.type !== "video:share" ||
+    !isRecord(message.payload)
+  )
+    return undefined;
+  return isShareRequestId(message.payload.shareRequestId)
+    ? message.payload.shareRequestId
+    : undefined;
 }

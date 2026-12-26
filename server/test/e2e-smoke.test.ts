@@ -121,6 +121,8 @@ function checkRelayTime(message: Record<string, unknown>, version: number) {
 
 for (const [ownerVersion, joinerVersion] of [
   [PROTOCOL_VERSION, PROTOCOL_VERSION],
+  [7, PROTOCOL_VERSION],
+  [PROTOCOL_VERSION, 7],
   [6, PROTOCOL_VERSION],
   [5, PROTOCOL_VERSION],
   [PROTOCOL_VERSION, 5],
@@ -202,6 +204,7 @@ async function runSmoke(ownerVersion: number, joinerVersion: number) {
         type: "video:share",
         payload: {
           memberToken: createdPayload.memberToken,
+          shareRequestId: 42,
           video: {
             videoId: "BV1xx411c7mD",
             url: videoUrl,
@@ -222,6 +225,15 @@ async function runSmoke(ownerVersion: number, joinerVersion: number) {
     );
 
     const ownerSharedState = await ownerMsg.next("room:state");
+    if (ownerVersion >= 8) {
+      assert.deepEqual((await ownerMsg.next("video:share-result")).payload, {
+        shareRequestId: 42,
+        accepted: true,
+      });
+    } else {
+      await ownerMsg.absent("video:share-result");
+    }
+    await joinerMsg.absent("video:share-result");
     checkRelayTime(ownerSharedState, ownerVersion);
     assert.equal(
       (ownerSharedState.payload as { sharedVideo?: { title?: string } })
@@ -330,3 +342,55 @@ async function runSmoke(ownerVersion: number, joinerVersion: number) {
     await srv.close();
   }
 }
+
+test("share receipts identify committed writes, duplicates and rejections on the requesting socket only", async () => {
+  const srv = await startSmokeServer();
+  const socket = await connect(srv.wsUrl);
+  const messages = collector(socket);
+  try {
+    socket.send(
+      JSON.stringify({ type: "room:create", payload: { protocolVersion: 8 } }),
+    );
+    const created = await messages.next("room:created");
+    const { memberToken } = created.payload as { memberToken: string };
+    await messages.next("room:state");
+    const share = (shareRequestId: number, token = memberToken) =>
+      socket.send(
+        JSON.stringify({
+          type: "video:share",
+          payload: {
+            memberToken: token,
+            shareRequestId,
+            video: {
+              videoId: "BV1xx411c7mD",
+              url: "https://www.bilibili.com/video/BV1xx411c7mD",
+              title: "Video",
+            },
+          },
+        }),
+      );
+    share(1);
+    share(2);
+    share(3, "invalid-member-token");
+    share(4);
+    for (const id of [1, 2]) {
+      assert.deepEqual((await messages.next("video:share-result")).payload, {
+        shareRequestId: id,
+        accepted: id === 1,
+      });
+    }
+    for (const [shareRequestId, code] of [
+      [3, "member_token_invalid"],
+      [4, "rate_limited"],
+    ]) {
+      assert.partialDeepStrictEqual((await messages.next("error")).payload, {
+        shareRequestId,
+        code,
+      });
+    }
+    await messages.absent("video:share-result");
+  } finally {
+    await closeSocket(socket);
+    await srv.close();
+  }
+});
