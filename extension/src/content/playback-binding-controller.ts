@@ -297,9 +297,18 @@ export function createPlaybackBindingController(args: {
     classifyUnobservedPauseAsBuffer(video);
     void args.broadcastPlayback(video, eventSource);
     if (followUpMs) {
-      const playerSessionGeneration = args.runtimeState.playerSessionGeneration;
+      // A drag schedules many seeked/canplay callbacks. Once a newer action
+      // owns the element, only its own follow-up should report the live state.
+      const {
+        playerSessionGeneration,
+        playbackContextGeneration,
+        lastExplicitUserAction,
+      } = args.runtimeState;
       window.setTimeout(() => {
         if (
+          lastExplicitUserAction !== args.runtimeState.lastExplicitUserAction ||
+          playbackContextGeneration !==
+            args.runtimeState.playbackContextGeneration ||
           playerSessionGeneration !==
             args.runtimeState.playerSessionGeneration ||
           getVideoElement() !== video

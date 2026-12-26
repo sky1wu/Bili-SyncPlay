@@ -50,8 +50,8 @@ import type {
 
 /** Tolerance for treating two broadcast positions as the same frozen instant. */
 const DUPLICATE_BROADCAST_TIME_EPSILON_SECONDS = 0.05;
-const PAUSED_SEEK_QUIET_MS = 100;
-const PAUSED_SEEK_RETRY_MS = 500;
+const SEEK_QUIET_MS = 100;
+const SEEK_RETRY_MS = 500;
 
 export interface SyncController {
   resetPlaybackSyncState(reason: string): void;
@@ -348,18 +348,18 @@ export function createSyncController(args: {
     debugLog: args.debugLog,
   });
 
-  // A paused slider has no timeupdate heartbeat. Send the first position
-  // immediately, then keep just the latest target until the burst goes quiet.
+  // A playing slider can exhaust the burst budget before a following pause.
+  // Send the first position immediately and the latest once the burst ends.
   // A silent drop still gets a bounded retry; only the room confirms delivery.
   let lastDispatchedSeq = -1;
-  let pausedSeek: { timer: number; seq: number } | null = null;
+  let pendingSeek: { timer: number; payload: PlaybackState } | null = null;
 
-  function cancelPausedSeek() {
-    if (pausedSeek) window.clearTimeout(pausedSeek.timer);
-    pausedSeek = null;
+  function cancelPendingSeek() {
+    if (pendingSeek) window.clearTimeout(pendingSeek.timer);
+    pendingSeek = null;
   }
 
-  function schedulePausedSeek(
+  function schedulePendingSeek(
     video: HTMLVideoElement,
     payload: PlaybackState,
     mode: "flush" | "retry",
@@ -372,7 +372,7 @@ export function createSyncController(args: {
       lastExplicitUserAction,
     } = state;
     const isCurrent = () =>
-      pausedSeek === pending &&
+      pendingSeek === pending &&
       state.playbackContextGeneration === playbackContextGeneration &&
       state.activeRoomCode === activeRoomCode &&
       state.activeSharedUrl === activeSharedUrl &&
@@ -381,18 +381,20 @@ export function createSyncController(args: {
       lastExplicitUserAction?.kind === "seek" &&
       lastExplicitUserAction.at > state.lastForcedPauseAt &&
       args.getVideoElement() === video &&
-      video.paused &&
-      video.currentTime === payload.currentTime &&
+      (payload.playState === "paused"
+        ? video.paused && video.currentTime === payload.currentTime
+        : !video.paused &&
+          lastExplicitUserAction.at >= state.programmaticApplyAt) &&
       video.playbackRate === payload.playbackRate;
 
     const flush = async () => {
       const current = isCurrent() ? await args.getCurrentPlaybackVideo() : null;
-      if (pausedSeek !== pending) return;
+      if (pendingSeek !== pending) return;
       const valid =
         current &&
         isCurrent() &&
         args.normalizeUrl(current.url) === args.normalizeUrl(payload.url);
-      pausedSeek = null;
+      pendingSeek = null;
       if (valid) {
         // Re-run the normal suppression gates against the live element.
         await broadcastPlaybackWithIdentity(
@@ -405,17 +407,17 @@ export function createSyncController(args: {
       }
     };
     const pending = {
-      seq: payload.seq,
+      payload,
       timer: window.setTimeout(
         () => void flush(),
-        mode === "retry" ? PAUSED_SEEK_RETRY_MS : PAUSED_SEEK_QUIET_MS,
+        mode === "retry" ? SEEK_RETRY_MS : SEEK_QUIET_MS,
       ),
     };
-    pausedSeek = pending;
+    pendingSeek = pending;
   }
 
   function resetPlaybackSyncState(reason: string): void {
-    cancelPausedSeek();
+    cancelPendingSeek();
     invalidatePlaybackContext(args.runtimeState);
     softApply.cancelActiveSoftApply(args.getVideoElement(), `reset:${reason}`);
     args.lastAppliedVersionByActor.clear();
@@ -1649,6 +1651,29 @@ export function createSyncController(args: {
       userGestureGraceMs: args.userGestureGraceMs,
     });
 
+    // A healthy seek also emits an untagged waiting/stalled at the same
+    // position. It must neither consume a token nor cancel the explicit seek.
+    if (
+      pendingSeek &&
+      (eventSource === "waiting" || eventSource === "stalled") &&
+      args.runtimeState.lastExplicitUserAction?.kind === "seek" &&
+      playState === "playing" &&
+      pendingSeek.payload.playState === playState &&
+      pendingSeek.payload.currentTime === video.currentTime &&
+      pendingSeek.payload.playbackRate === broadcastPlaybackRate
+    )
+      return;
+    const isSeek =
+      (playState === "paused" ||
+        (playState === "playing" &&
+          !video.paused &&
+          args.runtimeState.explicitSeekOriginPlayState === "playing")) &&
+      syncIntent === "explicit-seek" &&
+      !!args.runtimeState.activeRoomCode &&
+      !!args.runtimeState.localMemberId;
+    const deferSeek = isSeek && pendingSeek?.payload.playState === playState;
+    cancelPendingSeek();
+
     // Collapse the burst a single player event produces. One stall emits
     // seeking/seeked/canplay (each broadcasting) plus their 120-180ms follow-up
     // re-broadcasts, so one hiccup shipped 8-9 identical `playback:update`
@@ -1662,13 +1687,6 @@ export function createSyncController(args: {
     // sent. Anything peers act on differently — playState, url, rate, seek /
     // ratechange intent, the user-initiated and natural-end flags, or a
     // currentTime that actually advanced — makes this not a duplicate.
-    const isPausedSeek =
-      playState === "paused" &&
-      syncIntent === "explicit-seek" &&
-      !!args.runtimeState.activeRoomCode &&
-      !!args.runtimeState.localMemberId;
-    const deferSeek = isPausedSeek && pausedSeek !== null;
-    cancelPausedSeek();
     const duplicate = roomConfirmedBroadcast;
     if (
       duplicate &&
@@ -1734,11 +1752,11 @@ export function createSyncController(args: {
     // Protect the latest target against intermediate echoes even when we
     // coalesce its wire message. Sequence gaps are intentional.
     if (deferSeek) {
-      schedulePausedSeek(video, payload, "flush");
+      schedulePendingSeek(video, payload, "flush");
       return;
     }
-    if (isPausedSeek && !retry) {
-      schedulePausedSeek(video, payload, "retry");
+    if (isSeek && !retry) {
+      schedulePendingSeek(video, payload, "retry");
     }
     lastDispatchedSeq = payload.seq;
     args.markBroadcastAt(now);
@@ -1880,7 +1898,8 @@ export function createSyncController(args: {
       args.runtimeState.localMemberId &&
       playback.actorId === args.runtimeState.localMemberId
     ) {
-      if (pausedSeek && playback.seq >= pausedSeek.seq) cancelPausedSeek();
+      if (pendingSeek && playback.seq >= pendingSeek.payload.seq)
+        cancelPendingSeek();
       roomConfirmedBroadcast = {
         seq: playback.seq,
         normalizedUrl: args.normalizeUrl(playback.url),
@@ -1911,7 +1930,7 @@ export function createSyncController(args: {
     notifyVideoElementBound: roomStateApplyController.notifyVideoElementBound,
     resetHydrationRetry: roomStateApplyController.resetHydrationRetry,
     destroy() {
-      cancelPausedSeek();
+      cancelPendingSeek();
       softApply.destroy();
       roomStateApplyController.destroy();
     },

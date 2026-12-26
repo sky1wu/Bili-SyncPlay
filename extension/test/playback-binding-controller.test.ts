@@ -4854,6 +4854,7 @@ test("playback binding controller upgrades an unobserved stall to paused after t
 function createEchoHarness(
   runtimeState: ReturnType<typeof createContentRuntimeState>,
   getMonotonicNow: () => number,
+  broadcastPlayback: PlaybackBindingControllerArgs["broadcastPlayback"] = async () => {},
 ) {
   return createPlaybackBindingController({
     runtimeState,
@@ -4867,7 +4868,7 @@ function createEchoHarness(
     hasRecentRemoteStopIntent: () => false,
     normalizeUrl: (url) => url ?? null,
     getLastBroadcastAt: () => 0,
-    broadcastPlayback: async () => {},
+    broadcastPlayback,
     cancelActiveSoftApply: () => {},
     maintainActiveSoftApply: () => {},
     applyPendingPlaybackApplication: () => {},
@@ -4875,6 +4876,46 @@ function createEchoHarness(
     debugLog: () => {},
     getMonotonicNow,
   });
+}
+
+for (const next of ["pause", "play", "switch video", "leave"]) {
+  test(
+    "scrub follow-ups respect the latest action and session: " + next,
+    (t) => {
+      const dom = installDomStub();
+      t.after(dom.restore);
+      const timers: Array<() => void> = [];
+      Object.assign(window, {
+        setTimeout: (fn: () => void) => timers.push(fn),
+      });
+      const state = createContentRuntimeState();
+      state.lastUserGestureAt = 5000;
+      const sent: string[] = [];
+      const controller = createEchoHarness(
+        state,
+        () => 5100,
+        async (_, source) => {
+          sent.push(source ?? "manual");
+        },
+      );
+      controller.attachPlaybackListeners();
+      const emit = (name: string) => dom.listeners.get(name)?.(new Event(name));
+      emit("seeking");
+      emit("seeked");
+      emit("canplay");
+      dom.video.paused = true;
+      emit("pause");
+      if (next === "play") {
+        dom.video.paused = false;
+        emit("play");
+      }
+      if (next === "switch video") invalidatePlaybackContext(state);
+      if (next === "leave") invalidatePlayerSession(state);
+      sent.length = 0;
+      for (const fire of timers) fire();
+      assert.deepEqual(sent, next === "pause" || next === "play" ? [next] : []);
+    },
+  );
 }
 
 test("local playback interruptions invalidate unconfirmed drift", (t) => {
