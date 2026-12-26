@@ -1792,3 +1792,27 @@ test("message controller answers and dismisses the announcement for popup and co
   ]);
   assert.deepEqual(dismissed, ["a1", "a2"]);
 });
+
+test("manual share handoff defers autoplay before the room reports its new owner", async () => {
+  const url = "https://www.bilibili.com/video/BV199W9zEEcH";
+  const harness = createControllerHarness({
+    activePendingLocalShareUrl: url,
+    hasActivePendingManualShare: true,
+  });
+  let response: unknown;
+  await harness.controller.handleRuntimeMessage(
+    {
+      type: "content:auto-share-next-video",
+      payload: {
+        previousSharedUrl: url,
+        targetNormalizedUrl: "https://www.bilibili.com/video/BV1aa411c7zz",
+      },
+    },
+    createSender({ id: 456, url }),
+    (value) => {
+      response = value;
+    },
+  );
+  assert.deepEqual(response, { ok: false, deferred: true });
+  assert.deepEqual(harness.calls.getVideoPayloadFromTab, []);
+});

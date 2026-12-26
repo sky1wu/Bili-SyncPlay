@@ -223,6 +223,25 @@ export function createMessageController(args: {
         return;
       }
       case "content:auto-share-next-video": {
+        const matchesPendingShare = () => {
+          const url = args.shareController.getActivePendingLocalShareUrl();
+          return (
+            url !== null &&
+            areSharedVideoUrlsEqual(url, message.payload.previousSharedUrl)
+          );
+        };
+        // A receipt can arrive before the new owner (or even the first shared
+        // video) appears in room state. Defer without granting write access.
+        if (
+          matchesPendingShare() &&
+          args.shareController.hasActivePendingManualShare()
+        ) {
+          sendResponse({
+            ok: false,
+            deferred: true,
+          } satisfies ShareCurrentVideoResponse);
+          return;
+        }
         if (!canAutoShareNextVideoFromSender()) {
           sendResponse({ ok: true } satisfies ShareCurrentVideoResponse);
           return;
@@ -308,17 +327,7 @@ export function createMessageController(args: {
           ) {
             return "on-scheduled";
           }
-          const inFlightOwnShareUrl =
-            args.shareController.getActivePendingLocalShareUrl();
-          if (
-            inFlightOwnShareUrl !== null &&
-            areSharedVideoUrlsEqual(
-              inFlightOwnShareUrl,
-              message.payload.previousSharedUrl,
-            )
-          ) {
-            return "share-in-flight";
-          }
+          if (matchesPendingShare()) return "share-in-flight";
           return "moved-on";
         };
 
@@ -493,9 +502,12 @@ export function createMessageController(args: {
         if (args.shareController.hasActivePendingManualShare()) {
           args.diagnosticsController.log(
             "content",
-            "Auto-share next video skipped: a manual share is awaiting confirmation",
+            "Auto-share next video interrupted by a pending manual share",
           );
-          sendResponse({ ok: true } satisfies ShareCurrentVideoResponse);
+          const response: ShareCurrentVideoResponse = matchesPendingShare()
+            ? { ok: false, deferred: true }
+            : { ok: true };
+          sendResponse(response);
           return;
         }
 

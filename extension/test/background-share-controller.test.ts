@@ -729,3 +729,35 @@ test("rejection while waiting for a suppressed rejoin snapshot requests fresh st
     payload: { memberToken: "member-token-1" },
   });
 });
+
+test("a committed manual share still guards chained autoplay until the matching snapshot", async (t) => {
+  const h = setupManualShare(t);
+  const pending = h.start();
+  await Promise.resolve();
+  h.reply(h.requestId(0));
+  assert.deepEqual(await pending, { ok: true, outcome: "confirmed" });
+  assert.equal(
+    h.controller.getActivePendingLocalShareUrl(),
+    PENDING_SHARE_VIDEO.video.url,
+  );
+  assert.equal(h.controller.hasActivePendingManualShare(), true);
+  assert.equal(h.timers.pending().length, 1);
+  h.controller.confirmShareSnapshot();
+  assert.equal(h.controller.hasActivePendingManualShare(), false);
+  assert.equal(h.timers.pending().length, 0);
+});
+
+test("expiry after a committed write only retires the snapshot guard", async (t) => {
+  const clock = installClockStubs({ wall: 0, monotonic: 0 });
+  t.after(clock.restore);
+  const h = setupManualShare(t);
+  const pending = h.start();
+  await Promise.resolve();
+  h.reply(h.requestId(0));
+  assert.deepEqual(await pending, { ok: true, outcome: "confirmed" });
+  assert.equal(h.controller.hasActivePendingManualShare(), true);
+  clock.clocks.monotonic += 10001;
+  h.timers.runAll();
+  assert.equal(h.controller.hasActivePendingManualShare(), false);
+  assert.equal(h.runtimeState.connection.lastError, null);
+});

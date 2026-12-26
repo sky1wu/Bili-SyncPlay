@@ -176,21 +176,22 @@ export function createShareController(args: {
   let supportsReceipts = false;
   // The pending marker owns one deadline, including tab lookup, connection
   // probes and room creation. No await in that work can hold the caller open.
-  let manual: {
+  type ManualShare = {
     id: number;
     resolve: (result: ShareVideoResult) => void;
-    sent: boolean;
+    phase: "pending" | "sent" | "snapshot";
     tabId: number | null;
-  } | null = null;
+  };
+  let manual: ManualShare | null = null;
 
   function requestManualShare(readVideo: ReadVideo): Promise<ShareVideoResult> {
     replacePendingShare();
     connection.lastError = null;
     return new Promise((resolve) => {
-      const attempt = {
+      const attempt: ManualShare = {
         id: ++nextRequestId,
         resolve,
-        sent: false,
+        phase: "pending",
         tabId: null,
       };
       manual = attempt;
@@ -226,7 +227,8 @@ export function createShareController(args: {
   function failShare(error: string, outcome?: "unconfirmed"): void {
     // A queued share can suppress the rejoin bootstrap snapshot. On
     // rejection there may never be another broadcast in an idle room.
-    const missedBootstrap = manual?.sent && room.awaitingFreshRoomState;
+    const missedBootstrap =
+      manual?.phase === "sent" && room.awaitingFreshRoomState;
     connection.lastError = error;
     if (!room.roomCode && !room.pendingJoinRoomCode)
       room.awaitingFreshRoomState = false;
@@ -363,17 +365,11 @@ export function createShareController(args: {
         shareRequestId,
       });
       if (!sent || !attempt) return;
-      attempt.sent = true;
+      attempt.phase = "sent";
       if (shareRequestId === undefined) {
         // A legacy server will never return a receipt. Keep its URL marker
         // for room synchronization, but release the button immediately.
-        args.rememberSharedSourceTab(
-          attempt.tabId ?? undefined,
-          args.shareState.pendingLocalShareUrl,
-        );
-        manual = null;
-        attempt.resolve({ ok: true, outcome: "sent" });
-        args.notifyAll();
+        completeManualShare(attempt, "sent");
       }
     } catch {
       failShare(t("pageShareInterrupted"), "unconfirmed");
@@ -400,7 +396,8 @@ export function createShareController(args: {
     // Consume stale errors too. They must not clear a newer member token,
     // overwrite the popup, or resolve the next caller.
     if (
-      !manual?.sent ||
+      !manual ||
+      manual.phase === "pending" ||
       id !== manual.id ||
       args.shareState.pendingLocalShareGeneration !==
         connection.socketGeneration
@@ -417,22 +414,36 @@ export function createShareController(args: {
     if (!message.payload.accepted) {
       failShare(t("pageShareDuplicate"));
     } else {
-      args.rememberSharedSourceTab(
-        manual.tabId ?? undefined,
-        args.shareState.pendingLocalShareUrl,
-      );
-      clearPendingLocalShare("share committed", {
-        ok: true,
-        outcome: "confirmed",
-      });
-      args.notifyAll();
+      completeManualShare(manual, "confirmed");
     }
     return true;
   }
 
+  // The receipt settles the button. Chained autoplay still needs the marker
+  // while the local room snapshot is behind that write. Neither a snapshot
+  // nor an expired marker can manufacture a successful receipt.
+  function completeManualShare(
+    attempt: ManualShare,
+    outcome: "sent" | "confirmed",
+  ): void {
+    args.rememberSharedSourceTab(
+      attempt.tabId ?? undefined,
+      args.shareState.pendingLocalShareUrl,
+    );
+    manual = null;
+    attempt.resolve({ ok: true, outcome });
+    if (attempt.phase === "snapshot")
+      clearPendingLocalShare("share snapshot already received");
+    args.notifyAll();
+  }
+
   function confirmShareSnapshot(): void {
-    if (!manual && !room.pendingSharedVideo)
-      clearPendingLocalShare("share confirmation received");
+    if (room.pendingSharedVideo) return;
+    if (manual) {
+      if (manual.phase === "sent") manual.phase = "snapshot";
+      return;
+    }
+    clearPendingLocalShare("share snapshot received");
   }
 
   function resetRoomLifecycleTransientState(
