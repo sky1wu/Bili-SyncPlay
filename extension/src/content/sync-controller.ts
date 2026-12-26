@@ -357,6 +357,7 @@ export function createSyncController(args: {
     timer: number | null;
     payload: PlaybackState;
     arm: () => void;
+    isCurrent: () => boolean;
   } | null = null;
 
   function setPlayerPointerDown(down: boolean) {
@@ -390,11 +391,11 @@ export function createSyncController(args: {
       state.lastExplicitUserAction === lastExplicitUserAction &&
       lastExplicitUserAction?.kind === "seek" &&
       lastExplicitUserAction.at > state.lastForcedPauseAt &&
+      lastExplicitUserAction.at >= state.programmaticApplyAt &&
       args.getVideoElement() === video &&
       (payload.playState === "paused"
         ? video.paused && video.currentTime === payload.currentTime
-        : !video.paused &&
-          lastExplicitUserAction.at >= state.programmaticApplyAt) &&
+        : !video.paused) &&
       video.playbackRate === payload.playbackRate;
 
     const flush = async () => {
@@ -412,13 +413,14 @@ export function createSyncController(args: {
           "seeked",
           false,
           current,
-          mode === "retry",
+          mode,
         );
       }
     };
     const pending: NonNullable<typeof pendingSeek> = {
       payload,
       timer: null,
+      isCurrent,
       arm() {
         pending.timer = window.setTimeout(
           () => void flush(),
@@ -989,7 +991,7 @@ export function createSyncController(args: {
     eventSource: LocalPlaybackEventSource = "manual",
     naturalEnd?: boolean,
     confirmedCurrentVideo?: SharedVideo,
-    retry = false,
+    validatedSeek?: "flush" | "retry",
   ): Promise<void> {
     const playbackContextGeneration =
       args.runtimeState.playbackContextGeneration;
@@ -1643,13 +1645,17 @@ export function createSyncController(args: {
       return;
     }
 
-    const syncIntent = derivePlaybackSyncIntent({
-      eventSource,
-      lastExplicitUserAction: args.runtimeState.lastExplicitUserAction,
-      lastForcedPauseAt: args.runtimeState.lastForcedPauseAt,
-      now,
-      userGestureGraceMs: args.userGestureGraceMs,
-    });
+    // A held seek can outlast the window for inferring intent from a new
+    // DOM event. The queued action was revalidated after resolving the page.
+    const syncIntent = validatedSeek
+      ? "explicit-seek"
+      : derivePlaybackSyncIntent({
+          eventSource,
+          lastExplicitUserAction: args.runtimeState.lastExplicitUserAction,
+          lastForcedPauseAt: args.runtimeState.lastForcedPauseAt,
+          now,
+          userGestureGraceMs: args.userGestureGraceMs,
+        });
     const userInitiated = deriveUserInitiatedPause({
       eventSource,
       playState,
@@ -1667,15 +1673,9 @@ export function createSyncController(args: {
       userGestureGraceMs: args.userGestureGraceMs,
     });
 
-    // A long drag spans the heartbeat interval. A periodic sample must
-    // not displace its pending target or end the drag.
-    if (
-      eventSource === "timeupdate" &&
-      args.runtimeState.playerPointerDown &&
-      pendingSeek &&
-      args.runtimeState.lastExplicitUserAction?.kind === "seek"
-    )
-      return;
+    // A heartbeat can also arrive between release and the final flush.
+    // Never let it replace a still-current explicit seek with ordinary progress.
+    if (eventSource === "timeupdate" && pendingSeek?.isCurrent()) return;
 
     // A healthy seek also emits an untagged waiting/stalled at the same
     // position. It must neither consume a token nor cancel the explicit seek.
@@ -1781,7 +1781,7 @@ export function createSyncController(args: {
       schedulePendingSeek(video, payload, "flush");
       return;
     }
-    if (isSeek && !retry) {
+    if (isSeek && validatedSeek !== "retry") {
       schedulePendingSeek(video, payload, "retry");
     }
     lastDispatchedSeq = payload.seq;

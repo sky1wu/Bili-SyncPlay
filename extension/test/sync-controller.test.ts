@@ -3081,6 +3081,34 @@ test("slow drag steps and heartbeats share one pending seek until release", asyn
   );
 });
 
+for (const heartbeat of [false, true]) {
+  test(
+    "a held backward seek survives gesture expiry" +
+      (heartbeat ? " and a heartbeat after release" : ""),
+    async (t) => {
+      const { harness, video, sent, seek, flush, timers } =
+        createScrubHarness(true);
+      t.after(timers.restore);
+      const { controller } = harness;
+      controller.setPlayerPointerDown(true);
+      await seek(40);
+      await seek(5);
+      harness.setNow(23_000);
+      video.currentTime = 8;
+      controller.setPlayerPointerDown(false);
+      if (heartbeat) await controller.broadcastPlayback(video, "timeupdate");
+      await flush();
+      assert.equal(sent.length, 2);
+      assert.equal(sent[1].currentTime, 8);
+      assert.equal(sent[1].syncIntent, "explicit-seek");
+      await flush();
+      assert.equal(sent[2].syncIntent, "explicit-seek");
+      await flush();
+      assert.equal(sent.length, 3);
+    },
+  );
+}
+
 test("a genuine stall after a drag cancels the delayed playing seek", async (t) => {
   const { harness, video, sent, seek, flush, timers } =
     createScrubHarness(true);
