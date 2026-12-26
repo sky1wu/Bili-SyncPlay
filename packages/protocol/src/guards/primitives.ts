@@ -93,3 +93,7 @@ export function isPlaybackPlayState(
     isString(value) && PLAYBACK_PLAY_STATES.includes(value as PlaybackPlayState)
   );
 }
+
+export function isShareRequestId(value: unknown): value is number {
+  return isPositiveInteger(value) && Number.isSafeInteger(value);
+}

@@ -41,6 +41,8 @@ export interface ShareVideoMessage {
   type: "video:share";
   payload: {
     memberToken: string;
+    /** Socket-local reply correlation only. Never used for deduplication. */
+    shareRequestId?: number;
     video: SharedVideo;
     playback?: PlaybackState;
   };

@@ -218,6 +218,7 @@ export type SendError = (
   socket: WebSocket,
   code: ErrorCode,
   message: string,
+  shareRequestId?: number,
 ) => void;
 
 declare module "node:http" {

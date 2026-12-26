@@ -729,7 +729,7 @@ test("message handler records monitored duration metrics for critical room paths
         };
       },
       async shareVideoForSession() {
-        return { room: { code: "ROOM01" } };
+        return { room: { code: "ROOM01" }, accepted: true };
       },
       async updatePlaybackForSession(_session, _token, playback) {
         return {

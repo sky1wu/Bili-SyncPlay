@@ -8,8 +8,8 @@
 
 | Constant                   | Location                                | Value | Meaning                                                      |
 | -------------------------- | --------------------------------------- | ----- | ------------------------------------------------------------ |
-| `PROTOCOL_VERSION`         | `packages/protocol/src/types/common.ts` | `7`   | Version sent by the extension in `room:create` / `room:join` |
-| `CURRENT_PROTOCOL_VERSION` | `server/src/messages.ts`                | `7`   | Version the server currently speaks                          |
+| `PROTOCOL_VERSION`         | `packages/protocol/src/types/common.ts` | `8`   | Version sent by the extension in `room:create` / `room:join` |
+| `CURRENT_PROTOCOL_VERSION` | `server/src/messages.ts`                | `8`   | Version the server currently speaks                          |
 | `MIN_PROTOCOL_VERSION`     | `server/src/messages.ts`                | `1`   | Oldest client version the server still accepts               |
 
 Clients send `protocolVersion` inside the `room:create` / `room:join` payload; the server rejects clients below `MIN_PROTOCOL_VERSION` with the `unsupported_protocol_version` error code. Legacy clients that omit `protocolVersion` are treated according to the server's compatibility policy in `server/src/messages.ts`.
@@ -61,16 +61,16 @@ and leave its cached `sharedVideo` untouched.
 
 ## Client Messages (`ClientMessage`)
 
-| Type              | Payload                                                                 | Auth          | Purpose                                        |
-| ----------------- | ----------------------------------------------------------------------- | ------------- | ---------------------------------------------- |
-| `room:create`     | `{ displayName?, protocolVersion? }?`                                   | —             | Create a room                                  |
-| `room:join`       | `{ roomCode, joinToken, memberToken?, displayName?, protocolVersion? }` | `joinToken`   | Join (or rejoin with a previous `memberToken`) |
-| `profile:update`  | `{ memberToken, displayName }`                                          | `memberToken` | Change display name                            |
-| `room:leave`      | `{ memberToken? }?`                                                     | `memberToken` | Leave the current room                         |
-| `video:share`     | `{ memberToken, video: SharedVideo, playback?: PlaybackState }`         | `memberToken` | Share / replace the room's shared video        |
-| `playback:update` | `{ memberToken, playback: PlaybackState }`                              | `memberToken` | Broadcast a playback state change              |
-| `sync:request`    | `{ memberToken }`                                                       | `memberToken` | Request the current room state                 |
-| `sync:ping`       | `{ clientSendTime }`                                                    | —             | Clock-offset probe                             |
+| Type              | Payload                                                                                  | Auth          | Purpose                                        |
+| ----------------- | ---------------------------------------------------------------------------------------- | ------------- | ---------------------------------------------- |
+| `room:create`     | `{ displayName?, protocolVersion? }?`                                                    | —             | Create a room                                  |
+| `room:join`       | `{ roomCode, joinToken, memberToken?, displayName?, protocolVersion? }`                  | `joinToken`   | Join (or rejoin with a previous `memberToken`) |
+| `profile:update`  | `{ memberToken, displayName }`                                                           | `memberToken` | Change display name                            |
+| `room:leave`      | `{ memberToken? }?`                                                                      | `memberToken` | Leave the current room                         |
+| `video:share`     | `{ memberToken, video: SharedVideo, playback?: PlaybackState, shareRequestId?: number }` | `memberToken` | Share / replace the room's shared video        |
+| `playback:update` | `{ memberToken, playback: PlaybackState }`                                               | `memberToken` | Broadcast a playback state change              |
+| `sync:request`    | `{ memberToken }`                                                                        | `memberToken` | Request the current room state                 |
+| `sync:ping`       | `{ clientSendTime }`                                                                     | —             | Clock-offset probe                             |
 
 ## Server Messages (`ServerMessage`)
 
@@ -82,9 +82,16 @@ and leave its cached `sharedVideo` untouched.
 | `room:playback-updated` | `{ roomCode, roomVersion, playback, playbackAgeMs?, relayElapsedMs? }`   | Playback update for v7+                                                                                                                 |
 | `room:member-joined`    | `{ roomCode, member: RoomMember }`                                       | Member joined (delta, sent to `protocolVersion >= 2` clients)                                                                           |
 | `room:member-left`      | `{ roomCode, member: RoomMember }`                                       | Member left (delta, sent to `protocolVersion >= 2` clients)                                                                             |
-| `error`                 | `{ code: ErrorCode, message }`                                           | Request failed                                                                                                                          |
+| `video:share-result`    | `{ shareRequestId, accepted }`                                           | Share receipt for the requester only (v8+)                                                                                              |
+| `error`                 | `{ code: ErrorCode, message, shareRequestId?: number }`                  | Request failed                                                                                                                          |
 | `sync:pong`             | `{ clientSendTime, serverReceiveTime, serverSendTime }`                  | Clock-offset probe response                                                                                                             |
 | `server:announcement`   | `{ announcement: Announcement \| null }`                                 | The operator announcement currently in effect, or `null` for none (sent to `protocolVersion >= 5` clients)                              |
+
+### Share receipts (v8)
+
+Roll out servers first, then the extension. When both peers support v8, a manual share includes a positive safe integer `shareRequestId` unique on the socket. It only correlates replies and never enters deduplication or room state. The server returns `video:share-result` to the requesting socket alone. A committed write yields `accepted: true`, a deduplicated request yields `false`, and rejections such as rate limiting echo the ID in `error`. A receipt confirms the write without guaranteeing delivery to other members.
+
+The extension waits up to 10 seconds from tab lookup. Queueing, sending and matching room URLs cannot confirm a request. Expiry drops unsent work. Sent writes may still commit. Replacement and room teardown invalidate old replies. With a v1–v7 or unversioned peer the existing share flow continues and the page only reports dispatch.
 
 ### Membership deltas
 
