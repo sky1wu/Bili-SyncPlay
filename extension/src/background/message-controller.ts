@@ -9,6 +9,7 @@ import type {
 } from "../shared/messages";
 import { t } from "../shared/i18n";
 import { areSharedVideoUrlsEqual } from "../shared/url";
+import type { ShareController } from "./share-controller";
 import { isSocketWritable } from "./socket-manager";
 import type {
   PlaybackState,
@@ -59,6 +60,7 @@ export function createMessageController(args: {
     requestLeaveRoom(): Promise<void>;
   };
   shareController: {
+    requestManualShare: ShareController["requestManualShare"];
     getActiveVideoPayload(): Promise<{
       ok: boolean;
       payload: { video: SharedVideo; playback: PlaybackState | null } | null;
@@ -171,29 +173,15 @@ export function createMessageController(args: {
         sendResponse(response);
         return;
       }
-      case "popup:share-current-video": {
-        const response = await args.shareController.getActiveVideoPayload();
-        if (!response.ok || !response.payload) {
-          args.connectionState.lastError =
-            response.error ?? t("popupErrorCannotReadCurrentVideo");
-          args.notifyAll();
-          sendResponse({ ok: false, error: args.connectionState.lastError });
-          return;
-        }
-        args.connectionState.lastError = null;
-        const shareResult = await args.shareController.queueOrSendSharedVideo(
-          response.payload,
-          response.tabId,
-        );
-        if (shareResult.ok === false) {
-          args.connectionState.lastError = shareResult.error;
-          args.notifyAll();
-          sendResponse({ ok: false, error: shareResult.error });
-          return;
-        }
-        await args.persistState();
-        args.notifyAll();
-        sendResponse({ ok: true });
+      case "popup:share-current-video":
+      case "content:share-current-video": {
+        const readVideo =
+          message.type === "popup:share-current-video"
+            ? () => args.shareController.getActiveVideoPayload()
+            : () => args.shareController.getVideoPayloadFromTab(sender.tab);
+        const result = await args.shareController.requestManualShare(readVideo);
+        sendResponse(result satisfies ShareCurrentVideoResponse);
+        if (result.ok) await args.persistState();
         return;
       }
       case "popup:open-shared-video":
@@ -229,41 +217,26 @@ export function createMessageController(args: {
         } satisfies ShareContextResponse);
         return;
       }
-      case "content:share-current-video": {
-        const response = await args.shareController.getVideoPayloadFromTab(
-          sender.tab,
-        );
-        if (!response.ok || !response.payload) {
-          args.connectionState.lastError =
-            response.error ?? t("popupErrorCannotReadCurrentVideo");
-          args.notifyAll();
-          sendResponse({
-            ok: false,
-            error: args.connectionState.lastError,
-          } satisfies ShareCurrentVideoResponse);
-          return;
-        }
-
-        args.connectionState.lastError = null;
-        const shareResult = await args.shareController.queueOrSendSharedVideo(
-          response.payload,
-          response.tabId,
-        );
-        if (shareResult.ok === false) {
-          args.connectionState.lastError = shareResult.error;
-          args.notifyAll();
-          sendResponse({
-            ok: false,
-            error: shareResult.error,
-          } satisfies ShareCurrentVideoResponse);
-          return;
-        }
-        await args.persistState();
-        args.notifyAll();
-        sendResponse({ ok: true } satisfies ShareCurrentVideoResponse);
-        return;
-      }
       case "content:auto-share-next-video": {
+        const matchesPendingShare = () => {
+          const url = args.shareController.getActivePendingLocalShareUrl();
+          return (
+            url !== null &&
+            areSharedVideoUrlsEqual(url, message.payload.previousSharedUrl)
+          );
+        };
+        // A receipt can arrive before the new owner (or even the first shared
+        // video) appears in room state. Defer without granting write access.
+        if (
+          matchesPendingShare() &&
+          args.shareController.hasActivePendingManualShare()
+        ) {
+          sendResponse({
+            ok: false,
+            deferred: true,
+          } satisfies ShareCurrentVideoResponse);
+          return;
+        }
         if (!canAutoShareNextVideoFromSender()) {
           sendResponse({ ok: true } satisfies ShareCurrentVideoResponse);
           return;
@@ -349,17 +322,7 @@ export function createMessageController(args: {
           ) {
             return "on-scheduled";
           }
-          const inFlightOwnShareUrl =
-            args.shareController.getActivePendingLocalShareUrl();
-          if (
-            inFlightOwnShareUrl !== null &&
-            areSharedVideoUrlsEqual(
-              inFlightOwnShareUrl,
-              message.payload.previousSharedUrl,
-            )
-          ) {
-            return "share-in-flight";
-          }
+          if (matchesPendingShare()) return "share-in-flight";
           return "moved-on";
         };
 
@@ -534,9 +497,12 @@ export function createMessageController(args: {
         if (args.shareController.hasActivePendingManualShare()) {
           args.diagnosticsController.log(
             "content",
-            "Auto-share next video skipped: a manual share is awaiting confirmation",
+            "Auto-share next video interrupted by a pending manual share",
           );
-          sendResponse({ ok: true } satisfies ShareCurrentVideoResponse);
+          const response: ShareCurrentVideoResponse = matchesPendingShare()
+            ? { ok: false, deferred: true }
+            : { ok: true };
+          sendResponse(response);
           return;
         }
 

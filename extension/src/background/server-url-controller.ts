@@ -42,7 +42,8 @@ export function createServerUrlController(args: {
         shouldClearPendingLocalShareOnServerUrlChange({
           currentServerUrl: args.connectionState.serverUrl,
           nextServerUrl: normalized,
-          pendingLocalShareUrl: args.shareState.pendingLocalShareUrl,
+          pendingLocalShareExpiresAt:
+            args.shareState.pendingLocalShareExpiresAt,
         })
       ) {
         args.clearPendingLocalShare("server URL changed");

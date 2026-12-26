@@ -177,6 +177,19 @@ function createControllerHarness(
       },
     },
     shareController: {
+      async requestManualShare(readVideo) {
+        const response = await readVideo();
+        const result =
+          response.ok && response.payload
+            ? await this.queueOrSendSharedVideo(
+                response.payload,
+                response.tabId,
+              )
+            : { ok: false as const, error: response.error ?? "read failed" };
+        if (!result.ok) connectionState.lastError = result.error;
+        calls.notifyAll++;
+        return result;
+      },
       async getActiveVideoPayload() {
         return {
           ok: true,
@@ -1835,4 +1848,28 @@ test("message controller answers and dismisses the announcement for popup and co
     harness.popupState,
   ]);
   assert.deepEqual(dismissed, ["a1", "a2"]);
+});
+
+test("manual share handoff defers autoplay before the room reports its new owner", async () => {
+  const url = "https://www.bilibili.com/video/BV199W9zEEcH";
+  const harness = createControllerHarness({
+    activePendingLocalShareUrl: url,
+    hasActivePendingManualShare: true,
+  });
+  let response: unknown;
+  await harness.controller.handleRuntimeMessage(
+    {
+      type: "content:auto-share-next-video",
+      payload: {
+        previousSharedUrl: url,
+        targetNormalizedUrl: "https://www.bilibili.com/video/BV1aa411c7zz",
+      },
+    },
+    createSender({ id: 456, url }),
+    (value) => {
+      response = value;
+    },
+  );
+  assert.deepEqual(response, { ok: false, deferred: true });
+  assert.deepEqual(harness.calls.getVideoPayloadFromTab, []);
 });

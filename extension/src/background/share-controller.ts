@@ -1,15 +1,20 @@
 import {
+  type ClientMessage,
+  type ServerMessage,
+  SHARE_RECEIPT_PROTOCOL_VERSION,
   parseBilibiliVideoRef,
   type PlaybackState,
   PROTOCOL_VERSION,
   type SharedVideo,
 } from "@bili-syncplay/protocol";
-import { t } from "../shared/i18n";
+import { executeFlushPendingShare } from "./room-manager";
+import { localizeServerError, t } from "../shared/i18n";
 import {
   createPendingLocalShareExpiry,
   getActivePendingLocalShareUrl,
   PENDING_LOCAL_SHARE_TIMEOUT_MS,
   preparePendingLocalShareCleanup,
+  type RoomLifecycleAction,
 } from "./room-state";
 import type {
   ConnectionState,
@@ -25,7 +30,14 @@ export interface ActiveVideoPayloadResult {
   error?: string;
 }
 
-export type ShareVideoResult = { ok: true } | { ok: false; error: string };
+type ShareReply = Extract<
+  ServerMessage,
+  { type: "video:share-result" | "error" }
+>;
+type ReadVideo = () => Promise<ActiveVideoPayloadResult>;
+export type ShareVideoResult =
+  | { ok: true; outcome?: "confirmed" | "sent" }
+  | { ok: false; error: string; outcome?: "unconfirmed" };
 
 export interface ShareController {
   getActiveVideoPayload(): Promise<ActiveVideoPayloadResult>;
@@ -38,8 +50,15 @@ export interface ShareController {
     isAutoShare?: boolean,
   ): Promise<ShareVideoResult>;
   clearPendingLocalShare(reason: string): void;
+  resetRoomLifecycleTransientState(
+    action: RoomLifecycleAction,
+    reason: string,
+  ): void;
   expirePendingLocalShareIfNeeded(): void;
-  setPendingLocalShare(url: string, isAutoShare?: boolean): void;
+  requestManualShare(readVideo: ReadVideo): Promise<ShareVideoResult>;
+  onRoomEstablished(serverProtocolVersion?: number): void;
+  handleShareReply(message: ShareReply): boolean;
+  confirmShareSnapshot(): void;
   /**
    * Whether an explicit local share is still awaiting server confirmation. Used
    * to stop a stale auto-share from overwriting a manual share the user just
@@ -71,18 +90,7 @@ export function createShareController(args: {
   roomSessionState: RoomSessionState;
   shareState: ShareState;
   log: (scope: "background", message: string) => void;
-  sendToServer: (message: {
-    type: "video:share" | "room:create";
-    payload:
-      | {
-          memberToken?: string;
-          video?: SharedVideo;
-          playback?: PlaybackState;
-          displayName?: string;
-          protocolVersion?: number;
-        }
-      | undefined;
-  }) => void;
+  sendToServer: (message: ClientMessage) => void;
   connect: () => Promise<void>;
   persistState: () => Promise<void>;
   notifyAll: () => void;
@@ -97,7 +105,7 @@ export function createShareController(args: {
 
   function clearPendingLocalShareTimer(): void {
     if (args.shareState.pendingLocalShareTimer !== null) {
-      clearTimeout(args.shareState.pendingLocalShareTimer);
+      self.clearTimeout(args.shareState.pendingLocalShareTimer);
       args.shareState.pendingLocalShareTimer = null;
     }
   }
@@ -162,131 +170,316 @@ export function createShareController(args: {
     return getVideoPayloadFromTab(await getActiveTab());
   }
 
+  const room = args.roomSessionState;
+  const connection = args.connectionState;
+  let nextRequestId = 0;
+  let joinedGeneration: number | null = null;
+  let supportsReceipts = false;
+  // The pending marker owns one deadline, including tab lookup, connection
+  // probes and room creation. No await in that work can hold the caller open.
+  type ManualShare = {
+    id: number;
+    resolve: (result: ShareVideoResult) => void;
+    phase: "pending" | "sent" | "snapshot";
+    tabId: number | null;
+  };
+  let manual: ManualShare | null = null;
+
+  function requestManualShare(readVideo: ReadVideo): Promise<ShareVideoResult> {
+    replacePendingShare();
+    connection.lastError = null;
+    return new Promise((resolve) => {
+      const attempt: ManualShare = {
+        id: ++nextRequestId,
+        resolve,
+        phase: "pending",
+        tabId: null,
+      };
+      manual = attempt;
+      startDeadline();
+      void readAndDispatch();
+      async function readAndDispatch() {
+        try {
+          const response = await readVideo();
+          expirePendingLocalShareIfNeeded();
+          if (manual !== attempt) return;
+          if (!response.ok || !response.payload) {
+            failShare(response.error ?? t("popupErrorCannotReadCurrentVideo"));
+            return;
+          }
+          manual.tabId = response.tabId;
+          await dispatchShare(response.payload, false);
+        } catch {
+          if (manual === attempt)
+            failShare(t("pageShareInterrupted"), "unconfirmed");
+        }
+      }
+    });
+  }
+
+  function replacePendingShare() {
+    clearPendingLocalShare("superseded", {
+      ok: false,
+      error: t("pageShareReplaced"),
+      outcome: "unconfirmed",
+    });
+  }
+
+  function failShare(error: string, outcome?: "unconfirmed"): void {
+    // A queued share can suppress the rejoin bootstrap snapshot. On
+    // rejection there may never be another broadcast in an idle room.
+    const missedBootstrap =
+      manual?.phase === "sent" && room.awaitingFreshRoomState;
+    connection.lastError = error;
+    if (!room.roomCode && !room.pendingJoinRoomCode)
+      room.awaitingFreshRoomState = false;
+    clearPendingLocalShare("share failed", {
+      ok: false,
+      error,
+      ...(outcome ? { outcome } : {}),
+    });
+    args.notifyAll();
+    if (
+      missedBootstrap &&
+      room.memberToken &&
+      connection.connected &&
+      isSocketWritable(connection.socket)
+    ) {
+      args.sendToServer({
+        type: "sync:request",
+        payload: { memberToken: room.memberToken },
+      });
+    }
+  }
+
+  // Auto-share only needs local dispatch status. Its retry/advance policy is
+  // independent of a page button waiting for a particular write.
   async function queueOrSendSharedVideo(
     payload: { video: SharedVideo; playback: PlaybackState | null },
     tabId: number | null,
     isAutoShare = false,
   ): Promise<ShareVideoResult> {
+    replacePendingShare();
+    args.rememberSharedSourceTab(tabId ?? undefined, payload.video.url);
+    return dispatchShare(payload, isAutoShare);
+  }
+
+  async function dispatchShare(
+    payload: { video: SharedVideo; playback: PlaybackState | null },
+    isAutoShare: boolean,
+  ): Promise<ShareVideoResult> {
+    const { video } = payload;
+    const writable =
+      connection.connected && isSocketWritable(connection.socket);
+    // The socket may have opened but still be waiting for room:joined. A
+    // queued replacement must only be sent once, with the new member token.
+    const ready =
+      writable &&
+      room.roomCode &&
+      (!room.awaitingFreshRoomState ||
+        joinedGeneration === connection.socketGeneration);
+    if (ready && !room.memberToken) {
+      const error = t("popupErrorMemberTokenMissing");
+      if (manual) failShare(error);
+      else connection.lastError = error;
+      return { ok: false, error };
+    }
+
+    if (!manual) startDeadline();
+    args.shareState.pendingLocalShareGeneration = connection.socketGeneration;
+    args.shareState.pendingLocalShareIsAutoShare = isAutoShare;
+    args.shareState.pendingLocalShareUrl = video.url;
+    room.pendingSharedVideo = video;
     // Assign once, before choosing direct send or reconnect. A re-flush must
     // replay this same operation. Without a player, carry the server's usual
     // paused-at-zero default explicitly so the share still has an identity.
-    const playback: PlaybackState = {
+    room.pendingSharedPlayback = {
       ...(payload.playback ?? {
-        url: payload.video.url,
+        url: video.url,
         currentTime: 0,
         playState: "paused",
         playbackRate: 1,
         updatedAt: Date.now(),
       }),
       serverTime: 0,
-      actorId:
-        args.roomSessionState.memberId ?? payload.playback?.actorId ?? "local",
+      actorId: room.memberId ?? payload.playback?.actorId ?? "local",
       seq: args.nextSeq(),
     };
-    args.rememberSharedSourceTab(tabId ?? undefined, payload.video.url);
-
-    // Treat the live socket's `readyState` as the source of truth for whether we
-    // can actually write a `video:share`. `connectionState.connected` is only
-    // flipped to false by the socket's `close`/`error` events, so during the
-    // micro-window where the socket has already moved to CLOSING/CLOSED but the
-    // close event has not dispatched yet it still reads true. Sending in that
-    // window returns `{ ok: true }` while `sendToServer` (which requires an OPEN
-    // socket) silently drops the message, stranding the room on the old video.
-    // (For the non-explicit auto-share path the message controller defers on the
-    // same writability check *before* reaching here, so only explicit user
-    // shares reach the CLOSING/offline queue below.)
-    if (
-      args.connectionState.connected &&
-      isSocketWritable(args.connectionState.socket) &&
-      args.roomSessionState.roomCode
+    if (ready) {
+      flush();
+    } else if (
+      room.roomCode ||
+      room.pendingJoinRoomCode ||
+      (writable && room.awaitingFreshRoomState)
     ) {
-      if (!args.roomSessionState.memberToken) {
-        const error = t("popupErrorMemberTokenMissing");
-        args.connectionState.lastError = error;
-        return { ok: false, error };
-      }
-      setPendingLocalShare(payload.video.url, isAutoShare);
-      args.sendToServer({
-        type: "video:share",
-        payload: {
-          memberToken: args.roomSessionState.memberToken,
-          video: payload.video,
-          playback,
-        },
-      });
-      // A prior CLOSING-window share may still be queued for re-flush on a
-      // pending rejoin (replacement socket `open` flips `connected` true and the
-      // socket writable before `room:joined` returns to flush the queue). We just
-      // direct-sent a newer video, so replace the queued payload with it;
-      // otherwise the post-rejoin flush would re-send the stale video and roll
-      // back the share the user just made.
-      if (args.roomSessionState.pendingSharedVideo !== null) {
-        args.roomSessionState.pendingSharedVideo = payload.video;
-        args.roomSessionState.pendingSharedPlayback = playback;
-      }
-      return { ok: true };
-    }
-
-    // Reconnect window: a live socket reference still exists but it can no longer
-    // be cleanly written, while the session is otherwise valid (room + member
-    // token present). This covers the CLOSING window (`connected` still true,
-    // close event not dispatched), the window after a previous queued share
-    // swapped in a CONNECTING replacement socket (which clears `connected`), and
-    // the error-before-close window (the `error` handler flips `connected` false
-    // but the socket lingers in CLOSING/CLOSED until its `close` event). A manual
-    // share in any of these must NOT fall through to the offline branch and drop
-    // the member token. Queue the share for the reconnect flush and open/await
-    // the replacement WITHOUT tearing down the session — keep the member token so
-    // the rejoin re-attaches as the same member. Dropping it (as the fully-offline
-    // branch below does) makes the server assign a new memberId and can surface a
-    // duplicate member until the old socket leaves. The superseded old socket's
-    // close is ignored by the socket controller, and the queued `pendingSharedVideo`
-    // keeps the marker alive until the re-flushed share is confirmed.
-    if (
-      args.connectionState.socket !== null &&
-      args.roomSessionState.roomCode &&
-      args.roomSessionState.memberToken
-    ) {
-      setPendingLocalShare(payload.video.url, isAutoShare);
-      args.roomSessionState.pendingSharedVideo = payload.video;
-      args.roomSessionState.pendingSharedPlayback = playback;
-      await args.connect();
-      return { ok: true };
-    }
-
-    setPendingLocalShare(payload.video.url, isAutoShare);
-    args.roomSessionState.pendingSharedVideo = payload.video;
-    args.roomSessionState.pendingSharedPlayback = playback;
-    if (args.roomSessionState.roomCode) {
-      args.roomSessionState.memberToken = null;
-      await args.connect();
-      return { ok: true };
-    }
-
-    args.roomSessionState.roomCode = null;
-    args.roomSessionState.joinToken = null;
-    args.roomSessionState.memberToken = null;
-    args.roomSessionState.memberId = null;
-    args.roomSessionState.roomState = null;
-    args.shareState.pendingShareToast = null;
-    await args.persistState();
-    await args.connect();
-    if (args.connectionState.connected) {
-      args.roomSessionState.pendingCreateRoom = false;
-      args.sendToServer({
-        type: "room:create",
-        payload: {
-          displayName: args.roomSessionState.displayName ?? undefined,
-          protocolVersion: PROTOCOL_VERSION,
-        },
-      });
+      if (!writable) await args.connect();
     } else {
-      args.roomSessionState.pendingCreateRoom = true;
+      const owner = manual;
+      const stillQueued = () => {
+        expirePendingLocalShareIfNeeded();
+        return (
+          manual === owner &&
+          room.pendingSharedVideo === video &&
+          !room.roomCode
+        );
+      };
+      room.joinToken = null;
+      room.memberToken = null;
+      room.memberId = null;
+      room.roomState = null;
+      args.shareState.pendingShareToast = null;
+      await args.persistState();
+      if (!stillQueued()) return { ok: true };
+      await args.connect();
+      if (!stillQueued()) return { ok: true };
+      if (connection.connected && isSocketWritable(connection.socket)) {
+        // A replacement share can use the same pending creation. Creating a
+        // second room would send the replacement to the first room, then move
+        // the client into an empty second room.
+        room.awaitingFreshRoomState = true;
+        room.pendingCreateRoom = false;
+        args.sendToServer({
+          type: "room:create",
+          payload: {
+            displayName: room.displayName ?? undefined,
+            protocolVersion: PROTOCOL_VERSION,
+          },
+        });
+      } else {
+        room.pendingCreateRoom = true;
+      }
     }
     return { ok: true };
   }
 
-  function clearPendingLocalShare(reason: string): void {
+  function onRoomEstablished(serverProtocolVersion = 1): void {
+    joinedGeneration = connection.socketGeneration;
+    supportsReceipts = serverProtocolVersion >= SHARE_RECEIPT_PROTOCOL_VERSION;
+    flush();
+  }
+
+  function flush(): void {
+    expirePendingLocalShareIfNeeded();
+    const attempt = manual;
+    const shareRequestId =
+      supportsReceipts && joinedGeneration === connection.socketGeneration
+        ? attempt?.id
+        : undefined;
+    try {
+      const sent = executeFlushPendingShare({
+        roomSessionState: room,
+        connectionState: connection,
+        shareState: args.shareState,
+        sendToServer: args.sendToServer,
+        shareRequestId,
+      });
+      if (!sent || !attempt) return;
+      attempt.phase = "sent";
+      if (shareRequestId === undefined) {
+        // A legacy server will never return a receipt. Keep its URL marker
+        // for room synchronization, but release the button immediately.
+        completeManualShare(attempt, "sent");
+      }
+    } catch {
+      failShare(t("pageShareInterrupted"), "unconfirmed");
+    }
+  }
+
+  function handleShareReply(message: ShareReply): boolean {
+    expirePendingLocalShareIfNeeded();
+    const id = message.payload.shareRequestId;
+    if (id === undefined) {
+      // While queued for create/rejoin, a failed handshake prevents dispatch.
+      if (
+        message.type === "error" &&
+        room.pendingSharedVideo &&
+        manual &&
+        connection.connected
+      ) {
+        failShare(
+          localizeServerError(message.payload.code, message.payload.message),
+        );
+      }
+      return false;
+    }
+    // Consume stale errors too. They must not clear a newer member token,
+    // overwrite the popup, or resolve the next caller.
+    if (
+      !manual ||
+      manual.phase === "pending" ||
+      id !== manual.id ||
+      args.shareState.pendingLocalShareGeneration !==
+        connection.socketGeneration
+    )
+      return true;
+    if (message.type === "error") {
+      failShare(
+        message.payload.code === "rate_limited"
+          ? t("serverErrorRateLimited")
+          : localizeServerError(message.payload.code, message.payload.message),
+      );
+      return false;
+    }
+    if (!message.payload.accepted) {
+      failShare(t("pageShareDuplicate"));
+    } else {
+      completeManualShare(manual, "confirmed");
+    }
+    return true;
+  }
+
+  // The receipt settles the button. Chained autoplay still needs the marker
+  // while the local room snapshot is behind that write. Neither a snapshot
+  // nor an expired marker can manufacture a successful receipt.
+  function completeManualShare(
+    attempt: ManualShare,
+    outcome: "sent" | "confirmed",
+  ): void {
+    args.rememberSharedSourceTab(
+      attempt.tabId ?? undefined,
+      args.shareState.pendingLocalShareUrl,
+    );
+    manual = null;
+    attempt.resolve({ ok: true, outcome });
+    if (attempt.phase === "snapshot")
+      clearPendingLocalShare("share snapshot already received");
+    args.notifyAll();
+  }
+
+  function confirmShareSnapshot(): void {
+    if (room.pendingSharedVideo) return;
+    if (manual) {
+      if (manual.phase === "sent") manual.phase = "snapshot";
+      return;
+    }
+    clearPendingLocalShare("share snapshot received");
+  }
+
+  function resetRoomLifecycleTransientState(
+    _action: RoomLifecycleAction,
+    reason: string,
+  ): void {
+    joinedGeneration = null;
+    supportsReceipts = false;
+    clearPendingLocalShare(reason);
+    args.shareState.pendingShareToast = null;
+  }
+
+  function clearPendingLocalShare(
+    reason: string,
+    result: ShareVideoResult = {
+      ok: false,
+      error: t("pageShareInterrupted"),
+      outcome: "unconfirmed",
+    },
+  ): void {
+    manual?.resolve(result);
+    manual = null;
+    if (room.pendingSharedVideo && !room.roomCode) {
+      room.pendingCreateRoom = false;
+    }
+    room.pendingSharedVideo = null;
+    room.pendingSharedPlayback = null;
     // The marker is being torn down (confirmed, timed out, disconnect, etc.), so
     // it no longer has an owning connection and is no longer an auto-share.
     args.shareState.pendingLocalShareGeneration = null;
@@ -323,45 +516,44 @@ export function createShareController(args: {
   }
 
   function hasActivePendingManualShare(): boolean {
+    expirePendingLocalShareIfNeeded();
     return (
-      readActivePendingLocalShareUrl() !== null &&
-      !args.shareState.pendingLocalShareIsAutoShare
+      manual !== null ||
+      (readActivePendingLocalShareUrl() !== null &&
+        !args.shareState.pendingLocalShareIsAutoShare)
     );
   }
 
   function expirePendingLocalShareIfNeeded(): void {
-    // Deliberately routed through the same reader every other caller uses:
-    // duplicating the liveness test means duplicating the clock read, and the
-    // duplicate is what has to be found by hand when the clock domain moves.
-    const activePendingShare = readActivePendingLocalShareUrl();
-    if (args.shareState.pendingLocalShareUrl && activePendingShare === null) {
-      clearPendingLocalShare(
-        `share confirmation timed out after ${PENDING_LOCAL_SHARE_TIMEOUT_MS}ms`,
-      );
+    const deadline = args.shareState.pendingLocalShareExpiresAt;
+    if (deadline !== null && monotonicNow() >= deadline) {
+      if (manual) failShare(t("pageShareTimeout"), "unconfirmed");
+      else {
+        clearPendingLocalShare("share confirmation timed out");
+        args.notifyAll();
+      }
     }
   }
 
-  function setPendingLocalShare(url: string, isAutoShare = false): void {
-    clearPendingLocalShareTimer();
-    // Record which connection owns this marker so a superseded socket's late
-    // close only clears the marker it created, not one set by a newer connection.
-    args.shareState.pendingLocalShareGeneration =
-      args.connectionState.socketGeneration;
-    // Remember whether this marker is a chained auto-share so the auto-share
-    // handler can advance past its own in-flight share without skipping (only a
-    // manual share's marker should block the next auto-share).
-    args.shareState.pendingLocalShareIsAutoShare = isAutoShare;
-    args.shareState.pendingLocalShareUrl = url;
-    args.shareState.pendingLocalShareExpiresAt =
-      createPendingLocalShareExpiry(monotonicNow());
-    args.log(
-      "background",
-      `Waiting up to ${PENDING_LOCAL_SHARE_TIMEOUT_MS}ms for share confirmation ${url}`,
-    );
-    args.shareState.pendingLocalShareTimer = self.setTimeout(() => {
+  function startDeadline(): void {
+    const deadline = createPendingLocalShareExpiry(monotonicNow());
+    args.shareState.pendingLocalShareExpiresAt = deadline;
+    function expire() {
+      if (args.shareState.pendingLocalShareExpiresAt !== deadline) return;
+      const remaining = deadline - monotonicNow();
+      if (remaining > 0) {
+        args.shareState.pendingLocalShareTimer = self.setTimeout(
+          expire,
+          Math.ceil(remaining),
+        );
+        return;
+      }
       expirePendingLocalShareIfNeeded();
-      args.notifyAll();
-    }, PENDING_LOCAL_SHARE_TIMEOUT_MS);
+    }
+    args.shareState.pendingLocalShareTimer = self.setTimeout(
+      expire,
+      PENDING_LOCAL_SHARE_TIMEOUT_MS,
+    );
   }
 
   return {
@@ -369,8 +561,12 @@ export function createShareController(args: {
     getVideoPayloadFromTab,
     queueOrSendSharedVideo,
     clearPendingLocalShare,
+    resetRoomLifecycleTransientState,
     expirePendingLocalShareIfNeeded,
-    setPendingLocalShare,
+    requestManualShare,
+    onRoomEstablished,
+    handleShareReply,
+    confirmShareSnapshot,
     hasActivePendingLocalShare,
     hasActivePendingManualShare,
     getActivePendingLocalShareUrl: readActivePendingLocalShareUrl,

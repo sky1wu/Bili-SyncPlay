@@ -50,7 +50,7 @@ function createHarness(args: {
             return args.contextResponse ?? null;
           }
           if (message.type === "content:share-current-video") {
-            return args.shareResponse ?? { ok: true };
+            return args.shareResponse ?? { ok: true, outcome: "confirmed" };
           }
           return null;
         },
@@ -367,4 +367,37 @@ test("page share popover position stays inside the viewport", () => {
       y: 12,
     },
   );
+});
+
+test("sending to a legacy server does not confirm a page share", async () => {
+  setLocaleForTests("zh-CN");
+  const harness = createHarness({
+    contextResponse: {
+      ok: true,
+      roomCode: "ROOM01",
+      memberCount: 2,
+      sharedVideo: currentPayload.video,
+    },
+    shareResponse: { ok: true },
+  });
+  assert.equal(await harness.run(), "sent");
+  assert.deepEqual(harness.toastMessages, [
+    "已发送分享请求，当前服务器不支持确认。",
+  ]);
+});
+
+test("unconfirmed writes don't report failure when they may still land", async () => {
+  setLocaleForTests("zh-CN");
+  const error = "等待房间确认超时，请查看房间状态。";
+  const harness = createHarness({
+    contextResponse: {
+      ok: true,
+      roomCode: "ROOM01",
+      memberCount: 2,
+      sharedVideo: currentPayload.video,
+    },
+    shareResponse: { ok: false, outcome: "unconfirmed", error },
+  });
+  assert.equal(await harness.run(), "unconfirmed");
+  assert.deepEqual(harness.toastMessages, [error]);
 });

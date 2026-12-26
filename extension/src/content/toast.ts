@@ -25,7 +25,7 @@ export function createToastCoordinatorState(): ToastCoordinatorState {
 
 export function createToastPresenter(): {
   resetMountTarget: () => void;
-  show: (message: string) => void;
+  show: (message: string) => void | (() => void);
   /**
    * Keep `node` at the head of the stack until replaced or `null`: a bar that
    * stays (the announcement, #325) with the transient toasts flowing below.
@@ -178,9 +178,13 @@ export function createToastPresenter(): {
       toast.textContent = message;
       container.appendChild(toast);
 
-      window.setTimeout(() => {
+      const timer = window.setTimeout(() => {
         toast.remove();
       }, 2600);
+      return () => {
+        window.clearTimeout(timer);
+        toast.remove();
+      };
     },
   };
 }

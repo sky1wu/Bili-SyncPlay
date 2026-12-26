@@ -17,7 +17,9 @@ function createController(shownToasts: string[]) {
     toastState: createToastCoordinatorState(),
     toastPresenter: {
       resetMountTarget: () => {},
-      show: (message) => shownToasts.push(message),
+      show: (message) => {
+        shownToasts.push(message);
+      },
       pin: () => {},
     },
     getSharedVideo: () => null,

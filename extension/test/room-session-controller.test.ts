@@ -77,7 +77,8 @@ function createControllerHarness(options?: {
     resetRoomLifecycleTransientState: (action, reason) => {
       roomLifecycleResets.push({ action, reason });
     },
-    flushPendingShare: () => {
+    handleShareReply: () => false,
+    onRoomEstablished: () => {
       logs.push("flushed-pending-share");
     },
     ensureSharedVideoOpen: async (state) => {
@@ -100,8 +101,8 @@ function createControllerHarness(options?: {
         persistCallsSoFar: persistReasons.length,
       });
     },
-    clearPendingLocalShare: (reason) => {
-      clearPendingLocalShareReasons.push(reason);
+    confirmShareSnapshot: () => {
+      clearPendingLocalShareReasons.push("share confirmation received");
       runtimeState.share.pendingLocalShareUrl = null;
       runtimeState.share.pendingLocalShareExpiresAt = null;
     },
@@ -260,6 +261,14 @@ test("only replies to a sent join can settle it, and losing the socket releases 
   });
   await nextTurn();
   assert.equal(room.pendingJoinRequestSent, true);
+  await h.controller.handleServerMessage({
+    type: "error",
+    payload: {
+      code: "rate_limited",
+      message: "previous share",
+      shareRequestId: 1,
+    },
+  });
   for (const code of ["member_token_invalid", "not_in_room"] as const) {
     await h.controller.handleServerMessage({
       type: "error",
