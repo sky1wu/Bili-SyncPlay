@@ -38,6 +38,8 @@ export type SessionBase = {
   displayName: string;
   memberToken: string | null;
   protocolVersion?: number;
+  /** Local delivery guard against delayed snapshots after room code reuse. */
+  deliveryId?: string;
   joinedAt: number | null;
   invalidMessageCount: number;
   rateLimitState: SessionRateLimitState;
@@ -69,6 +71,8 @@ export type PersistedRoom = {
   ownerDisplayName?: string | null;
   sharedVideo: SharedVideo | null;
   playback: PlaybackState | null;
+  /** Only a match with version proves this write was ordinary playback progress. */
+  progressVersion?: number;
   version: number;
   lastActiveAt: number;
   expiresAt: number | null;
@@ -237,4 +241,4 @@ export type UpgradeDecision =
 
 export type UpgradeRequest = IncomingMessage;
 
-export type RoomStoreRoomState = RoomState;
+export type RoomStoreRoomState = RoomState & { roomVersion?: number };

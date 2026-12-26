@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { normalizeSharedVideoUrl } from "../src/shared/url";
 import {
   createContentRuntimeState,
   hasGestureBeenRecorded,
@@ -2229,17 +2230,101 @@ type MutablePausedVideoStub = Omit<HTMLVideoElement, "paused"> & {
 };
 
 const FESTIVAL_ROUTE = "https://www.bilibili.com/festival/MyMuji";
-function normalizeFestivalPageUrl(url: string): string | null {
-  if (url.includes("/festival/")) {
-    const bvid = url.match(/[?&]bvid=([^&]+)/);
-    const cid = url.match(/[?&]cid=([^&]+)/);
-    if (bvid && cid) {
-      return `https://www.bilibili.com/video/${bvid[1]}?cid=${cid[1]}`;
-    }
-    return FESTIVAL_ROUTE;
-  }
-  return normalizeTestVideoPageUrl(url);
+
+function festivalNavigation(entry: string, shared: string | null) {
+  const state = createContentRuntimeState();
+  state.activeRoomCode = "ROOM01";
+  state.activeSharedUrl = shared;
+  state.activeSharedByMemberId = "member-1";
+  state.localMemberId = "member-1";
+  state.intendedPlayState = "playing";
+  state.pendingRoomStateHydration = false;
+  const events: string[] = [];
+  let address = entry;
+  let resolved: string | null = null;
+  const controller = createNavigationController({
+    runtimeState: state,
+    intervalMs: 400,
+    userGestureGraceMs: 300,
+    initialRoomStatePauseHoldMs: 1500,
+    sharedVideoNaturalEndWindowMs: 1500,
+    getCurrentPageUrl: () => address,
+    getResolvedVideoUrl: () => resolved,
+    normalizeVideoPageUrl: normalizeSharedVideoUrl,
+    isSupportedVideoPage: (url) => Boolean(normalizeSharedVideoUrl(url)),
+    clearFestivalSnapshot: () => {
+      events.push("clear");
+      resolved = null;
+    },
+    attachPlaybackListeners: () => {},
+    getVideoElement: () => ({ paused: false }) as HTMLVideoElement,
+    playVideo: async () => {},
+    pauseVideo: () => {
+      events.push("pause");
+    },
+    hydrateRoomState: async () => {
+      events.push("hydrate");
+    },
+    activatePauseHold: () => {
+      events.push("hold");
+    },
+    scheduleAutoShareNextVideo: ({ nextNormalizedPageUrl }) =>
+      events.push("share " + nextNormalizedPageUrl),
+    debugLog: () => {},
+    getMonotonicNow: () => 10000,
+  });
+  return {
+    state,
+    events,
+    observe(snapshot: string | null, url = entry) {
+      address = url;
+      resolved = snapshot;
+      controller.notifyNavigation();
+    },
+  };
 }
+
+test("a festival link containing only the BVID gains its CID without losing the snapshot or pausing", () => {
+  const entry = FESTIVAL_ROUTE + "?bvid=BVa";
+  const { state, events, observe } = festivalNavigation(
+    entry,
+    "https://www.bilibili.com/video/BVa?cid=1",
+  );
+  observe(entry + "&cid=1", entry + "#player");
+  observe(null);
+  observe(entry + "&cid=1");
+  assert.deepEqual(events, []);
+  assert.equal(state.pendingRoomStateHydration, false);
+  assert.equal(state.intendedPlayState, "playing");
+
+  // After adoption the same BVID with a different CID is a real part change.
+  observe(entry + "&cid=2");
+  assert.ok(events.includes("clear"));
+  assert.ok(events.includes("share https://www.bilibili.com/video/BVa?cid=2"));
+});
+
+test("festival discovery never swallows a new visit, a different video or pending room hydration", () => {
+  const entry = FESTIVAL_ROUTE + "?bvid=BVa";
+  const concrete = entry + "&cid=1";
+  const shared = "https://www.bilibili.com/video/BVa?cid=1";
+  for (const [initial, room, actual] of [
+    [entry, null, entry],
+    [entry, "https://www.bilibili.com/video/BVb?cid=1", entry],
+    [entry, shared, concrete],
+    [entry + "&cid=2", shared, entry + "&cid=2"],
+    [entry + "&p=2", shared, entry + "&p=2"],
+    [FESTIVAL_ROUTE + "?bvid=BVb", shared, FESTIVAL_ROUTE + "?bvid=BVb"],
+    ["https://www.bilibili.com/video/BVa", shared, entry],
+  ] as const) {
+    const { state, events, observe } = festivalNavigation(initial, room);
+    // A real click on another part must retain the load-paused policy.
+    state.lastUserGestureAt = 9950;
+    observe(concrete, actual);
+    assert.ok(events.includes("clear"), initial);
+    assert.ok(events.includes("hydrate"), initial);
+    assert.ok(events.includes("pause"), initial);
+  }
+});
 
 test("navigation controller schedules auto-share when a festival page autoplays to the next video", () => {
   const windowHarness = installWindowStub();
@@ -2266,7 +2351,7 @@ test("navigation controller schedules auto-share when a festival page autoplays 
     initialRoomStatePauseHoldMs: 1_500,
     sharedVideoNaturalEndWindowMs: 1_500,
     getCurrentPageUrl: () => FESTIVAL_ROUTE,
-    normalizeVideoPageUrl: normalizeFestivalPageUrl,
+    normalizeVideoPageUrl: normalizeSharedVideoUrl,
     getResolvedVideoUrl: () => resolved,
     isSupportedVideoPage: (url) =>
       url.includes("/video/") || url.includes("/festival/"),
@@ -2342,7 +2427,7 @@ test("navigation controller schedules auto-share when the first festival resolut
     initialRoomStatePauseHoldMs: 1_500,
     sharedVideoNaturalEndWindowMs: 1_500,
     getCurrentPageUrl: () => FESTIVAL_ROUTE,
-    normalizeVideoPageUrl: normalizeFestivalPageUrl,
+    normalizeVideoPageUrl: normalizeSharedVideoUrl,
     getResolvedVideoUrl: () => resolved,
     isSupportedVideoPage: (url) =>
       url.includes("/video/") || url.includes("/festival/"),
@@ -2407,7 +2492,7 @@ test("navigation controller pauses when the first festival resolution is a diffe
     initialRoomStatePauseHoldMs: 1_500,
     sharedVideoNaturalEndWindowMs: 1_500,
     getCurrentPageUrl: () => FESTIVAL_ROUTE,
-    normalizeVideoPageUrl: normalizeFestivalPageUrl,
+    normalizeVideoPageUrl: normalizeSharedVideoUrl,
     getResolvedVideoUrl: () => resolved,
     isSupportedVideoPage: (url) =>
       url.includes("/video/") || url.includes("/festival/"),
@@ -2458,7 +2543,7 @@ test("navigation controller suppresses a first festival resolution while a joine
     initialRoomStatePauseHoldMs: 1_500,
     sharedVideoNaturalEndWindowMs: 1_500,
     getCurrentPageUrl: () => FESTIVAL_ROUTE,
-    normalizeVideoPageUrl: normalizeFestivalPageUrl,
+    normalizeVideoPageUrl: normalizeSharedVideoUrl,
     getResolvedVideoUrl: () => resolved,
     isSupportedVideoPage: (url) =>
       url.includes("/video/") || url.includes("/festival/"),
@@ -2515,7 +2600,7 @@ test("navigation controller adopts a first festival resolution without pausing t
     initialRoomStatePauseHoldMs: 1_500,
     sharedVideoNaturalEndWindowMs: 1_500,
     getCurrentPageUrl: () => FESTIVAL_ROUTE,
-    normalizeVideoPageUrl: normalizeFestivalPageUrl,
+    normalizeVideoPageUrl: normalizeSharedVideoUrl,
     getResolvedVideoUrl: () => resolved,
     isSupportedVideoPage: (url) =>
       url.includes("/video/") || url.includes("/festival/"),
@@ -2576,7 +2661,7 @@ test("navigation controller does not flip-flop when a festival snapshot is brief
     initialRoomStatePauseHoldMs: 1_500,
     sharedVideoNaturalEndWindowMs: 1_500,
     getCurrentPageUrl: () => FESTIVAL_ROUTE,
-    normalizeVideoPageUrl: normalizeFestivalPageUrl,
+    normalizeVideoPageUrl: normalizeSharedVideoUrl,
     getResolvedVideoUrl: () => resolved,
     isSupportedVideoPage: (url) =>
       url.includes("/video/") || url.includes("/festival/"),
@@ -2642,7 +2727,7 @@ test("navigation controller adopts a first festival resolution when the room sha
     initialRoomStatePauseHoldMs: 1_500,
     sharedVideoNaturalEndWindowMs: 1_500,
     getCurrentPageUrl: () => FESTIVAL_ROUTE,
-    normalizeVideoPageUrl: normalizeFestivalPageUrl,
+    normalizeVideoPageUrl: normalizeSharedVideoUrl,
     getResolvedVideoUrl: () => resolved,
     isSupportedVideoPage: (url) =>
       url.includes("/video/") || url.includes("/festival/"),
@@ -2703,7 +2788,7 @@ test("navigation controller defers, not cancels, when a festival address bar kee
     initialRoomStatePauseHoldMs: 1_500,
     sharedVideoNaturalEndWindowMs: 1_500,
     getCurrentPageUrl: () => FROZEN_FESTIVAL_URL,
-    normalizeVideoPageUrl: normalizeFestivalPageUrl,
+    normalizeVideoPageUrl: normalizeSharedVideoUrl,
     getResolvedVideoUrl: () => resolved,
     isSupportedVideoPage: (url) =>
       url.includes("/video/") || url.includes("/festival/"),
@@ -2782,7 +2867,7 @@ test("navigation controller auto-shares a same-page autoplay off a bare-route fe
     initialRoomStatePauseHoldMs: 1_500,
     sharedVideoNaturalEndWindowMs: 1_500,
     getCurrentPageUrl: () => FESTIVAL_ROUTE,
-    normalizeVideoPageUrl: normalizeFestivalPageUrl,
+    normalizeVideoPageUrl: normalizeSharedVideoUrl,
     getResolvedVideoUrl: () => resolved,
     isSupportedVideoPage: (url) =>
       url.includes("/video/") || url.includes("/festival/"),
@@ -2863,7 +2948,7 @@ test("navigation controller anchors a bare-route festival share even when the ad
     // Frozen address bar: keeps the bvid of the video the page was opened on.
     getCurrentPageUrl: () =>
       "https://www.bilibili.com/festival/MyMuji?bvid=BVa&cid=1",
-    normalizeVideoPageUrl: normalizeFestivalPageUrl,
+    normalizeVideoPageUrl: normalizeSharedVideoUrl,
     getResolvedVideoUrl: () => resolved,
     isSupportedVideoPage: (url) =>
       url.includes("/video/") || url.includes("/festival/"),
@@ -2940,7 +3025,7 @@ test("navigation controller anchors a bare-route festival share when the resolve
     initialRoomStatePauseHoldMs: 1_500,
     sharedVideoNaturalEndWindowMs: 1_500,
     getCurrentPageUrl: () => FROZEN_A,
-    normalizeVideoPageUrl: normalizeFestivalPageUrl,
+    normalizeVideoPageUrl: normalizeSharedVideoUrl,
     getResolvedVideoUrl: () => resolved,
     isSupportedVideoPage: (url) =>
       url.includes("/video/") || url.includes("/festival/"),
@@ -3019,7 +3104,7 @@ test("navigation controller does not auto-share a first festival resolution to a
     initialRoomStatePauseHoldMs: 1_500,
     sharedVideoNaturalEndWindowMs: 1_500,
     getCurrentPageUrl: () => FESTIVAL_ROUTE,
-    normalizeVideoPageUrl: normalizeFestivalPageUrl,
+    normalizeVideoPageUrl: normalizeSharedVideoUrl,
     getResolvedVideoUrl: () => resolved,
     isSupportedVideoPage: (url) =>
       url.includes("/video/") || url.includes("/festival/"),
@@ -3074,7 +3159,7 @@ test("navigation controller does not pause a non-sharer on a first festival reso
     initialRoomStatePauseHoldMs: 1_500,
     sharedVideoNaturalEndWindowMs: 1_500,
     getCurrentPageUrl: () => FESTIVAL_ROUTE,
-    normalizeVideoPageUrl: normalizeFestivalPageUrl,
+    normalizeVideoPageUrl: normalizeSharedVideoUrl,
     getResolvedVideoUrl: () => resolved,
     isSupportedVideoPage: (url) =>
       url.includes("/video/") || url.includes("/festival/"),
@@ -3129,7 +3214,7 @@ test("navigation controller does not auto-share a gesture-driven first festival 
     initialRoomStatePauseHoldMs: 1_500,
     sharedVideoNaturalEndWindowMs: 1_500,
     getCurrentPageUrl: () => FESTIVAL_ROUTE,
-    normalizeVideoPageUrl: normalizeFestivalPageUrl,
+    normalizeVideoPageUrl: normalizeSharedVideoUrl,
     getResolvedVideoUrl: () => resolved,
     isSupportedVideoPage: (url) =>
       url.includes("/video/") || url.includes("/festival/"),
@@ -3188,7 +3273,7 @@ test("navigation controller resumes the sharer's autoplay-next after the binding
     initialRoomStatePauseHoldMs: 1_500,
     sharedVideoNaturalEndWindowMs: 1_500,
     getCurrentPageUrl: () => FESTIVAL_ROUTE,
-    normalizeVideoPageUrl: normalizeFestivalPageUrl,
+    normalizeVideoPageUrl: normalizeSharedVideoUrl,
     getResolvedVideoUrl: () => resolved,
     isSupportedVideoPage: (url) =>
       url.includes("/video/") || url.includes("/festival/"),
@@ -3264,7 +3349,7 @@ test("navigation controller leaves a paused autoplay-next alone when no load-pau
     initialRoomStatePauseHoldMs: 1_500,
     sharedVideoNaturalEndWindowMs: 1_500,
     getCurrentPageUrl: () => FESTIVAL_ROUTE,
-    normalizeVideoPageUrl: normalizeFestivalPageUrl,
+    normalizeVideoPageUrl: normalizeSharedVideoUrl,
     getResolvedVideoUrl: () => resolved,
     isSupportedVideoPage: (url) =>
       url.includes("/video/") || url.includes("/festival/"),
@@ -3327,7 +3412,7 @@ test("navigation controller resumes the sharer's autoplay-next before the bindin
     initialRoomStatePauseHoldMs: 1_500,
     sharedVideoNaturalEndWindowMs: 1_500,
     getCurrentPageUrl: () => FESTIVAL_ROUTE,
-    normalizeVideoPageUrl: normalizeFestivalPageUrl,
+    normalizeVideoPageUrl: normalizeSharedVideoUrl,
     getResolvedVideoUrl: () => resolved,
     isSupportedVideoPage: (url) =>
       url.includes("/video/") || url.includes("/festival/"),

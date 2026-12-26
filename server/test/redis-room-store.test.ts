@@ -1439,6 +1439,13 @@ test("redis room point reads reject parseable bodies that are not this room", as
       /Room BADONE contains an invalid room body/,
     );
 
+    // A future stamp could make a later control look like ordinary progress.
+    await redis.set(key, legacyRoomBody("BADONE", { progressVersion: 1 }));
+    await assert.rejects(
+      store.getRoom("BADONE"),
+      /Room BADONE contains an invalid room body/,
+    );
+
     await redis.set(key, legacyRoomBody("OTHER1"));
     await assert.rejects(
       store.getRoom("BADONE"),

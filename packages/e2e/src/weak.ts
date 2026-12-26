@@ -4,10 +4,10 @@ import { until } from "../../../bench/spike/runtime.mjs";
 import { drive, verifyControl, onlyHeartbeats } from "./control.js";
 import { experiment, video, other, type Lab, type Side } from "./lab.js";
 import { stableWindow, timing, type Pair } from "./oracles.js";
-import type { Packet } from "./link.js";
+import { isPlaybackFrame, type Packet } from "./link.js";
 
 export function delayed(f: Packet, ms: number) {
-  return !f.up && f.type === "room:state" && !!f.actor && f.sent - f.at >= ms;
+  return !f.up && isPlaybackFrame(f) && !!f.actor && f.sent - f.at >= ms;
 }
 export function intervals(a: Packet, b: Packet) {
   if (

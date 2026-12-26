@@ -41,6 +41,26 @@ function sample(at: number): Pair {
   };
   return { at, duration: 5, owner: video, member: { ...video } };
 }
+test("a late click and ordinary heartbeats cannot prove a five second seek", () => {
+  for (const rate of [1, 1.5]) {
+    const seekFrom = sample(0);
+    seekFrom.owner.rate = seekFrom.member.rate = rate;
+    const expected = { ...target, rate, minimum: 9, seekFrom };
+    const natural = stableWindow(expected),
+      jump = stableWindow(expected);
+    let settled = false;
+    for (let at = 4500; at <= 5500; at += 100) {
+      const current = sample(at);
+      current.owner.rate = current.member.rate = rate;
+      current.owner.time = current.member.time = 5 + (rate * at) / 1000;
+      assert.equal(natural(structuredClone(current)), false);
+      current.owner.time += 5;
+      current.member.time += 5;
+      settled = jump(current);
+    }
+    assert.ok(settled);
+  }
+});
 test("the popup must show the exact sharer even when guest names collide", () => {
   const view = {
     members: ["Guest-123", "Guest-123"],

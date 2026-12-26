@@ -1,7 +1,9 @@
+import { roomDeliveryId } from "./room-event-bus.js";
 import { randomUUID } from "node:crypto";
 import type { ActiveRoomRegistry } from "./active-room-registry.js";
 import type { MetricsCollector } from "./admin/metrics.js";
 import {
+  isExplicitControlSyncIntent,
   normalizeBilibiliUrl,
   type ClientMessage,
   type ErrorCode,
@@ -19,7 +21,10 @@ import {
   ROOM_HAS_NO_SHARED_VIDEO_MESSAGE,
   ROOM_NOT_FOUND_MESSAGE,
 } from "./messages.js";
-import { decidePlaybackAcceptance } from "./playback-authority.js";
+import {
+  decidePlaybackAcceptance,
+  isSteadyPlaybackTick,
+} from "./playback-authority.js";
 import {
   createRoomCode,
   roomStateFromSessions,
@@ -246,6 +251,7 @@ type JoinAdmissionLockGuard = {
 };
 
 type JoinedSessionSnapshot = {
+  deliveryId?: string;
   roomCode: string;
   memberId: string;
   memberToken: string;
@@ -569,6 +575,7 @@ export function createRoomService(options: {
 
   function clearSessionRoom(session: Session): void {
     session.roomCode = null;
+    delete session.deliveryId;
     session.memberId = null;
     session.memberToken = null;
     session.joinedAt = null;
@@ -583,6 +590,7 @@ export function createRoomService(options: {
 
     return {
       roomCode: session.roomCode,
+      deliveryId: session.deliveryId,
       memberId: session.memberId,
       memberToken: session.memberToken,
       joinedAt: session.joinedAt,
@@ -594,6 +602,7 @@ export function createRoomService(options: {
     snapshot: JoinedSessionSnapshot,
   ): void {
     session.roomCode = snapshot.roomCode;
+    session.deliveryId = snapshot.deliveryId;
     session.memberId = snapshot.memberId;
     session.memberToken = snapshot.memberToken;
     session.joinedAt = snapshot.joinedAt;
@@ -1673,6 +1682,7 @@ export function createRoomService(options: {
   }
 
   function applyJoinedSessionState(args: {
+    deliveryId: string;
     session: Session;
     roomCode: string;
     joinedAt: number;
@@ -1680,6 +1690,7 @@ export function createRoomService(options: {
   }): void {
     args.session.memberId = args.joinIdentity.memberId;
     args.session.roomCode = args.roomCode;
+    args.session.deliveryId = args.deliveryId;
     args.session.memberToken = args.joinIdentity.memberToken;
     args.session.joinedAt = args.joinedAt;
   }
@@ -2345,6 +2356,7 @@ export function createRoomService(options: {
       session.memberId = session.id;
       runtimeStore.addMember(room.code, session.memberId, session, memberToken);
       session.roomCode = room.code;
+      session.deliveryId = roomDeliveryId(room.joinToken);
       session.memberToken = memberToken;
       session.joinedAt = createdAt;
 
@@ -2417,6 +2429,7 @@ export function createRoomService(options: {
           applyJoinedSessionState({
             session,
             roomCode: joinedRoom.code,
+            deliveryId: roomDeliveryId(joinedRoom.joinToken),
             joinedAt: now(),
             joinIdentity,
           });
@@ -2652,123 +2665,129 @@ export function createRoomService(options: {
         );
       }
 
-      const currentTime = now();
-      const nextPlayback: PlaybackState = {
-        ...playback,
-        actorId: session.memberId ?? session.id,
-        serverTime: currentTime,
-      };
+      const isControl =
+        isExplicitControlSyncIntent(playback.syncIntent) ||
+        (playback.userInitiated === true &&
+          playback.playState === "paused" &&
+          !playback.naturalEnd);
+      let currentRoom = access.persistedRoom;
+      let nextPlayback: PlaybackState;
+      let isSteadyTick: boolean;
+      let result: RoomUpdateResult;
+      for (let attempt = 1; ; attempt++) {
+        const currentTime = now();
+        nextPlayback = {
+          ...playback,
+          actorId: playbackActorId,
+          serverTime: currentTime,
+        };
+        const acceptance = decidePlaybackAcceptance({
+          currentPlayback: currentRoom.playback,
+          authority: getPlaybackAuthority(currentRoom.code),
+          incomingPlayback: nextPlayback,
+          currentTime,
+        });
+        if (acceptance.decision !== "accept") {
+          const authority = getPlaybackAuthority(currentRoom.code);
+          logEvent("playback_update_ignored", {
+            roomCode: currentRoom.code,
+            sessionId: session.id,
+            actorId: nextPlayback.actorId,
+            seq: nextPlayback.seq,
+            playState: nextPlayback.playState,
+            currentTime: nextPlayback.currentTime,
+            playbackRate: nextPlayback.playbackRate,
+            syncIntent: nextPlayback.syncIntent ?? "none",
+            result: "ignored",
+            reason: acceptance.reason,
+            authorityActorId: authority?.actorId ?? null,
+            authorityKind: authority?.kind ?? null,
+            authorityUntil: authority?.until ?? null,
+            currentActorId: currentRoom.playback?.actorId ?? null,
+            currentPlayState: currentRoom.playback?.playState ?? null,
+            currentPlaybackTime: currentRoom.playback?.currentTime ?? null,
+          });
+          return { room: currentRoom, ignored: true };
+        }
+
+        isSteadyTick = isSteadyPlaybackTick(currentRoom.playback, nextPlayback);
+        // A share can look exactly like a tick, even on the same URL. Stamp
+        // only actual progress writes, atomically with the version they create.
+        const isProgress =
+          isSteadyTick &&
+          nextPlayback.playState === "playing" &&
+          !nextPlayback.userInitiated &&
+          !nextPlayback.naturalEnd &&
+          currentRoom.playback?.playbackRate === nextPlayback.playbackRate &&
+          nextPlayback.currentTime >= currentRoom.playback.currentTime;
+        try {
+          result = await roomStore.updateRoom(
+            currentRoom.code,
+            { joinToken: currentRoom.joinToken, version: currentRoom.version },
+            {
+              playback: nextPlayback,
+              ...(isProgress
+                ? { progressVersion: currentRoom.version + 1 }
+                : {}),
+              expiresAt: null,
+              lastActiveAt: currentTime,
+            },
+          );
+          if (result.ok) break;
+          if (result.reason === "not_found") {
+            throw new RoomServiceError(
+              "room_not_found",
+              ROOM_NOT_FOUND_MESSAGE,
+              "room_not_found",
+            );
+          }
+
+          // Keep the original dedup claim. A gap could hide a newer control
+          // followed by a tick, so only cross one proven progress write.
+          if (isControl && attempt < MAX_VERSION_RETRIES) {
+            const latest = await roomStore.getRoom(currentRoom.code);
+            const active = runtimeStore.getRoom(currentRoom.code);
+            if (
+              latest &&
+              latest.joinToken === currentRoom.joinToken &&
+              latest.version === currentRoom.version + 1 &&
+              latest.progressVersion === latest.version &&
+              latest.playback &&
+              latest.playback.actorId !== playbackActorId &&
+              latest.sharedVideo &&
+              normalizeBilibiliUrl(latest.sharedVideo.url) === sharedUrl &&
+              session.roomCode === currentRoom.code &&
+              session.memberId === playbackActorId &&
+              session.memberToken === memberToken &&
+              active?.members.get(playbackActorId) === session &&
+              active.memberTokens.get(playbackActorId) === memberToken
+            ) {
+              currentRoom = latest;
+              continue;
+            }
+          }
+        } catch (error) {
+          await releaseMessageSlotBestEffort(
+            access.persistedRoom.code,
+            playbackDedupKey,
+            playbackDedupToken,
+            "playback",
+          );
+          throw error;
+        }
+        logEvent("room_version_conflict", {
+          roomCode: currentRoom.code,
+          version: currentRoom.version,
+          sessionId: session.id,
+          result: "ignored",
+        });
+        return { room: null, ignored: true };
+      }
+
       const authorityKind = derivePlaybackAuthorityKind({
-        currentPlayback: access.persistedRoom.playback,
+        currentPlayback: currentRoom.playback,
         nextPlayback,
       });
-      const acceptance = decidePlaybackAcceptance({
-        currentPlayback: access.persistedRoom.playback,
-        authority: getPlaybackAuthority(access.persistedRoom.code),
-        incomingPlayback: nextPlayback,
-        currentTime,
-      });
-      if (acceptance.decision !== "accept") {
-        const authority = getPlaybackAuthority(access.persistedRoom.code);
-        logEvent("playback_update_ignored", {
-          roomCode: access.persistedRoom.code,
-          sessionId: session.id,
-          actorId: nextPlayback.actorId,
-          seq: nextPlayback.seq,
-          playState: nextPlayback.playState,
-          currentTime: nextPlayback.currentTime,
-          playbackRate: nextPlayback.playbackRate,
-          syncIntent: nextPlayback.syncIntent ?? "none",
-          result: "ignored",
-          reason: acceptance.reason,
-          authorityActorId: authority?.actorId ?? null,
-          authorityKind: authority?.kind ?? null,
-          authorityUntil: authority?.until ?? null,
-          currentActorId: access.persistedRoom.playback?.actorId ?? null,
-          currentPlayState: access.persistedRoom.playback?.playState ?? null,
-          currentPlaybackTime:
-            access.persistedRoom.playback?.currentTime ?? null,
-        });
-        return { room: access.persistedRoom, ignored: true };
-      }
-
-      let result: Awaited<ReturnType<typeof roomStore.updateRoom>>;
-      try {
-        result = await roomStore.updateRoom(
-          access.persistedRoom.code,
-          access.persistedRoom.version,
-          {
-            playback: nextPlayback,
-            expiresAt: null,
-            lastActiveAt: currentTime,
-          },
-        );
-      } catch (error) {
-        await releaseMessageSlotBestEffort(
-          access.persistedRoom.code,
-          playbackDedupKey,
-          playbackDedupToken,
-          "playback",
-        );
-        throw error;
-      }
-      if (!result.ok) {
-        if (result.reason === "version_conflict") {
-          logEvent("room_version_conflict", {
-            roomCode: access.persistedRoom.code,
-            version: access.persistedRoom.version,
-            sessionId: session.id,
-            result: "ignored",
-          });
-          return { room: null, ignored: true };
-        }
-        await releaseMessageSlotBestEffort(
-          access.persistedRoom.code,
-          playbackDedupKey,
-          playbackDedupToken,
-          "playback",
-        );
-        throw new RoomServiceError(
-          "room_not_found",
-          ROOM_NOT_FOUND_MESSAGE,
-          "room_not_found",
-        );
-      }
-
-      // Skip steady timeupdate ticks so the admin event store keeps user
-      // operations visible without being flooded by ~every-2s broadcasts:
-      // log when playState, playbackRate, or syncIntent changes, or when
-      // currentTime jumps beyond what natural progression at the prior
-      // playback rate would produce. Anything else is a no-op tick. Actor
-      // identity is intentionally not part of the steady-tick check because
-      // the authority window (PLAYBACK_AUTHORITY_WINDOW_MS, 1.2s) is shorter
-      // than the timeupdate cadence (~2s), so in multi-member rooms the
-      // accepted actor rotates on each tick even when nobody touches
-      // playback — gating on actor would re-flood the log. Elapsed time
-      // uses the server-stamped serverTime — not the client-reported
-      // updatedAt — so a modified client cannot forge a matching updatedAt
-      // delta to mask a real seek.
-      const previousPlayback = access.persistedRoom.playback;
-      const elapsedSeconds =
-        previousPlayback === null
-          ? 0
-          : (nextPlayback.serverTime - previousPlayback.serverTime) / 1000;
-      const expectedTimeDelta =
-        previousPlayback === null || previousPlayback.playState !== "playing"
-          ? 0
-          : previousPlayback.playbackRate * elapsedSeconds;
-      const actualTimeDelta =
-        previousPlayback === null
-          ? 0
-          : nextPlayback.currentTime - previousPlayback.currentTime;
-      const isSteadyTick =
-        previousPlayback !== null &&
-        previousPlayback.playState === nextPlayback.playState &&
-        Math.abs(previousPlayback.playbackRate - nextPlayback.playbackRate) <
-          0.01 &&
-        !nextPlayback.syncIntent &&
-        Math.abs(actualTimeDelta - expectedTimeDelta) < 1;
-
       // A steady tick must not refresh the authority window. It carries no new
       // intent by definition — same playState, same rate, no syncIntent, and a
       // currentTime that only advanced as far as the previous rate predicts —

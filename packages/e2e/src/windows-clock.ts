@@ -16,7 +16,7 @@ import {
 } from "./clock-oracle.js";
 import { timing, type Frame, type Pair } from "./oracles.js";
 import { launchClients } from "./pair.js";
-import { converge, players } from "./playback.js";
+import { converge, players, expectEventually } from "./playback.js";
 import { prepareServer } from "./server.js";
 import { BilibiliPage, routeSite, videos } from "./site.js";
 import { launchWindows, localWindows } from "./windows-browser.js";
@@ -113,7 +113,7 @@ function clockExecution(
         await member.receive(async () => {
           const popup = await owner.open(service.url);
           await popup.share();
-          await until(
+          await expectEventually(
             async () => (await popup.view()).video === video.bvid,
             "video shared",
           );

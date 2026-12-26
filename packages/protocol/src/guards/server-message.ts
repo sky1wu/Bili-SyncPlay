@@ -8,6 +8,7 @@ import {
   type RoomJoinedMessage,
   type RoomMemberJoinedMessage,
   type RoomMemberLeftMessage,
+  type RoomPlaybackUpdatedMessage,
   type RoomStateMessage,
   type RoomStatePayload,
   type ServerAnnouncementMessage,
@@ -123,10 +124,35 @@ function isRoomJoinedMessage(value: unknown): value is RoomJoinedMessage {
 }
 
 export function isRoomStatePayload(value: unknown): value is RoomStatePayload {
-  if (!isRecord(value) || !isRoomState(value)) {
-    return false;
-  }
-  const { playbackAgeMs, relayElapsedMs } = value;
+  return (
+    isRecord(value) &&
+    isRoomState(value) &&
+    (value.roomVersion === undefined || isRoomVersion(value.roomVersion)) &&
+    validDeliveryTimes(value)
+  );
+}
+
+function isRoomVersion(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+export function isRoomPlaybackPayload(
+  value: unknown,
+): value is RoomPlaybackUpdatedMessage["payload"] {
+  return (
+    isRecord(value) &&
+    isRoomCode(value.roomCode) &&
+    isRoomVersion(value.roomVersion) &&
+    isPlaybackState(value.playback) &&
+    isBilibiliUrl(value.playback.url) &&
+    validDeliveryTimes(value)
+  );
+}
+
+function validDeliveryTimes({
+  playbackAgeMs,
+  relayElapsedMs,
+}: Record<string, unknown>): boolean {
   // A negative age is not a duration; rejecting it here keeps receivers from
   // having to decide what "the snapshot is from the future" means.
   return (
@@ -240,6 +266,8 @@ export function isServerMessage(value: unknown): value is ServerMessage {
       return isRoomCreatedMessage(value);
     case "room:joined":
       return isRoomJoinedMessage(value);
+    case "room:playback-updated":
+      return isRoomPlaybackPayload(value.payload);
     case "room:state":
       return isRoomStateMessage(value);
     case "room:member-joined":

@@ -26,6 +26,12 @@ export type Packet = {
   sharer?: string | null;
 };
 
+export function isPlaybackFrame(packet: Packet) {
+  return (
+    packet.type === "room:state" || packet.type === "room:playback-updated"
+  );
+}
+
 // An endpoint per profile lets HTTP probes and WS retries follow the same fault.
 // Never retain an invite, member token or a raw payload in the trace.
 export async function link(run: Run, backend: string, origin: string) {

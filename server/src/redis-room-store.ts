@@ -470,6 +470,9 @@ local function isUsableRoom(room, code)
     and isFiniteNumber(version)
     and version >= 0
     and version % 1 == 0
+    and (room["progressVersion"] == nil or (isFiniteNumber(room["progressVersion"])
+      and room["progressVersion"] % 1 == 0
+      and room["progressVersion"] >= 0 and room["progressVersion"] <= version))
     and isFiniteNumber(room["lastActiveAt"])
     and (expiresAt == cjson.null or isFiniteNumber(expiresAt))
 end
@@ -731,6 +734,11 @@ function isUsableRoom(
     isFiniteNumber(value.version) &&
     Number.isInteger(value.version) &&
     value.version >= 0 &&
+    (value.progressVersion === undefined ||
+      (isFiniteNumber(value.progressVersion) &&
+        Number.isInteger(value.progressVersion) &&
+        value.progressVersion >= 0 &&
+        value.progressVersion <= value.version)) &&
     isFiniteNumber(value.lastActiveAt) &&
     (value.expiresAt === null || isFiniteNumber(value.expiresAt))
   );

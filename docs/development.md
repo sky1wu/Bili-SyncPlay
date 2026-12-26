@@ -158,6 +158,33 @@ The scenario creates and joins a room in `popup.html` tabs, shares via the injec
 
 Require exit code 0 and verify `windows-firefox-sync`, `ok=true`, two distinct extension origins and the XPI digest in `metadata.json` inside `.tmp/e2e-artifacts/<runId>/firefox-local.zip`. Review eight operations in `evidence.json` and paired samples in `playback.json`. Diagnostics contain video-only images, event-page and driver labels, command path templates, console types and server events. They exclude Playwright traces, raw HAR, headers, response bodies and console text.
 
+### Public Bilibili canary
+
+**This command visits the live site.** Run manually from a trusted, clean, credential-free Windows x64 checkout with stable Chrome at its default location. Install dependencies as in [local Windows browser checks](#local-windows-browser-checks). The command takes no arguments or login profile and stays out of PR checks.
+
+```powershell
+npm.cmd --prefix $repo run test:e2e:windows:live
+```
+
+The canary visits three [fixed targets](../packages/e2e/src/live-policy.ts) in order. It checks the standard video and festival page before the episode, where a login gate may stop the run. Each gets one navigation, a fresh signed-out profile and a local in-memory server. Visits run sequentially at least 15 seconds apart. After checking site and media availability, the canary verifies the page bridge, share button and video identity. It creates a room through the extension popup page, shares only to that local room via the injected button and checks playback, seek, 1.5× rate and pause against the local server. The festival player must corroborate the BVID and CID.
+
+A CAPTCHA, access challenge or login gate stops the run without retry or interaction. Inspect `results` and `notRun` in the terminal summary and `metadata.json` and `steps.json` in each `.tmp/e2e-artifacts/<runId>/chrome-live-local.zip`. The report excludes screenshots, document text, headers and raw logs.
+
+The `accessSignals` field in `metadata.json` records fixed categories only. A corner prompt counts as `login-hint` and allows the check to continue only when the player is available and unobstructed with no required login. A required sign-in, a modal, an overlay, a focused login control or an unavailable player with a login panel stops the run with `login-required`, `login-modal`, `login-overlay`, `login-focus` or `login-no-player`. The check never interacts with login prompts. A `video_shared` server event confirms delivery only. Playback still needs its own checks.
+
+Use two fields in the same `metadata.json` to investigate an external block.
+
+- `navigation` lists main document responses in order, with status, route category and whether the request followed an HTTP redirect. A single `target` 404 means the target returned 404 directly. For a 302 followed by a 404 with `redirected=true`, check the destination category, such as `other-path` or `other-origin`. A `changed-query` label only indicates a query change. The report omits redirect URLs and query values.
+- `overlayReasons` explains `login-overlay`. Each check records its first match in this order. The login panel overlaps the video (`panel-overlap`), the video or an ancestor has `inert` (`player-inert`), or the video center hits no element (`no-center-hit`), an element outside the player (`outside-player`) or an unrecognized layer inside it (`unknown-player-layer`). These observations alone cannot prove that sign-in is required.
+
+| Exit | Meaning                                                                                                       |
+| ---- | ------------------------------------------------------------------------------------------------------------- |
+| 0    | All three pages `passed`                                                                                      |
+| 2    | At least one `external-blocked` and no product failure. Unvisited pages remain untested                       |
+| 1    | A `product-failed` result or a setup, cleanup or reporting error. Infrastructure errors yield no site verdict |
+
+Keep the first result when public pages change, disappear or impose regional restrictions. Review the cause before changing targets. Login checks, scheduled alerts and release gates are separate work. For offline adapter checks, use a WSL checkout with Chromium and FFmpeg. From its root run `npm run build -w @bili-syncplay/protocol` and `node --import tsx --test packages/e2e/test/live.manual.ts`. These tests intercept external requests and use local fixtures only.
+
 ### Browser setup
 
 On Linux or WSL, install OpenSSL, NSS `certutil` (Ubuntu package `libnss3-tools`) and FFmpeg with VP8 and Opus support. After `npm ci`, install the Chromium build selected by the lockfile.
@@ -228,6 +255,14 @@ The default command runs the first two scenarios. Unknown selections, missing ev
 The two default scenarios verify 11 distinct operation keys. The [oracles](../packages/e2e/src/oracles.ts) require 650 ms of stability, 450 ms playing or 150 ms paused position tolerance, and at most 16 outgoing updates per control. Stalls, rate mismatches and sample gaps reset the window. Unexpected feedback, regressing sequence numbers and oscillation fail the test.
 
 Inspect `playback.json`, `steps.json`, `evidence.json` and masked screenshots under `.tmp/e2e-artifacts/<runId>/`. The local smoke command reports CPU time and peak memory for the Node coordinator. CI runs both smoke scenarios first in the full matrix. A failure or a duration over five minutes prevents the remaining scenarios from starting.
+
+See [browser health and pre-tag checks](operations/browser-health.zh-CN.md) for first-attempt budgets, triage, isolated runner prerequisites and offline exercises.
+
+## Bounded two-browser model
+
+Prepare Chromium and FFmpeg as for smoke, then run `npm run test:e2e:browser:model -- --seed 701 --steps 18` from the repository root. Seeds range from 1 to 4294967295. The step limit is 9 to 18. After room creation, invite copy, join and share, the model selects legal play, pause, seek and persistent rate changes. The member leaves after both players pause. The 90-second budget is checked at operation boundaries. Pending work keeps its own timeout and cleanup.
+
+Inspect `.tmp/e2e-artifacts/<runId>/model.json` for the plan, checks, successful transition counts and replay command. On failure the observed prefix includes the failing action. Replay on the same commit with the same seed and limit. Compare `steps.json`, `evidence.json` and paired samples in `playback.json` in order. Unexecuted steps and diagnostic replays earn no gate credit. See the [fixture drift runbook](operations/browser-fixtures.zh-CN.md).
 
 ## M3 popup, pages and navigation
 

@@ -206,10 +206,8 @@ export async function observe(profile, dist, origin, clean) {
       }
       for (const [label, needle] of [
         ["out", "rememberPendingPlayback(message.payload.playback)"],
-        [
-          "in",
-          "const { playbackAgeMs, relayElapsedMs, ...state } = message.payload",
-        ],
+        // Shared by full snapshots and v7 playback deltas after baseline checks.
+        ["in", "await handleRoomStateMessage("],
       ]) {
         const bp = await point(
           sid,

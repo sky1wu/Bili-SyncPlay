@@ -11,6 +11,7 @@ import {
   createRedisPubSubClientPair,
   type RedisPubSubClientPair,
 } from "./redis-pubsub-client.js";
+import { isRoomPlaybackPayload, isRecord } from "@bili-syncplay/protocol";
 import type { RoomEventBus, RoomEventBusMessage } from "./room-event-bus.js";
 import type { RedisConnectionReporting } from "./redis-connection-error.js";
 
@@ -42,6 +43,32 @@ function parseMessage(payload: string): RoomEventBusMessage | null {
       parsed.type !== "room_deleted"
     ) {
       return null;
+    }
+
+    if (parsed.type === "room_state_updated" && parsed.snapshot !== undefined) {
+      const snapshot = parsed.snapshot;
+      if (
+        !isRecord(snapshot) ||
+        typeof snapshot.deliveryId !== "string" ||
+        !/^[a-f0-9]{64}$/.test(snapshot.deliveryId) ||
+        !isRoomPlaybackPayload({
+          roomCode: parsed.roomCode,
+          roomVersion: snapshot.roomVersion,
+          playback: snapshot.playback,
+        })
+      )
+        return null;
+      return {
+        type: parsed.type,
+        roomCode: parsed.roomCode,
+        sourceInstanceId: parsed.sourceInstanceId,
+        emittedAt: parsed.emittedAt,
+        snapshot: {
+          deliveryId: snapshot.deliveryId,
+          roomVersion: snapshot.roomVersion,
+          playback: snapshot.playback,
+        },
+      };
     }
 
     if (

@@ -158,6 +158,33 @@ npm.cmd --prefix $repo run test:e2e:windows:firefox -- --allow-system-access
 
 要求退出 0，且本轮 `.tmp/e2e-artifacts/<runId>/firefox-local.zip` 的 `metadata.json` 记录 `windows-firefox-sync`、`ok=true`、两个不同的扩展 Origin 和 XPI 摘要。核对 `evidence.json` 的 8 项操作及 `playback.json` 的双端采样。诊断仅保存视频区域截图、事件页和驱动事件标签、命令路径模板、控制台类型、服务端事件等脱敏信息。没有 Playwright trace、原始 HAR、请求头、响应正文或完整控制台文本。
 
+### 真实 Bilibili 公开页面巡检
+
+**这条命令会访问线上站点。** 仅在可信、干净、无凭据的 Windows x64 本地副本中手动运行，使用默认位置的稳定版 Chrome。先按[本机浏览器检查](#windows-本机浏览器检查)安装依赖。入口不接受额外参数或登录配置，不参与 PR 检查。
+
+```powershell
+npm.cmd --prefix $repo run test:e2e:windows:live
+```
+
+每轮按[固定目标](../packages/e2e/src/live-policy.ts)依次访问普通视频、活动页、番剧，每类只导航一次，相邻页面之间至少间隔 15 秒。活动页排在番剧前，避免番剧登录拦截导致活动页未执行。每页单独创建未登录配置和本地内存服务。先判断站点和媒体能否使用，再检查页面桥、分享按钮和视频身份。通过扩展弹窗页面建房，使用注入的按钮只向本机房间分享，并核对播放、快进、1.5 倍速和暂停的本地回传。活动页需用实际播放器确认 BVID 和 CID。
+
+遇到验证码、风控或登录拦截立即停止，不重试、不处理验证。查看终端摘要的 `results`、`notRun` 和各轮 `.tmp/e2e-artifacts/<runId>/chrome-live-local.zip` 中的 `metadata.json`、`steps.json`。不保存页面截图、正文、网络头或原始日志。
+
+`metadata.json` 的 `accessSignals` 只记录固定类别。只有播放器可用、未被遮挡且没有强制登录信号时，角落提示才记作 `login-hint` 并继续。明确要求登录、模态框、遮罩、登录控件获得焦点或无法确认播放器可用时分别记作 `login-required`、`login-modal`、`login-overlay`、`login-focus` 或 `login-no-player`，并停止巡检。检查不会关闭或操作登录浮层。服务端记录 `video_shared` 仅说明分享已送达，不能代替后续播放检查。
+
+排查外部阻塞时，对照同一份 `metadata.json` 中的两组信息。
+
+- `navigation` 按顺序记录导航期间主文档的响应状态码、路由类别和是否来自 HTTP 重定向。单条 `target` 404 表示目标直接返回 404。若先出现 302，随后出现 `redirected=true` 的 404，则检查跳转后的类别，例如 `other-path` 或 `other-origin`。`changed-query` 仅表示查询参数变化。报告不保存跳转地址和参数值。
+- `overlayReasons` 细分 `login-overlay`。检查依次判断登录面板与视频重叠（`panel-overlap`）、视频或其祖先设有 `inert`（`player-inert`）、视频中心未命中元素（`no-center-hit`）、命中播放器外部元素（`outside-player`）或内部未知层（`unknown-player-layer`）。每次检查只记录首个匹配原因。这些信号不能单独证明视频要求登录。
+
+| 退出码 | 判定                                                                                  |
+| ------ | ------------------------------------------------------------------------------------- |
+| 0      | 三页全部 `passed`                                                                     |
+| 2      | 存在 `external-blocked`，没有产品失败。未执行页面不算通过                             |
+| 1      | 存在 `product-failed`，或启动、清理、报告等基础设施出错。基础设施错误不能给出站点结论 |
+
+公开页面可能改版、下架或限制地区。保留首次结果，核对阻塞原因后再决定是否调整目标。登录场景、定时告警和发布门禁另行接入。仅验证适配器时，在准备好 Chromium 和 FFmpeg 的 WSL 副本根目录运行 `npm run build -w @bili-syncplay/protocol` 和 `node --import tsx --test packages/e2e/test/live.manual.ts`。这组测试拦截外部请求，只使用本地夹具。
+
 ### 浏览器准备
 
 在 Linux 或 WSL 中安装 OpenSSL、NSS 的 `certutil`（Ubuntu 包 `libnss3-tools`）和支持 VP8、Opus 的 FFmpeg。在 `npm ci` 后安装与锁文件匹配的 Chromium。
@@ -228,6 +255,14 @@ npm run test:e2e:browser:smoke -- --scenario audible
 两条默认流程合计核验 11 个不同操作键。稳定窗口为 650 ms，播放位置差不超过 450 ms，暂停不超过 150 ms。中途卡住、错速或采样间隔过大会重新计时。每个主动操作最多 16 条上行更新，拒绝反向回声、序号回退和反复切换播放状态。详见[判定代码](../packages/e2e/src/oracles.ts)。
 
 诊断保存在 `.tmp/e2e-artifacts/<runId>/`，包括 `playback.json`、`steps.json`、`evidence.json` 和遮罩截图。本地冒烟命令保留，CPU 和峰值内存只统计 Node 编排进程。CI 在完整矩阵中先执行两条冒烟场景，失败或超过 5 分钟即停止，不启动后续场景。
+
+[浏览器周报与发布前检查](operations/browser-health.zh-CN.md)说明首轮预算、问题跟踪、专机接入条件和离线演练。
+
+## 有界双端状态模型
+
+在仓库根目录按冒烟测试准备 Chromium 和 FFmpeg，运行 `npm run test:e2e:browser:model -- --seed 701 --steps 18`。种子范围 1～4294967295，步数上限 9～18。模型沿用双端建房、复制邀请、加入和分享，按当前播放状态生成播放、暂停、快进和一次永久倍速，双端暂停后离房。每步前后检查总计 90 秒的运行预算，超时不再发起下一步，进行中的操作仍按自身超时退出并清理。
+
+在 `.tmp/e2e-artifacts/<runId>/model.json` 核对计划、逐步断言、已通过的状态转换次数和重放命令。失败时保留首次失败前缀，包括出错的操作。使用同一提交、种子和步数上限重放，按顺序比对 `steps.json`、`evidence.json` 和双端 `playback.json`。仅比较已执行的前缀，不把后续未执行步骤或诊断重放计入门禁。真实页面变化按[夹具漂移处理流程](operations/browser-fixtures.zh-CN.md)核查。
 
 ## M3 弹窗、页面和导航
 

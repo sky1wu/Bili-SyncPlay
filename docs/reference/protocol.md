@@ -8,8 +8,8 @@
 
 | Constant                   | Location                                | Value | Meaning                                                      |
 | -------------------------- | --------------------------------------- | ----- | ------------------------------------------------------------ |
-| `PROTOCOL_VERSION`         | `packages/protocol/src/types/common.ts` | `6`   | Version sent by the extension in `room:create` / `room:join` |
-| `CURRENT_PROTOCOL_VERSION` | `server/src/messages.ts`                | `6`   | Version the server currently speaks                          |
+| `PROTOCOL_VERSION`         | `packages/protocol/src/types/common.ts` | `7`   | Version sent by the extension in `room:create` / `room:join` |
+| `CURRENT_PROTOCOL_VERSION` | `server/src/messages.ts`                | `7`   | Version the server currently speaks                          |
 | `MIN_PROTOCOL_VERSION`     | `server/src/messages.ts`                | `1`   | Oldest client version the server still accepts               |
 
 Clients send `protocolVersion` inside the `room:create` / `room:join` payload; the server rejects clients below `MIN_PROTOCOL_VERSION` with the `unsupported_protocol_version` error code. Legacy clients that omit `protocolVersion` are treated according to the server's compatibility policy in `server/src/messages.ts`.
@@ -74,20 +74,27 @@ and leave its cached `sharedVideo` untouched.
 
 ## Server Messages (`ServerMessage`)
 
-| Type                  | Payload                                                                  | Purpose                                                                                                                                 |
-| --------------------- | ------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `room:created`        | `{ roomCode, memberId, joinToken, memberToken, serverProtocolVersion? }` | Room created; carries the invite and session tokens                                                                                     |
-| `room:joined`         | `{ roomCode, memberId, memberToken, serverProtocolVersion? }`            | Join succeeded; returns the session `memberToken` (a rejoin with a still-valid previous token reuses it, otherwise a new one is issued) |
-| `room:state`          | `RoomState & { playbackAgeMs?, relayElapsedMs? }`                        | Full room snapshot (after join, on request, on shared-video / playback changes)                                                         |
-| `room:member-joined`  | `{ roomCode, member: RoomMember }`                                       | Member joined (delta, sent to `protocolVersion >= 2` clients)                                                                           |
-| `room:member-left`    | `{ roomCode, member: RoomMember }`                                       | Member left (delta, sent to `protocolVersion >= 2` clients)                                                                             |
-| `error`               | `{ code: ErrorCode, message }`                                           | Request failed                                                                                                                          |
-| `sync:pong`           | `{ clientSendTime, serverReceiveTime, serverSendTime }`                  | Clock-offset probe response                                                                                                             |
-| `server:announcement` | `{ announcement: Announcement \| null }`                                 | The operator announcement currently in effect, or `null` for none (sent to `protocolVersion >= 5` clients)                              |
+| Type                    | Payload                                                                  | Purpose                                                                                                                                 |
+| ----------------------- | ------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `room:created`          | `{ roomCode, memberId, joinToken, memberToken, serverProtocolVersion? }` | Room created; carries the invite and session tokens                                                                                     |
+| `room:joined`           | `{ roomCode, memberId, memberToken, serverProtocolVersion? }`            | Join succeeded; returns the session `memberToken` (a rejoin with a still-valid previous token reuses it, otherwise a new one is issued) |
+| `room:state`            | `RoomState & { roomVersion?, playbackAgeMs?, relayElapsedMs? }`          | Full snapshot on join, sync, share, profile or ownership changes and legacy fallback                                                    |
+| `room:playback-updated` | `{ roomCode, roomVersion, playback, playbackAgeMs?, relayElapsedMs? }`   | Playback update for v7+                                                                                                                 |
+| `room:member-joined`    | `{ roomCode, member: RoomMember }`                                       | Member joined (delta, sent to `protocolVersion >= 2` clients)                                                                           |
+| `room:member-left`      | `{ roomCode, member: RoomMember }`                                       | Member left (delta, sent to `protocolVersion >= 2` clients)                                                                             |
+| `error`                 | `{ code: ErrorCode, message }`                                           | Request failed                                                                                                                          |
+| `sync:pong`             | `{ clientSendTime, serverReceiveTime, serverSendTime }`                  | Clock-offset probe response                                                                                                             |
+| `server:announcement`   | `{ announcement: Announcement \| null }`                                 | The operator announcement currently in effect, or `null` for none (sent to `protocolVersion >= 5` clients)                              |
 
 ### Membership deltas
 
 Membership changes are version-gated (`MEMBER_DELTA_PROTOCOL_VERSION = 2` in `server/src/room-event-consumer.ts`): clients with `protocolVersion >= 2` receive `room:member-joined` / `room:member-left` deltas and must apply them to their member list — `room:state` is not re-broadcast for membership changes. Legacy clients (v1 or no version) receive a full `room:state` instead.
+
+### Playback deltas (v7)
+
+Accepted playback updates attach an optional snapshot to the existing `room_state_updated` bus event. Older nodes ignore the snapshot. New nodes reload full state for events without it. Roll out servers first, then the extension. New nodes forward snapshots directly to v7+ connections in the same room instance. Local v1–v6 or unversioned recipients share one full lookup per event per node. Bootstrap, `sync:request`, shares, profile changes and ownership resyncs still deliver full state.
+
+`roomVersion` is the persisted nonnegative integer revision within a room lifetime. Ignore older revisions and duplicate deltas. Equal-revision full states can update membership and ownership. Replace only playback after bootstrap in the current room with a matching normalized video URL. Request `sync:request` for missing or pending baselines, URL mismatches, revision gaps or superseded full reads. Continuing deltas also trigger a refresh 60 seconds after the last full state to repair missed roster changes. Space retries at least three seconds apart. Coalesce suppressed requests into one deferred refresh. Cancel it on a full state at or above the highest observed revision or on session reset. Idle rooms do not poll. Both delivery durations share the same socket timeline across full and incremental frames. Compute them at send time and strip them before storage.
 
 ### Playback snapshot age
 
@@ -102,7 +109,7 @@ Receivers subtract it from the message's local arrival time to get the anchor th
 
 ### Relay timing (v6)
 
-Only connections advertising `protocolVersion >= 6` receive `relayElapsedMs`. It counts monotonic milliseconds since the first `room:state` with playback sent on this socket, starting at zero. Within one socket and room the receiver subtracts each snapshot’s age before differencing the readings. It compares that interval with media progression and local arrival spacing. Server wall-clock adjustments leave the monotonic interval intact. Both delivery fields are stripped before storage.
+Only connections advertising `protocolVersion >= 6` receive `relayElapsedMs`. It counts monotonic milliseconds since the first full or incremental playback snapshot sent on this socket, starting at zero. Within one socket and room the receiver subtracts each snapshot’s age before differencing the readings. It compares that interval with media progression and local arrival spacing. Server wall-clock adjustments leave the monotonic interval intact. Both delivery fields are stripped before storage.
 
 This additive change keeps the minimum version at 1. Deploy the server first when possible. New extensions on older servers fall back to differences between consecutive `serverTime` values, which can be unreliable when the wall clock steps as network delay changes. Older extensions still receive the previous format.
 

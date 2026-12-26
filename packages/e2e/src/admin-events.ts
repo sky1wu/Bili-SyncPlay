@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { createInMemoryRoomStore } from "../../../server/src/room-store.js";
 import { until } from "../../../bench/spike/runtime.mjs";
 import { launchAdminSession, type AdminRequest } from "./admin-browser.js";
 import {
@@ -47,8 +48,22 @@ export const adminEvents: Scenario = {
   async execute(run, output, metadata) {
     const clock: Clock = { now: Date.now() };
     const start = Math.floor(Date.now() / 1000) * 1000;
+    const now = () => clock.now;
+    const store = createInMemoryRoomStore({ now });
+    const systemEvent = "announcement_poll_failed";
+    let failNextPoll = false;
     const service = await prepareAdminServer(run, output, {
-      now: () => clock.now,
+      now,
+      roomStore: {
+        ...store,
+        async getAnnouncement(caller) {
+          if (failNextPoll && caller === "maintenance_pass") {
+            failNextPoll = false;
+            throw Error("Simulated announcement poll failure");
+          }
+          return store.getAnnouncement(caller);
+        },
+      },
       sessionTtlMs: 3_600_000,
       announcementPollIntervalMs: 300,
       ...SEED_SERVER_OPTIONS,
@@ -56,8 +71,6 @@ export const adminEvents: Scenario = {
     await service.start([SEED_ORIGIN]);
     const seeded = await seedRooms(service, clock, start);
     run.defer(() => seeded.close());
-    // Let the announcement poller write hidden system events to the store.
-    await delay(700);
     const samplePage = await eventList(service, seeded.token, {
       pageSize: 100,
     });
@@ -526,21 +539,31 @@ export const adminEvents: Scenario = {
         );
       });
 
-      // Narrow the list to the system event name as setup so the toggled-on
-      // rows provably contain hidden system events rather than recent room rows.
+      // Successful polls and bus messages are never stored. Fail one poll
+      // and wait for its record before testing both sides of the visibility filter.
+      failNextPoll = true;
+      await until(async () => {
+        const events = await eventList(service, seeded.token, {
+          event: systemEvent,
+          includeSystem: true,
+          from: rangeFrom,
+          to: rangeTo,
+        });
+        return events.total > 0;
+      }, "seed hidden system event");
       const systemSetupMark = session.mark();
-      await admin.fillFilter("事件名", "room_event_published");
+      await admin.fillFilter("事件名", systemEvent);
       await admin.submitFilters();
       await waitOne(
         systemSetupMark,
-        (item) =>
-          isEvents(item) && item.search.event === "room_event_published",
+        (item) => isEvents(item) && item.search.event === systemEvent,
         "system event name setup",
       );
       await until(
-        () => admin.search().event === "room_event_published",
+        () => admin.search().event === systemEvent,
         "system event name URL",
       );
+      await waitRows(0, "system events hidden by default");
       await operation(
         "admin.page.events.filter.include-system",
         async (check) => {
@@ -552,7 +575,7 @@ export const adminEvents: Scenario = {
             "include system events request",
           );
           const expected = await eventList(service, seeded.token, {
-            event: "room_event_published",
+            event: systemEvent,
             includeSystem: true,
             from: rangeFrom,
             to: rangeTo,
@@ -570,11 +593,12 @@ export const adminEvents: Scenario = {
             admin.search().includeSystem === "true" &&
               (await admin.checkboxChecked("含系统事件")) &&
               texts.length === expected.items.length &&
-              texts.some((row) => row[1]?.includes("room_event_published")),
+              texts.some((row) => row[1]?.includes(systemEvent)),
           );
           await check(
             "server-result",
             request.status === 200 &&
+              request.search.event === systemEvent &&
               request.search.includeSystem === "true" &&
               request.bearer === "same",
           );

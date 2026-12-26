@@ -1197,3 +1197,189 @@ test("expires the pending share toast on the monotonic clock", async () => {
   );
   assert.equal(harness.runtimeState.share.pendingShareToast, null);
 });
+
+const deltaUrl = "https://www.bilibili.com/video/BV1xx411c7mD";
+function playbackDelta(
+  roomVersion: number,
+): Extract<ServerMessage, { type: "room:playback-updated" }> {
+  return {
+    type: "room:playback-updated",
+    payload: {
+      roomCode: "ABC123",
+      roomVersion,
+      playbackAgeMs: 100,
+      relayElapsedMs: 600,
+      playback: {
+        url: deltaUrl,
+        currentTime: roomVersion,
+        playState: "playing",
+        playbackRate: 1,
+        updatedAt: 1,
+        serverTime: 1,
+        actorId: "actor-" + roomVersion,
+        seq: 1,
+      },
+    },
+  };
+}
+function deltaHarness(options?: Parameters<typeof createControllerHarness>[0]) {
+  const h = createControllerHarness(options);
+  h.runtimeState.room.roomCode = "ABC123";
+  h.runtimeState.room.memberToken = "my-token";
+  h.runtimeState.connection.connected = true;
+  return h;
+}
+const baseline: RoomState = {
+  roomCode: "ABC123",
+  sharedVideo: { videoId: "BV1xx411c7mD", url: deltaUrl, title: "Video" },
+  members: [{ id: "member", name: "Alice" }],
+  playback: null,
+};
+test("playback delta preserves metadata, anchors before persistence and rejects older versions across actors", async () => {
+  let now = 1000;
+  const h = deltaHarness({ getMonotonicNow: () => now });
+  await h.controller.handleServerMessage({
+    type: "room:state",
+    payload: { ...baseline, roomVersion: 1 },
+  });
+  const delta = playbackDelta(2);
+  await h.controller.handleServerMessage(delta);
+  await h.controller.handleServerMessage(playbackDelta(1));
+  await h.controller.handleServerMessage(delta);
+  assert.deepEqual(h.runtimeState.room.roomState, {
+    ...baseline,
+    playback: delta.payload.playback,
+  });
+  assert.equal(h.arrivalMarks.length, 2);
+  assert.deepEqual(h.arrivalMarks[1], {
+    roomCode: "ABC123",
+    relayAnchorMs: 500,
+    currentTime: 2,
+    atMs: 900,
+    persistCallsSoFar: 1,
+  });
+  assert.equal(h.compensateCalls[1].anchorAtMs, 900);
+  assert.equal(h.sendToServerCalls.length, 0);
+  now += 61000;
+  await h.controller.handleServerMessage(playbackDelta(3));
+  assert.equal(h.sendToServerCalls.length, 1);
+});
+test("playback delta requests one refresh for missing, stale or mismatched baselines", async () => {
+  for (const mode of ["missing", "awaiting", "url", "room"]) {
+    const h = deltaHarness();
+    const state = mode === "missing" ? null : baseline;
+    h.runtimeState.room.roomState = state;
+    h.runtimeState.room.awaitingFreshRoomState = mode === "awaiting";
+    const m = playbackDelta(2);
+    if (mode === "url") m.payload.playback.url += "?p=2";
+    if (mode === "room") m.payload.roomCode = "OTHER1";
+    await h.controller.handleServerMessage(m);
+    await h.controller.handleServerMessage(m);
+    assert.deepEqual(
+      h.sendToServerCalls,
+      mode === "room"
+        ? []
+        : [{ type: "sync:request", payload: { memberToken: "my-token" } }],
+    );
+    assert.equal(h.runtimeState.room.roomState, state);
+    assert.equal(h.arrivalMarks.length, 0);
+  }
+});
+test("a superseded playback delta cannot deliver after awaiting persistence", async () => {
+  let release = () => {};
+  const blocked = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const h = deltaHarness({
+    persistState: (n) => (n === 2 ? blocked : undefined),
+  });
+  await h.controller.handleServerMessage({
+    type: "room:state",
+    payload: { ...baseline, roomVersion: 1 },
+  });
+  const slow = h.controller.handleServerMessage(playbackDelta(2));
+  await h.controller.handleServerMessage(playbackDelta(3));
+  release();
+  await slow;
+  await h.controller.handleServerMessage({
+    type: "room:state",
+    payload: { ...baseline, roomVersion: 2 },
+  });
+  assert.deepEqual(
+    h.compensateCalls.map((c) => c.state.playback?.currentTime),
+    [undefined, 3],
+  );
+  assert.equal(h.runtimeState.room.roomState?.playback?.currentTime, 3);
+});
+
+test("a delayed full read cannot swallow a newer pause during baseline recovery", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  for (const mode of ["missing", "awaiting", "url", "gap"]) {
+    const h = deltaHarness({ getMonotonicNow: () => now });
+    if (mode !== "missing") {
+      await h.controller.handleServerMessage({
+        type: "room:state",
+        payload: {
+          ...baseline,
+          roomVersion: 0,
+          sharedVideo: mode === "url" ? null : baseline.sharedVideo,
+        },
+      });
+    }
+    h.runtimeState.room.awaitingFreshRoomState = mode === "awaiting";
+    const playing = playbackDelta(2),
+      paused = playbackDelta(3);
+    paused.payload.playback.playState = "paused";
+    await h.controller.handleServerMessage(playing);
+    await h.controller.handleServerMessage(paused);
+    await h.controller.handleServerMessage({
+      type: "room:state",
+      payload: {
+        ...baseline,
+        roomVersion: 2,
+        playback: playing.payload.playback,
+      },
+    });
+    assert.equal(h.sendToServerCalls.length, 1);
+    assert.notEqual(
+      h.runtimeState.room.roomState?.playback?.playState,
+      "playing",
+      mode,
+    );
+    now += 3000;
+    t.mock.timers.tick(3000);
+    assert.equal(h.sendToServerCalls.length, 2, mode);
+    await h.controller.handleServerMessage({
+      type: "room:state",
+      payload: {
+        ...baseline,
+        roomVersion: 3,
+        playback: paused.payload.playback,
+      },
+    });
+    assert.equal(h.runtimeState.room.roomState?.playback?.playState, "paused");
+    now += 6000;
+    t.mock.timers.tick(6000);
+    assert.equal(h.sendToServerCalls.length, 2);
+  }
+});
+test("a queued playback refresh cannot outlive its baseline or connection", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const mode of ["fresh", "leave", "socket"]) {
+    let now = 0;
+    const h = deltaHarness({ getMonotonicNow: () => now });
+    await h.controller.handleServerMessage(playbackDelta(2));
+    await h.controller.handleServerMessage(playbackDelta(3));
+    if (mode === "fresh")
+      await h.controller.handleServerMessage({
+        type: "room:state",
+        payload: { ...baseline, roomVersion: 3 },
+      });
+    if (mode === "leave") await h.controller.clearCurrentRoomContext("test");
+    if (mode === "socket") h.runtimeState.connection.socketGeneration++;
+    now += 3000;
+    t.mock.timers.tick(3000);
+    assert.equal(h.sendToServerCalls.length, 1, mode);
+  }
+});

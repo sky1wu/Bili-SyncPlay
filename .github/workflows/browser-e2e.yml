@@ -32,7 +32,10 @@ jobs:
           --health-retries 10
     steps:
       - name: Start clock
-        run: echo "BROWSER_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+        run: |
+          start=$(date +%s)
+          echo "BROWSER_STARTED=$start" >> "$GITHUB_ENV"
+          echo "BROWSER_SMOKE_START_MS=$(date +%s%3N)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -72,6 +75,9 @@ jobs:
           BROWSER_REQUIRE_EXTERNAL_REDIS: "1"
         run: |
           env time -o "$RUNNER_TEMP/browser-time" -f 'Matrix elapsed %e s, CPU user %U s, system %S s, peak process RSS %M KiB' npm run test:e2e:browser
+      - name: Smoke over 300 s
+        if: always() && steps.matrix.outputs.slow_smoke == 'true'
+        run: echo "::warning::Smoke exceeded 300 seconds from the job clock"
       - name: Check isolated Redis after teardown
         id: residue
         if: always() && steps.matrix.outputs.suite_id != ''
@@ -94,7 +100,7 @@ jobs:
           path: ${{ steps.scan.outputs.files }}
           include-hidden-files: true
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 8
       - name: Clean this suite after upload
         id: clean
         if: always() && steps.matrix.outputs.suite_id != ''

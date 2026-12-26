@@ -24,6 +24,7 @@ export type PersistedRoomPatch = {
   ownerDisplayName?: string | null;
   sharedVideo?: SharedVideo | null;
   playback?: PlaybackState | null;
+  progressVersion?: number;
   lastActiveAt?: number;
   expiresAt?: number | null;
 };
@@ -455,6 +456,7 @@ export function roomStateFromSessions(
 
   return {
     roomCode: room.code,
+    roomVersion: room.version,
     sharedVideo: withResolvedSharedOwner(room.sharedVideo, members, candidates),
     playback: room.playback,
     members: Array.from(members.values()),

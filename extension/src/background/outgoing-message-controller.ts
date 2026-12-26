@@ -25,6 +25,7 @@ type PendingOutgoingPlaybackUpdate = {
 export interface OutgoingMessageController {
   sendToServer(message: ClientMessage): void;
   consumeRoomState(roomState: RoomState): void;
+  consumePlayback(playback: PlaybackState): void;
 }
 
 export function createOutgoingMessageController(args: {
@@ -106,11 +107,11 @@ export function createOutgoingMessageController(args: {
     }
   }
 
-  function reconcilePendingPlaybackWithRoomState(roomState: RoomState): void {
+  function consumePlayback(playback: PlaybackState | null): void {
     if (
       !pendingOutgoingPlaybackUpdate ||
-      !roomState.playback ||
-      args.normalizeUrl(roomState.playback.url) !==
+      !playback ||
+      args.normalizeUrl(playback.url) !==
         args.normalizeUrl(pendingOutgoingPlaybackUpdate.url)
     ) {
       return;
@@ -118,8 +119,8 @@ export function createOutgoingMessageController(args: {
 
     const ageMs = nowOf() - pendingOutgoingPlaybackUpdate.sentAt;
     if (
-      roomState.playback.actorId === pendingOutgoingPlaybackUpdate.actorId &&
-      roomState.playback.seq >= pendingOutgoingPlaybackUpdate.seq
+      playback.actorId === pendingOutgoingPlaybackUpdate.actorId &&
+      playback.seq >= pendingOutgoingPlaybackUpdate.seq
     ) {
       if (
         pendingOutgoingPlaybackUpdate.syncIntent !== null ||
@@ -130,7 +131,7 @@ export function createOutgoingMessageController(args: {
         )
       ) {
         args.log(
-          `Confirmed local playback:update actor=${pendingOutgoingPlaybackUpdate.actorId} pendingSeq=${pendingOutgoingPlaybackUpdate.seq} roomSeq=${roomState.playback.seq} playState=${roomState.playback.playState} t=${roomState.playback.currentTime.toFixed(2)} rate=${roomState.playback.playbackRate.toFixed(2)} intent=${roomState.playback.syncIntent ?? "none"} ageMs=${ageMs}`,
+          `Confirmed local playback:update actor=${pendingOutgoingPlaybackUpdate.actorId} pendingSeq=${pendingOutgoingPlaybackUpdate.seq} roomSeq=${playback.seq} playState=${playback.playState} t=${playback.currentTime.toFixed(2)} rate=${playback.playbackRate.toFixed(2)} intent=${playback.syncIntent ?? "none"} ageMs=${ageMs}`,
         );
       }
       pendingOutgoingPlaybackUpdate = null;
@@ -144,7 +145,7 @@ export function createOutgoingMessageController(args: {
       )
     ) {
       args.log(
-        `Pending local playback:update actor=${pendingOutgoingPlaybackUpdate.actorId} pendingSeq=${pendingOutgoingPlaybackUpdate.seq} pendingState=${pendingOutgoingPlaybackUpdate.playState} pendingT=${pendingOutgoingPlaybackUpdate.currentTime.toFixed(2)} pendingRate=${pendingOutgoingPlaybackUpdate.playbackRate.toFixed(2)} pendingIntent=${pendingOutgoingPlaybackUpdate.syncIntent ?? "none"} sawActor=${roomState.playback.actorId} sawSeq=${roomState.playback.seq} sawState=${roomState.playback.playState} sawT=${roomState.playback.currentTime.toFixed(2)} sawRate=${roomState.playback.playbackRate.toFixed(2)} sawIntent=${roomState.playback.syncIntent ?? "none"} ageMs=${ageMs}`,
+        `Pending local playback:update actor=${pendingOutgoingPlaybackUpdate.actorId} pendingSeq=${pendingOutgoingPlaybackUpdate.seq} pendingState=${pendingOutgoingPlaybackUpdate.playState} pendingT=${pendingOutgoingPlaybackUpdate.currentTime.toFixed(2)} pendingRate=${pendingOutgoingPlaybackUpdate.playbackRate.toFixed(2)} pendingIntent=${pendingOutgoingPlaybackUpdate.syncIntent ?? "none"} sawActor=${playback.actorId} sawSeq=${playback.seq} sawState=${playback.playState} sawT=${playback.currentTime.toFixed(2)} sawRate=${playback.playbackRate.toFixed(2)} sawIntent=${playback.syncIntent ?? "none"} ageMs=${ageMs}`,
       );
     }
   }
@@ -171,11 +172,12 @@ export function createOutgoingMessageController(args: {
 
   function consumeRoomState(roomState: RoomState): void {
     logIncomingRoomState(roomState);
-    reconcilePendingPlaybackWithRoomState(roomState);
+    consumePlayback(roomState.playback);
   }
 
   return {
     sendToServer,
     consumeRoomState,
+    consumePlayback,
   };
 }

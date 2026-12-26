@@ -9,6 +9,7 @@ test("server:announcement goes to the announcement controller, not the room sess
   const controller = createServerMessageController({
     log: () => {},
     shouldLogIncomingMessage: () => false,
+    consumePlayback: () => {},
     consumeRoomState: () => {},
     handleRoomSessionServerMessage: async (message) => {
       roomSessionMessages.push(message.type);

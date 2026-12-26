@@ -1,12 +1,9 @@
 /**
  * At-least-once delivery for the one-shot `room_state_updated` broadcasts.
  *
- * Almost every `room_state_updated` is self-healing: `video:share`,
- * `playback:update` and `profile:update` all publish one, so losing a single
- * send is corrected by the next one. The share-ownership resync is the
- * exception. It goes out precisely because the room has stopped advancing, so
- * nothing follows it — and the extension only sends `sync:request` while a
- * content script hydrates, which an idle room never triggers. A dropped resync
+ * Repeated playback repairs missed snapshots. V7 clients also refresh
+ * metadata as deltas arrive. A share-ownership resync may be the last
+ * event in an idle room, with no further sync requests. A dropped resync
  * therefore leaves every client caching a `sharedVideo.sharedByMemberId` that
  * names nobody until the user reloads the page (#242).
  *

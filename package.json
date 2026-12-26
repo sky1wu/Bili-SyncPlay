@@ -45,6 +45,8 @@
     "test:e2e:browser:resilience": "npm run resilience -w @bili-syncplay/e2e --",
     "pretest:e2e:browser:pages": "npm run build -w @bili-syncplay/protocol",
     "test:e2e:browser:pages": "npm run pages -w @bili-syncplay/e2e --",
+    "pretest:e2e:browser:model": "npm run build -w @bili-syncplay/protocol",
+    "test:e2e:browser:model": "tsx packages/e2e/src/model-run.ts",
     "pretest:e2e:browser:smoke": "npm run build -w @bili-syncplay/protocol",
     "test:e2e:browser:smoke": "npm run smoke -w @bili-syncplay/e2e --",
     "test:server:redis": "npm run --ignore-scripts test:redis -w @bili-syncplay/server",
@@ -66,6 +68,8 @@
     "test:e2e:windows:clock": "tsx packages/e2e/src/windows-run.ts clock",
     "pretest:e2e:windows:firefox": "npm run build -w @bili-syncplay/protocol",
     "test:e2e:windows:firefox": "tsx packages/e2e/src/windows-run.ts firefox",
+    "pretest:e2e:windows:live": "npm run build -w @bili-syncplay/protocol",
+    "test:e2e:windows:live": "tsx packages/e2e/src/live-run.ts",
     "pretest:e2e:infra": "npm run build -w @bili-syncplay/protocol",
     "test:e2e:infra": "npm run infra -w @bili-syncplay/e2e --"
   },

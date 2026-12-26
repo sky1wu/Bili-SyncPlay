@@ -31,9 +31,8 @@ background path touches room state or playback timing.
   `resolvePlaybackAnchorAtMs` on the receiver). An age is only true at the instant
   it is sent, so storing one turns it back into a timestamp — which is why it
   lives on the `room:state` payload and not on `PlaybackState`, the shape the
-  server persists and clients send back. Every `room:state` send site must stamp
-  it (there are four: bootstrap, `sync:request`, and two in
-  `room-event-consumer`), and the extension strips it before the state reaches
+  server persists and clients send back. Every `room:state` and v7
+  `room:playback-updated` send site must stamp it, and the extension strips it before the state reaches
   storage or a member-delta rewrap.
 - **Record a playback snapshot's arrival before the snapshot is observable.** Once
   it is in `roomSessionState.roomState`, a rehydrating content script
@@ -414,9 +413,9 @@ decides something has to know which of the two questions it is asking (#242):
 
 ## One-shot broadcasts need a retry trail; repeated ones do not
 
-Nearly every `room_state_updated` is re-sent by the next `video:share` /
-`playback:update` / `profile:update`, so dropping one costs a moment. Two are
-one-shot, and both lose the room permanently when the bus rejects them (#242):
+Repeated playback updates repair dropped playback. With v7, clients receiving
+deltas request full state on gaps and periodically for missed roster changes.
+Idle rooms still need reliable delivery for two one-shot events (#242).
 
 - The **share-ownership resync** (`publishSharedOwnerResync`) fires precisely
   because the room stopped advancing, so nothing follows it, and an idle room

@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import type { Page } from "playwright-core";
 import { until } from "../../../bench/spike/runtime.mjs";
 import {
@@ -43,6 +44,37 @@ export function pairSampler(
   };
 }
 
+// A failed product predicate and a failed browser read are distinct.
+export async function expectEventually<T>(
+  read: () => Promise<T> | T,
+  label: string,
+  timeout?: number,
+) {
+  // bounded() can time out with the same label while the driver is
+  // still reading. Only a completed, negative observation earns a verdict.
+  let observed = false;
+  try {
+    return await until(
+      async () => {
+        observed = false;
+        const value = await read();
+        observed = true;
+        return value;
+      },
+      label,
+      timeout,
+    );
+  } catch (error) {
+    if (
+      observed &&
+      error instanceof Error &&
+      error.message === "Timed out: " + label
+    )
+      assert.fail(error.message);
+    throw error;
+  }
+}
+
 export async function converge(
   read: () => Promise<Pair>,
   expected: Expected,
@@ -53,7 +85,7 @@ export async function converge(
 ) {
   const steady = stableWindow(expected);
   const index = samples.length;
-  await until(
+  await expectEventually(
     async () => {
       const p = await read();
       samples.push(p);
@@ -82,6 +114,6 @@ export async function converge(
         f.playbackRate === expected.rate,
     )
   )
-    throw Error("Missing matching playback broadcast: " + label);
+    assert.fail("Missing matching playback broadcast: " + label);
   return stats;
 }

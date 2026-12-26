@@ -105,3 +105,23 @@ export function decidePlaybackAcceptance(args: {
 
   return { decision: "accept", reason: "default" };
 }
+
+// Actor handovers are normal between timeupdates. Use server stamps so a
+// client cannot disguise a seek by forging the elapsed time in updatedAt.
+export function isSteadyPlaybackTick(
+  previous: PlaybackState | null,
+  next: PlaybackState,
+): boolean {
+  if (!previous) return false;
+  const elapsedSeconds = (next.serverTime - previous.serverTime) / 1000;
+  const expectedDelta =
+    previous.playState === "playing"
+      ? previous.playbackRate * elapsedSeconds
+      : 0;
+  return (
+    previous.playState === next.playState &&
+    Math.abs(previous.playbackRate - next.playbackRate) < 0.01 &&
+    !next.syncIntent &&
+    Math.abs(next.currentTime - previous.currentTime - expectedDelta) < 1
+  );
+}

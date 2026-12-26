@@ -53,6 +53,10 @@ export interface Scenario {
   id: string;
   sensitive: boolean;
   cleanupTimeoutMs?: number;
+  result?: (failure?: { error: unknown }) => {
+    outcome: string;
+    reason?: string;
+  };
   execute(
     run: Run,
     output: Diagnostics,
@@ -120,6 +124,7 @@ export async function execute(
           : "scenario failed";
     }
     metadata.ended = new Date().toISOString();
+    if (scenario.result) metadata.result = scenario.result(failure);
     let removed = false;
     try {
       await requireRemoved(run.id);

@@ -3,13 +3,14 @@ import type { RoomDetail } from "../../../server/src/admin/types.js";
 import { rejectionProbe } from "../../../bench/spike/media.mjs";
 import { sampleClip } from "../../../bench/spike/clip.mjs";
 import { bounded, until } from "../../../bench/spike/runtime.mjs";
+import type { JourneyModel } from "./model.js";
 import { catalog } from "./catalog.js";
 import { launchWindows, localWindows } from "./windows-browser.js";
 import { buildExtension, validateBuild } from "./build.js";
 import { prepareServer } from "./server.js";
 import { launchPair } from "./pair.js";
 import { routeSite, BilibiliPage, videos } from "./site.js";
-import { converge, players } from "./playback.js";
+import { converge, players, expectEventually } from "./playback.js";
 import { matchesRoom, timing, type Frame, type Pair } from "./oracles.js";
 import type { Scenario } from "./runner.js";
 import { operations } from "./operations.js";
@@ -48,13 +49,16 @@ export function smokeRequirements(late: boolean, local = false) {
 }
 
 export function smoke(
-  id:
+  input:
+    | JourneyModel
     | "journey"
     | "late-join"
     | "audible"
     | "windows-edge-sync"
     | "windows-chrome-sync",
 ): Scenario {
+  const model = typeof input === "string" ? undefined : input;
+  const id = typeof input === "string" ? input : "model";
   const target =
     id === "windows-edge-sync"
       ? "edge"
@@ -67,7 +71,12 @@ export function smoke(
     id,
     sensitive: true,
     async execute(run, output, metadata) {
-      const { operation, finish, save } = operations(run, output, metadata, id);
+      const {
+        operation: runOperation,
+        finish,
+        save,
+      } = operations(run, output, metadata, id);
+      const operation = model ? model.observe(runOperation) : runOperation;
       // Server snapshot age and the hold below must both advance through
       // wall-clock steps on the host. No browser or system clock is changed.
       const server = await prepareServer(
@@ -96,7 +105,7 @@ export function smoke(
         );
         metadata.inviteSource = "popup-state";
       }
-      const clip = await sampleClip(run.runtime, 45);
+      const clip = await sampleClip(run.runtime, model ? 180 : 45);
       const frames: Frame[] = [],
         samples: Pair[] = [];
       const observations: Record<string, unknown> = {};
@@ -152,14 +161,14 @@ export function smoke(
             else await b.join(invite);
             if (late) await member.page.waitForURL(video.url);
             const joined = late ? await member.open(service.url) : b;
-            const detail = await until(async () => {
+            const detail = await expectEventually(async () => {
               const d = await inspect();
               return d.members.length === 2 && d;
             }, "second member");
             await check("server-result", detail.members.length === 2);
             await check(
               "initiator-visible",
-              await until(
+              await expectEventually(
                 async () =>
                   matchesRoom(
                     await joined.view(),
@@ -174,7 +183,7 @@ export function smoke(
         const share = async () => {
           const popup = await owner.open(service.url);
           await popup.share();
-          await until(async () => {
+          await expectEventually(async () => {
             const detail = await inspect();
             return (
               detail.room.sharedVideo?.url === video.url &&
@@ -205,7 +214,7 @@ export function smoke(
           await player.verifyStart();
           await player.control("Rate");
           await player.control("Play");
-          await until(async () => {
+          await expectEventually(async () => {
             const playback = (await inspect()).room.playback;
             return (
               playback?.playState === "playing" &&
@@ -313,14 +322,29 @@ export function smoke(
             peer.verifyStart(),
           ]);
           observations.beforePlay = { owner: ownerStart, member: memberStart };
-          for (const c of controls) {
+          for (const c of model?.controls ?? controls) {
             await operation("playback.user." + c.name, async (check) => {
               const prior = await read();
+              if ("before" in c) {
+                for (const side of [prior.owner, prior.member]) {
+                  assert.equal(
+                    side.paused,
+                    c.before.playback === "paused",
+                    "Unexpected state before model action",
+                  );
+                  assert.equal(
+                    side.rate,
+                    c.before.rate,
+                    "Unexpected speed before model action",
+                  );
+                }
+              }
               const start = performance.now();
               await player.control(c.button);
               const expected = {
                 ...c,
                 url: video.url,
+                seekFrom: c.name === "seek" ? prior : undefined,
                 minimum: c.name === "seek" ? prior.owner.time + 4 : undefined,
               };
               const stats = await converge(
@@ -353,12 +377,12 @@ export function smoke(
             assert.equal((await left.view()).members.length, 2);
             await right.leave();
             await check("initiator-visible", !(await right.view()).joined);
-            const detail = await until(async () => {
+            const detail = await expectEventually(async () => {
               const d = await inspect();
               return d.members.length === 1 && d;
             }, "leave on server");
             await check("server-result", detail.members.length === 1);
-            await until(
+            await expectEventually(
               async () => matchesRoom(await left.view(), detail, video.bvid),
               "owner received leave",
             );
@@ -366,7 +390,10 @@ export function smoke(
           });
         }
         if (target) await validateBuild(run, build, "chrome", server.bootstrap);
-        finish(smokeRequirements(late, !!target).map((o) => o.operationKey));
+        finish(
+          model?.finish() ??
+            smokeRequirements(late, !!target).map((o) => o.operationKey),
+        );
       } finally {
         release?.();
         await save();

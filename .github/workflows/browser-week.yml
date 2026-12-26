@@ -1,0 +1,44 @@
+name: Browser E2E weekly health
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: browser-week
+  cancel-in-progress: false
+
+jobs:
+  report:
+    if: github.repository == 'sky1wu/Bili-SyncPlay' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+      - name: Collect first attempts from the last seven complete UTC days
+        id: health
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node --experimental-strip-types packages/e2e/src/browser-week.ts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: browser-week-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/browser-week.json
+            ${{ runner.temp }}/browser-tasks.md
+          if-no-files-found: error
+          retention-days: 90
+      - name: Alert on failures or budget breaches
+        if: steps.health.outputs.alerts == 'true'
+        run: |
+          echo "::error::Browser E2E requires triage. See the numbered tasks in the job summary and browser-week artifact."
+          exit 1

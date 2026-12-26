@@ -711,3 +711,64 @@ test("redis room event bus reports an unsubscribe that fails before any close", 
   await assert.rejects(unsubscribe(), { message: "UNSUBSCRIBE failed." });
   await bus.close();
 });
+
+test("Redis forwards a committed playback snapshot, rejects malformed snapshots and accepts legacy notifications", async () => {
+  const publisher = createFakeRedisPubSubClient(async () => "OK");
+  const subscriber = createFakeRedisPubSubClient(async () => "OK");
+  const received: RoomEventBusMessage[] = [];
+  let invalid = 0;
+  const bus = await createRedisRoomEventBus("redis://unused", {
+    channel: "test",
+    redisClients: {
+      publisher: publisher.client,
+      subscriber: subscriber.client,
+    },
+    onInvalidMessage: () => {
+      invalid++;
+    },
+  });
+  const unsubscribe = await bus.subscribe((message) => {
+    received.push(message);
+  });
+  try {
+    const event = {
+      type: "room_state_updated",
+      roomCode: "ROOM01",
+      emittedAt: 100,
+      sourceInstanceId: "a",
+    };
+    const snapshot = {
+      deliveryId: "a".repeat(64),
+      roomVersion: 5,
+      playback: {
+        url: "https://www.bilibili.com/video/BV1xx411c7mD",
+        currentTime: 1,
+        playState: "playing",
+        playbackRate: 1,
+        updatedAt: 1,
+        serverTime: 1,
+        actorId: "member-1",
+        seq: 2,
+      },
+    };
+    for (const candidate of [
+      undefined,
+      snapshot,
+      null,
+      { ...snapshot, roomVersion: -2 },
+      { ...snapshot, playback: {} },
+      { ...snapshot, deliveryId: null },
+    ]) {
+      subscriber.emitMessage(
+        "test",
+        JSON.stringify({ ...event, snapshot: candidate }),
+      );
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(invalid, 4);
+    assert.deepEqual(received, [event, { ...event, snapshot }]);
+  } finally {
+    await unsubscribe();
+    await bus.close();
+  }
+});

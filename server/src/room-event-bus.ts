@@ -1,6 +1,21 @@
+import { createHash } from "node:crypto";
+import type { PlaybackState } from "@bili-syncplay/protocol";
+
+// Codes are recycled and versions restart at zero. Never put the invite
+// itself on the global channel or compare timestamps from different nodes.
+export function roomDeliveryId(joinToken: string): string {
+  return createHash("sha256").update(joinToken).digest("hex");
+}
+
 export type RoomEventBusMessage =
   | {
       type: "room_state_updated";
+      // Older subscribers discard this extension and reload the full state.
+      snapshot?: {
+        deliveryId: string;
+        roomVersion: number;
+        playback: PlaybackState;
+      };
       roomCode: string;
       sourceInstanceId: string;
       emittedAt: number;

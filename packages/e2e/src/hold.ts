@@ -5,7 +5,7 @@ import { stableWindow, timing } from "./oracles.js";
 import { traffic } from "./control.js";
 
 import type { Pair } from "./oracles.js";
-import type { Packet } from "./link.js";
+import { isPlaybackFrame, type Packet } from "./link.js";
 
 export function followedJump(
   before: Pair,
@@ -105,7 +105,7 @@ export const hold = experiment("hold", [key], async (l) => {
       member.packets.filter(
         (p) =>
           !p.up &&
-          p.type === "room:state" &&
+          isPlaybackFrame(p) &&
           p.at >= start &&
           p.sent &&
           p.actor ===
