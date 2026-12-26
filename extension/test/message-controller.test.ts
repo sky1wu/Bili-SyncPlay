@@ -76,7 +76,6 @@ function createControllerHarness(
   const calls = {
     createRoom: 0,
     joinRoom: [] as Array<{ roomCode: string; joinToken: string }>,
-    waitForJoinAttemptResult: 0,
     leaveRoom: 0,
     popupLogs: [] as string[],
     contentLogs: [] as string[],
@@ -169,10 +168,6 @@ function createControllerHarness(
       },
       async requestJoinRoom(roomCode, joinToken) {
         calls.joinRoom.push({ roomCode, joinToken });
-      },
-      async waitForJoinAttemptResult() {
-        calls.waitForJoinAttemptResult += 1;
-        return { ok: true };
       },
       async requestLeaveRoom() {
         calls.leaveRoom += 1;
@@ -305,7 +300,7 @@ function createControllerHarness(
   };
 }
 
-test("message controller waits for popup join completion only when already connected", async () => {
+test("message controller returns the popup snapshot after the join completes regardless of connectivity", async () => {
   const connectedHarness = createControllerHarness();
   let connectedResponse: unknown;
   await connectedHarness.controller.handleRuntimeMessage(
@@ -323,7 +318,6 @@ test("message controller waits for popup join completion only when already conne
   assert.deepEqual(connectedHarness.calls.joinRoom, [
     { roomCode: "ROOM99", joinToken: "join-token-99" },
   ]);
-  assert.equal(connectedHarness.calls.waitForJoinAttemptResult, 1);
   assert.deepEqual(connectedResponse, connectedHarness.popupState);
 
   const disconnectedHarness = createControllerHarness({
@@ -345,7 +339,6 @@ test("message controller waits for popup join completion only when already conne
   assert.deepEqual(disconnectedHarness.calls.joinRoom, [
     { roomCode: "ROOM42", joinToken: "join-token-42" },
   ]);
-  assert.equal(disconnectedHarness.calls.waitForJoinAttemptResult, 0);
   assert.deepEqual(disconnectedResponse, disconnectedHarness.popupState);
 });
 

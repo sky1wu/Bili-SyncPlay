@@ -1,4 +1,6 @@
 import { until } from "../../../bench/spike/runtime.mjs";
+import { getDefaultSecurityConfig } from "../../../server/src/app.js";
+import { connectSeed, type SeedClient } from "./seed.js";
 import { scenario } from "./session.js";
 
 export const defaults = scenario(
@@ -162,7 +164,7 @@ export const failures = scenario(
     s.output.register(invite);
     s.output.register(invite.split(":")[1]);
     await a.close();
-    const p = await member.open(server.bootstrap);
+    let p = await member.open(server.bootstrap);
     await visible("popup.failure.invalid-invite", async () => {
       await p.join("invalid");
       await p.error(/邀请格式无效|invalid.*invite/i);
@@ -220,6 +222,38 @@ export const failures = scenario(
       await check(
         "server-result",
         service.matchesHandshakes({ url: service.url }, { url: service.url }),
+      );
+    });
+    await ops.operation("popup.failure.server-rejected", async (reject) => {
+      // A full room used to leave the background join pending even after
+      // the popup was closed. Retry through the reopened popup below.
+      const seats: SeedClient[] = [];
+      const capacity = getDefaultSecurityConfig().maxMembersPerRoom;
+      try {
+        for (let i = 1; i < capacity; i++) {
+          const seat = await connectSeed(service.wsUrl, owner.origin);
+          seats.push(seat);
+          await seat.join(code, invite.split(":")[1], "Seat" + i);
+        }
+        await p.join(invite);
+        await p.error(/room is full|房间已满/i);
+        await p.close();
+        p = await member.open(service.url);
+        await p.error(/room is full|房间已满/i);
+        await reject(
+          "initiator-visible",
+          !(await p.view()).joined && !(await p.pending()),
+        );
+        await reject(
+          "server-result",
+          (await inspect()).members.length === capacity,
+        );
+      } finally {
+        for (const seat of seats) seat.close();
+      }
+      await until(
+        async () => (await inspect()).members.length === 1,
+        "seats released",
       );
     });
     await ops.operation("room.join-button", async (check) => {

@@ -128,6 +128,8 @@ const roomSessionController = createRoomSessionController({
   sendToServer,
   connect: () => socketController.connect(),
   disconnectSocket,
+  canReuseSocketForJoin: () =>
+    outgoingMessageController.canReuseSocketForJoin(),
   resetReconnectState: () => socketController.resetReconnectState(),
   resetRoomLifecycleTransientState: doResetRoomLifecycleTransientState,
   flushPendingShare,
@@ -197,6 +199,7 @@ const socketController = createSocketController({
   buildConnectionCheckUrl,
   buildHealthcheckUrl,
   onOpen: () => undefined,
+  onSocketClosed: roomSessionController.onSocketClosed,
   onAdminSessionReset: (errorMessage) => {
     void roomSessionController.clearCurrentRoomContext(
       "socket closed by server",

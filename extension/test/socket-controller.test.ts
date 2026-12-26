@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { SharedVideo } from "@bili-syncplay/protocol";
 import { createBackgroundRuntimeState } from "../src/background/runtime-state";
+import { createOutgoingMessageController } from "../src/background/outgoing-message-controller";
 import { createSocketController } from "../src/background/socket-controller";
 import { setLocaleForTests, t } from "../src/shared/i18n";
 import { installClockStubs } from "./clock-stubs";
@@ -103,6 +104,7 @@ function createHarness(
   runtimeState.room.roomCode = "ROOM01";
   const clearPendingLocalShareReasons: string[] = [];
   const adminResets: string[] = [];
+  let closes = 0;
 
   const controller = createSocketController({
     connectionState: runtimeState.connection,
@@ -134,6 +136,9 @@ function createHarness(
     buildHealthcheckUrl: () =>
       options.withHealthcheck ? "https://localhost:9999/healthz" : null,
     onOpen: () => {},
+    onSocketClosed: () => {
+      closes++;
+    },
     onAdminSessionReset: (reason) => {
       adminResets.push(reason);
     },
@@ -145,6 +150,9 @@ function createHarness(
     controller,
     clearPendingLocalShareReasons,
     adminResets,
+    get closes() {
+      return closes;
+    },
     serverMessages,
   };
 }
@@ -175,6 +183,60 @@ async function connectThenClose(
   socket.readyState = FakeWebSocket.CLOSED;
   socket.emit("close", event);
 }
+
+test("a socket used for another request cannot deliver late errors, joins or closes into its replacement", async () => {
+  const globals = installGlobals();
+  try {
+    const h = createHarness();
+    const outgoing = createOutgoingMessageController({
+      connectionState: h.runtimeState.connection,
+      connect: h.controller.connect,
+      log: () => {},
+      shouldLogOutgoingMessage: () => false,
+      normalizeUrl: () => null,
+    });
+    await h.controller.connect();
+    const old = createdSockets[0];
+    old.readyState = FakeWebSocket.OPEN;
+    outgoing.sendToServer({
+      type: "sync:ping",
+      payload: { clientSendTime: 0 },
+    });
+    assert.ok(outgoing.canReuseSocketForJoin());
+    outgoing.sendToServer({ type: "room:create", payload: {} });
+    assert.equal(outgoing.canReuseSocketForJoin(), false);
+    old.close();
+    await h.controller.connect();
+    assert.equal(outgoing.canReuseSocketForJoin(), false);
+    createdSockets[1].readyState = FakeWebSocket.OPEN;
+    assert.ok(outgoing.canReuseSocketForJoin());
+    const data = JSON.stringify({
+      type: "error",
+      payload: { code: "rate_limited", message: "old create" },
+    });
+    old.emit("message", { data });
+    old.emit("message", {
+      data: JSON.stringify({
+        type: "room:joined",
+        payload: {
+          roomCode: "ROOM01",
+          memberId: "member",
+          memberToken: "token",
+        },
+      }),
+    });
+    old.emit("close", closeEvent());
+    assert.equal(h.serverMessages.length, 0);
+    assert.equal(h.closes, 0);
+    createdSockets[1].emit("message", { data });
+    assert.equal(h.serverMessages.length, 1);
+    h.runtimeState.room.roomCode = null;
+    createdSockets[1].emit("close", closeEvent());
+    assert.equal(h.closes, 1);
+  } finally {
+    globals.restore();
+  }
+});
 
 test("socket close keeps the pending local share marker while a share is queued for re-flush", async () => {
   const globals = installGlobals();
