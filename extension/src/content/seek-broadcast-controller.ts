@@ -73,18 +73,18 @@ export function createSeekBroadcastController(args: {
     playState: PlaybackState["playState"],
     rate: number,
   ) {
-    if (!pending || pending.video !== video) return false;
-    // The heartbeat can also arrive between release and the final flush.
-    if (source === "timeupdate") return pending.isCurrent();
-    // A real transition to buffering must still reach the room. A transient
-    // waiting event reporting the seek's same playing position adds nothing.
+    // Heartbeats and stall signals can repeat a position while the slider
+    // is held. A change in playback state is a new observation and must
+    // supersede the pending seek immediately, even before pointer release.
+    if (source !== "timeupdate" && source !== "waiting" && source !== "stalled")
+      return false;
     return (
-      (source === "waiting" || source === "stalled") &&
-      state.lastExplicitUserAction?.kind === "seek" &&
-      playState === "playing" &&
+      pending?.video === video &&
       pending.payload.playState === playState &&
-      pending.payload.currentTime === video.currentTime &&
-      pending.payload.playbackRate === rate
+      pending.payload.playbackRate === rate &&
+      pending.isCurrent() &&
+      (source === "timeupdate" ||
+        pending.payload.currentTime === video.currentTime)
     );
   }
 
@@ -117,10 +117,7 @@ export function createSeekBroadcastController(args: {
       state.playerPointer.moved &&
       (source === "seeking" ||
         source === "seeked" ||
-        (samePlayer &&
-          (source === "waiting" ||
-            source === "canplay" ||
-            source === "playing")));
+        (samePlayer && (source === "canplay" || source === "playing")));
     if (!explicit && !sample) return false;
 
     // Only explicit targets get a leading update and a bounded retry.

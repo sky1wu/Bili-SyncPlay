@@ -3197,23 +3197,39 @@ test("an early echo only confirms the transmitted target of a held drag", async 
   assert.equal(sent.length, 2);
 });
 
-test("a genuine stall after a drag cancels the delayed playing seek", async (t) => {
-  const { harness, video, sent, seek, flush, timers } =
-    createScrubHarness(true);
-  t.after(timers.restore);
-  harness.controller.setPlayerPointer({ video, moved: true, seek: null });
-  await seek(10);
-  await seek(20);
-  harness.controller.setPlayerPointer(null);
-  harness.setNow(21_000);
-  video.readyState = 2;
-  await harness.controller.broadcastPlayback(video, "stalled");
-  await flush();
-  assert.deepEqual(
-    sent.map((p) => p.playState),
-    ["playing", "buffering"],
+for (const [source, held] of [
+  ["waiting", true],
+  ["stalled", true],
+  ["timeupdate", true],
+  ["stalled", false],
+] as const) {
+  test(
+    "a real stall supersedes the playing seek " +
+      (held ? "before" : "after") +
+      " release via " +
+      source,
+    async (t) => {
+      const { harness, video, sent, seek, flush, timers } =
+        createScrubHarness(true);
+      t.after(timers.restore);
+      const c = harness.controller;
+      c.setPlayerPointer({ video, moved: true, seek: null });
+      await seek(10);
+      await seek(20);
+      if (!held) c.setPlayerPointer(null);
+      harness.setNow(21_000);
+      video.readyState = 2;
+      await c.broadcastPlayback(video, source);
+      assert.deepEqual(
+        sent.map((p) => p.playState),
+        ["playing", "buffering"],
+      );
+      c.setPlayerPointer(null);
+      await flush();
+      assert.equal(sent.length, 2);
+    },
   );
-});
+}
 
 test("playing scrubs flush the live position when playback continues", async (t) => {
   const { video, sent, seek, flush, timers } = createScrubHarness(true);
