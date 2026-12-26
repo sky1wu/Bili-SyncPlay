@@ -122,7 +122,7 @@ export function createSyncController(args: {
    * a duplicate of the previous one and dropped.
    */
   duplicateBroadcastWindowMs: number;
-  nextSeq: () => number;
+  nextSeq: () => Promise<number | null>;
   markBroadcastAt: (at: number) => void;
   /**
    * Monotonic time source. Every timestamp this controller stores and every
@@ -352,15 +352,22 @@ export function createSyncController(args: {
   });
 
   let lastDispatchedSeq = -1;
+  let lastReservedSeq = -1;
   const seeks = createSeekBroadcastController({
+    nextSeq: args.nextSeq,
     state: args.runtimeState,
     getVideoElement: args.getVideoElement,
     getCurrentPlaybackVideo: args.getCurrentPlaybackVideo,
     normalizeUrl: args.normalizeUrl,
-    send: (video, current, mode) =>
-      mode === "sample"
-        ? broadcastPlaybackWithIdentity(video, "manual", false, current)
-        : broadcastPlaybackWithIdentity(video, "seeked", false, current, mode),
+    send: (video, current, mode, seq) =>
+      broadcastPlaybackWithIdentity(
+        video,
+        mode === "sample" ? "manual" : "seeked",
+        false,
+        current,
+        mode === "sample" ? undefined : mode,
+        seq,
+      ),
   });
 
   function resetPlaybackSyncState(reason: string): void {
@@ -921,6 +928,7 @@ export function createSyncController(args: {
     naturalEnd?: boolean,
     confirmedCurrentVideo?: SharedVideo,
     validatedSeek?: SeekDelivery,
+    reservedSeq?: number,
   ): Promise<void> {
     const playbackContextGeneration =
       args.runtimeState.playbackContextGeneration;
@@ -979,6 +987,9 @@ export function createSyncController(args: {
 
     const currentVideo =
       confirmedCurrentVideo ?? (await args.getCurrentPlaybackVideo());
+    // Reserve before recording local intent, including coalesced targets. The
+    // same number travels to the server and back, even across page reloads.
+    const seq = reservedSeq ?? (currentVideo ? await args.nextSeq() : null);
     if (
       playbackContextGeneration !==
         args.runtimeState.playbackContextGeneration ||
@@ -1010,6 +1021,10 @@ export function createSyncController(args: {
       );
       return;
     }
+    // A later reservation can complete first. Never let the older callback
+    // replace a pending target or dispatch a lower version.
+    if (seq === null || seq <= lastReservedSeq) return;
+    lastReservedSeq = seq;
     const hasRecentExplicitResumeIntent =
       (args.runtimeState.lastExplicitUserAction?.kind === "play" ||
         args.runtimeState.lastExplicitUserAction?.kind === "seek") &&
@@ -1625,6 +1640,7 @@ export function createSyncController(args: {
       duplicate &&
       // A -> B -> A: an echo of A cannot confirm the return to A while
       // the intervening B is still in flight.
+      lastDispatchedSeq >= 0 &&
       duplicate.seq >= lastDispatchedSeq &&
       now - duplicate.at < args.duplicateBroadcastWindowMs &&
       duplicate.normalizedUrl === normalizedCurrentVideoUrl &&
@@ -1674,7 +1690,7 @@ export function createSyncController(args: {
       userInitiated,
       playbackRate: broadcastPlaybackRate,
       actorId: args.runtimeState.localMemberId ?? "local",
-      seq: args.nextSeq(),
+      seq,
       // NOT `now`. `now` is this machine's monotonic reading, which every local
       // window in this function is measured against; `updatedAt` is a wire field
       // documented as a wall-clock sender timestamp. They are different clocks

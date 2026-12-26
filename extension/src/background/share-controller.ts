@@ -66,6 +66,7 @@ export interface ShareController {
 }
 
 export function createShareController(args: {
+  nextSeq: () => number;
   connectionState: ConnectionState;
   roomSessionState: RoomSessionState;
   shareState: ShareState;
@@ -166,6 +167,22 @@ export function createShareController(args: {
     tabId: number | null,
     isAutoShare = false,
   ): Promise<ShareVideoResult> {
+    // Assign once, before choosing direct send or reconnect. A re-flush must
+    // replay this same operation. Without a player, carry the server's usual
+    // paused-at-zero default explicitly so the share still has an identity.
+    const playback: PlaybackState = {
+      ...(payload.playback ?? {
+        url: payload.video.url,
+        currentTime: 0,
+        playState: "paused",
+        playbackRate: 1,
+        updatedAt: Date.now(),
+      }),
+      serverTime: 0,
+      actorId:
+        args.roomSessionState.memberId ?? payload.playback?.actorId ?? "local",
+      seq: args.nextSeq(),
+    };
     args.rememberSharedSourceTab(tabId ?? undefined, payload.video.url);
 
     // Treat the live socket's `readyState` as the source of truth for whether we
@@ -194,16 +211,7 @@ export function createShareController(args: {
         payload: {
           memberToken: args.roomSessionState.memberToken,
           video: payload.video,
-          ...(payload.playback
-            ? {
-                playback: {
-                  ...payload.playback,
-                  serverTime: 0,
-                  actorId:
-                    args.roomSessionState.memberId ?? payload.playback.actorId,
-                },
-              }
-            : {}),
+          playback,
         },
       });
       // A prior CLOSING-window share may still be queued for re-flush on a
@@ -214,14 +222,7 @@ export function createShareController(args: {
       // back the share the user just made.
       if (args.roomSessionState.pendingSharedVideo !== null) {
         args.roomSessionState.pendingSharedVideo = payload.video;
-        args.roomSessionState.pendingSharedPlayback = payload.playback
-          ? {
-              ...payload.playback,
-              serverTime: 0,
-              actorId:
-                args.roomSessionState.memberId ?? payload.playback.actorId,
-            }
-          : null;
+        args.roomSessionState.pendingSharedPlayback = playback;
       }
       return { ok: true };
     }
@@ -248,26 +249,14 @@ export function createShareController(args: {
     ) {
       setPendingLocalShare(payload.video.url, isAutoShare);
       args.roomSessionState.pendingSharedVideo = payload.video;
-      args.roomSessionState.pendingSharedPlayback = payload.playback
-        ? {
-            ...payload.playback,
-            serverTime: 0,
-            actorId: args.roomSessionState.memberId ?? payload.playback.actorId,
-          }
-        : null;
+      args.roomSessionState.pendingSharedPlayback = playback;
       await args.connect();
       return { ok: true };
     }
 
     setPendingLocalShare(payload.video.url, isAutoShare);
     args.roomSessionState.pendingSharedVideo = payload.video;
-    args.roomSessionState.pendingSharedPlayback = payload.playback
-      ? {
-          ...payload.playback,
-          serverTime: 0,
-          actorId: args.roomSessionState.memberId ?? payload.playback.actorId,
-        }
-      : null;
+    args.roomSessionState.pendingSharedPlayback = playback;
     if (args.roomSessionState.roomCode) {
       args.roomSessionState.memberToken = null;
       await args.connect();

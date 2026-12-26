@@ -48,6 +48,7 @@ function createControllerHarness() {
   let sharedVideo: SharedVideo | null = null;
   let videoElement: HTMLVideoElement | null = null;
   let nextSequence = 1;
+  let reserve = async (): Promise<number | null> => nextSequence++;
   let currentPlaybackVideoOverride: (() => Promise<SharedVideo | null>) | null =
     null;
   let sendPlaybackUpdateOverride:
@@ -69,7 +70,7 @@ function createControllerHarness() {
     bufferPauseUpgradeMs: 1_500,
     remotePauseDebounceMs: 0,
     duplicateBroadcastWindowMs: 1_000,
-    nextSeq: () => nextSequence++,
+    nextSeq: () => reserve(),
     markBroadcastAt: () => {},
     getMonotonicNow: () => now,
     debugLog: (message) => {
@@ -100,6 +101,9 @@ function createControllerHarness() {
     controller,
     debugLogs,
     runtimeMessages,
+    setReserve(fn: typeof reserve) {
+      reserve = fn;
+    },
     setNow(value: number) {
       now = value;
     },
@@ -366,10 +370,10 @@ test("sync controller keeps a newer local version when acknowledgements arrive o
   );
 
   const firstBroadcast = harness.controller.broadcastPlayback(video, "play");
-  await Promise.resolve();
+  await new Promise<void>((done) => setImmediate(done));
   video.currentTime = 13;
   const secondBroadcast = harness.controller.broadcastPlayback(video, "play");
-  await Promise.resolve();
+  await new Promise<void>((done) => setImmediate(done));
 
   assert.equal(acknowledgements.has(1), true);
   assert.equal(acknowledgements.has(2), true);
@@ -480,7 +484,7 @@ test("sync controller schedules hydration retry when room exists but initial roo
     bufferPauseUpgradeMs: 1_500,
     remotePauseDebounceMs: 0,
     duplicateBroadcastWindowMs: 1_000,
-    nextSeq: () => 1,
+    nextSeq: async () => 1,
     markBroadcastAt: () => {},
     getMonotonicNow: () => 10_000,
     debugLog: (message) => {
@@ -1985,7 +1989,7 @@ test("sync controller broadcasts buffering when active pause is classified as bu
     bufferPauseUpgradeMs: 1_500,
     remotePauseDebounceMs: 0,
     duplicateBroadcastWindowMs: 1_000,
-    nextSeq: () => 1,
+    nextSeq: async () => 1,
     markBroadcastAt: () => {},
     getMonotonicNow: () => 20_400,
     debugLog: (message) => harness.debugLogs.push(message),
@@ -2054,7 +2058,7 @@ test("sync controller broadcasts paused once buffer-pause upgrade window elapses
     bufferPauseUpgradeMs: 1_500,
     remotePauseDebounceMs: 0,
     duplicateBroadcastWindowMs: 1_000,
-    nextSeq: () => 1,
+    nextSeq: async () => 1,
     markBroadcastAt: () => {},
     getMonotonicNow: () => 21_700, // 1700ms after pauseStartedAt, past upgrade threshold
     debugLog: (message) => harness.debugLogs.push(message),
@@ -2125,7 +2129,7 @@ test("sync controller reports paused for a paused video whose last broadcast was
     bufferPauseUpgradeMs: 1_500,
     remotePauseDebounceMs: 0,
     duplicateBroadcastWindowMs: 1_000,
-    nextSeq: () => 1,
+    nextSeq: async () => 1,
     markBroadcastAt: () => {},
     getMonotonicNow: () => 21_700,
     debugLog: (message) => harness.debugLogs.push(message),
@@ -2283,7 +2287,7 @@ test("sync controller tags broadcast with userInitiated:true on a fresh user pau
     bufferPauseUpgradeMs: 1_500,
     remotePauseDebounceMs: 0,
     duplicateBroadcastWindowMs: 1_000,
-    nextSeq: () => 1,
+    nextSeq: async () => 1,
     markBroadcastAt: () => {},
     getMonotonicNow: () => 20_400,
     debugLog: (message) => harness.debugLogs.push(message),
@@ -2357,7 +2361,7 @@ test("sync controller omits userInitiated when a pause is buffer-induced", async
     bufferPauseUpgradeMs: 1_500,
     remotePauseDebounceMs: 0,
     duplicateBroadcastWindowMs: 1_000,
-    nextSeq: () => 1,
+    nextSeq: async () => 1,
     markBroadcastAt: () => {},
     getMonotonicNow: () => 20_400,
     debugLog: (message) => harness.debugLogs.push(message),
@@ -2436,7 +2440,7 @@ test("sync controller omits userInitiated on buffer-pause upgrade re-broadcast",
     bufferPauseUpgradeMs: 1_500,
     remotePauseDebounceMs: 0,
     duplicateBroadcastWindowMs: 1_000,
-    nextSeq: () => 1,
+    nextSeq: async () => 1,
     markBroadcastAt: () => {},
     getMonotonicNow: () => 21_700,
     debugLog: (message) => harness.debugLogs.push(message),
@@ -2625,7 +2629,7 @@ test("programmatic apply signature stores the normalized url for mismatched (fes
     bufferPauseUpgradeMs: 1_500,
     remotePauseDebounceMs: 0,
     duplicateBroadcastWindowMs: 1_000,
-    nextSeq: () => 1,
+    nextSeq: async () => 1,
     markBroadcastAt: () => {},
     getMonotonicNow: () => 20_000,
     debugLog: (message) => harness.debugLogs.push(message),
@@ -3037,6 +3041,72 @@ function createScrubHarness(playing = false) {
   };
   return { harness, state, sharedVideo, sent, video, seek, flush, timers };
 }
+
+test("a previous document's identical echo cannot suppress the first dispatch", async () => {
+  const { harness, video } = createDedupeHarness();
+  harness.setReserve(async () => 101);
+  await echoOwnState(harness, { seq: 100 });
+  await harness.controller.broadcastPlayback(video, "seeked");
+  assert.equal(harness.runtimeMessages.length, 1);
+});
+
+test("a previous document's echo cannot acknowledge a new seek or cancel its retry", async (t) => {
+  const { harness, state, sent, seek, flush, timers } = createScrubHarness();
+  t.after(timers.restore);
+  let seq = 100;
+  harness.setReserve(async () => ++seq);
+  await seek(20);
+  assert.equal(sent[0].seq, 101);
+  assert.equal(state.lastLocalPlaybackVersion?.seq, 101);
+  await echoOwnState(harness, { ...sent[0], seq: 100, currentTime: 5 });
+  assert.ok(state.pendingLocalPlaybackOverride);
+  await flush();
+  assert.equal(sent[1].currentTime, 20);
+  assert.equal(state.pendingLocalPlaybackOverride?.seq, sent[1].seq);
+  await echoOwnState(harness, sent[1]);
+  assert.equal(state.pendingLocalPlaybackOverride, null);
+  await flush();
+  assert.equal(sent.length, 2);
+});
+
+test("an echo cancels a retry even while it waits for a sequence", async (t) => {
+  const { harness, state, video, sent, timers } = createScrubHarness();
+  t.after(timers.restore);
+  state.lastExplicitUserAction = { kind: "seek", at: 20_000 };
+  await harness.controller.broadcastPlayback(video, "seeking");
+  let release!: (seq: number) => void;
+  harness.setReserve(
+    () =>
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+  );
+  timers.scheduled.at(-1)!();
+  await new Promise<void>((done) => setImmediate(done));
+  await echoOwnState(harness, sent[0]);
+  release(2);
+  await new Promise<void>((done) => setImmediate(done));
+  assert.equal(sent.length, 1);
+});
+
+test("late sequence replies cannot roll back a newer dispatch or cross a room reset", async () => {
+  const { harness, video } = createDedupeHarness();
+  const replies: Array<(seq: number) => void> = [];
+  harness.setReserve(() => new Promise((resolve) => replies.push(resolve)));
+  const broadcasts = [1, 2, 3].map(() =>
+    harness.controller.broadcastPlayback(video, "pause"),
+  );
+  await new Promise<void>((done) => setImmediate(done));
+  replies[1](52);
+  await broadcasts[1];
+  replies[0](51);
+  await broadcasts[0];
+  harness.controller.resetPlaybackSyncState("room cleared");
+  replies[2](53);
+  await broadcasts[2];
+  assert.equal(harness.runtimeMessages.length, 1);
+  assert.match(harness.debugLogs.join(" "), /result=dispatch seq=52/);
+});
 
 test("playing scrubs leave room for the user's pause even with no echoes", async (t) => {
   const { harness, state, video, sent, seek, flush, timers } =
@@ -3578,7 +3648,7 @@ test("sync controller keeps userInitiated on a pause that cancelled a rate catch
     bufferPauseUpgradeMs: 1_500,
     remotePauseDebounceMs: 0,
     duplicateBroadcastWindowMs: 1_000,
-    nextSeq: () => 1,
+    nextSeq: async () => 1,
     markBroadcastAt: () => {},
     getMonotonicNow: () => 20_400,
     debugLog: (message) => harness.debugLogs.push(message),

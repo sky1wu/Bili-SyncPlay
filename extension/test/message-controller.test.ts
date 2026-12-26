@@ -1,6 +1,7 @@
 import type { AnnouncementView } from "../src/shared/announcement";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createPlaybackSequence } from "../src/background/playback-sequence";
 import { createMessageController } from "../src/background/message-controller";
 import type { RoomState } from "@bili-syncplay/protocol";
 
@@ -137,7 +138,9 @@ function createControllerHarness(
     pageShareButtonEnabled: true,
   };
 
+  let seq = 100;
   const controller = createMessageController({
+    nextSeq: () => ++seq,
     announcementController: overrides.announcementController ?? {
       getVisible: () => null,
       async dismiss() {},
@@ -1609,6 +1612,67 @@ test("message controller persists content:report-user and forwards profile updat
     },
   ]);
   assert.deepEqual(response, { ok: true });
+});
+
+test("a restarted worker cannot reuse sequences of even unconfirmed operations", async () => {
+  const session: Record<string, number> = {};
+  const storage = {
+    async get() {
+      return session;
+    },
+    async set(value: Record<string, number>) {
+      Object.assign(session, value);
+    },
+  };
+  const original = createPlaybackSequence();
+  await original.reserve(storage);
+  const first = original.next();
+  const second = original.next();
+  const restarted = createPlaybackSequence();
+  await restarted.reserve(storage);
+  const next = restarted.next();
+  assert.ok(Number.isSafeInteger(next) && next > second && second > first);
+  assert.ok(next > original.next());
+});
+
+test("refresh and tab switches reserve distinct playback sequences and preserve retries", async () => {
+  const { controller, calls } = createControllerHarness();
+  const reserved: number[] = [];
+  for (const id of [123, 123, 456, 123]) {
+    const sender = createSender({ id });
+    let seq: unknown;
+    await controller.handleRuntimeMessage(
+      { type: "content:next-playback-seq" },
+      sender,
+      (response) => {
+        seq = response;
+      },
+    );
+    assert.ok(typeof seq === "number");
+    reserved.push(seq);
+    const payload = {
+      url: "https://www.bilibili.com/video/BV1xx411c7mD",
+      currentTime: 12,
+      playState: "paused",
+      playbackRate: 1,
+      updatedAt: 123,
+      serverTime: 0,
+      actorId: "member-1",
+      seq,
+    } as const;
+    for (let i = 0; i < 2; i++) {
+      await controller.handleRuntimeMessage(
+        { type: "content:playback-update", payload },
+        sender,
+        () => {},
+      );
+      assert.deepEqual(calls.sendToServer.at(-1), {
+        type: "playback:update",
+        payload: { memberToken: "member-token-1", playback: payload },
+      });
+    }
+  }
+  assert.deepEqual(reserved, [101, 102, 103, 104]);
 });
 
 test("message controller forwards content playback updates only for the active shared tab", async () => {
