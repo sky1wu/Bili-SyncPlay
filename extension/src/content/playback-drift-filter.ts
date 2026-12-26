@@ -6,7 +6,11 @@ import type { ContentRuntimeState } from "./runtime-state";
 const MIN_SAMPLE_GAP_MS = 1_000;
 const MAX_SAMPLE_GAP_MS = 5_000;
 const MAX_TIMELINE_ERROR_SECONDS = 0.35;
-const MAX_FILTERED_LEAD_SECONDS = 2.5;
+// A backlog can deliver several stale heartbeats at their normal cadence.
+// For a multi-second rewind, require evidence spanning more than two
+// heartbeat intervals, including scheduling slack.
+const LARGE_LEAD_SECONDS = 2.5;
+const LARGE_LEAD_CONFIRMATION_MS = 5_000;
 
 export interface PendingPlaybackDrift {
   actorId: string;
@@ -15,6 +19,7 @@ export interface PendingPlaybackDrift {
   playbackRate: number;
   lead: number;
   repeated: boolean;
+  largeLeadSince?: number;
 }
 
 /**
@@ -58,11 +63,12 @@ export function pendingDriftAfterSample(args: {
     playback.playbackRate,
     false,
   );
-  if (lead <= ignoreThreshold || lead > MAX_FILTERED_LEAD_SECONDS) {
+  if (lead <= ignoreThreshold) {
     return null;
   }
 
   const previous = state.pendingPlaybackDrift;
+  const largeLead = lead / playback.playbackRate > LARGE_LEAD_SECONDS;
   const sample = {
     actorId: playback.actorId,
     receivedAt: now,
@@ -70,6 +76,7 @@ export function pendingDriftAfterSample(args: {
     playbackRate: playback.playbackRate,
     lead,
     repeated: false,
+    largeLeadSince: largeLead ? now : undefined,
   };
   if (
     !previous ||
@@ -81,6 +88,15 @@ export function pendingDriftAfterSample(args: {
 
   const elapsed = now - previous.receivedAt;
   if (elapsed < MIN_SAMPLE_GAP_MS) return previous;
+  // Keep the start of this run even if jitter takes the lead just below
+  // the boundary. A recovered playhead clears the entire candidate above.
+  sample.largeLeadSince = previous.largeLeadSince ?? sample.largeLeadSince;
+  if (
+    sample.largeLeadSince !== undefined &&
+    now - sample.largeLeadSince < LARGE_LEAD_CONFIRMATION_MS
+  ) {
+    return sample;
+  }
   const expected =
     previous.targetTime + (previous.playbackRate * elapsed) / 1000;
   const consistent =

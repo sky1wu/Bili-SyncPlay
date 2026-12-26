@@ -2822,7 +2822,56 @@ test("drift confirmation forgets a recovered lead and projects at the room's rat
   assert.ok(video.playbackRate < 2);
 });
 
-test("drift confirmation never blocks controls, hydration, large jumps or forward catch-up", async (t) => {
+test("periodic downlink backlogs cannot rewind continuous playback", async (t) => {
+  t.after(installWindowStub().restore);
+  const { video, receive, runtimeState } = await startContinuousPlayback();
+  let seq = 2;
+  for (const [cycle, lag] of [2750, 3200, 2750].entries()) {
+    // Three heartbeats can keep their normal spacing in the queue. When
+    // it drains, the next heartbeat arrives alongside the last delayed one.
+    let arrival = 0;
+    for (const sent of [0, 2125, 4250, 6375, 8500]) {
+      arrival = Math.max(arrival, sent + (sent < 4450 ? lag : 0));
+      const start = cycle * 10500;
+      const local = 24 + (start + arrival) / 1000;
+      await receive(seq++, start + arrival, local, 24 + (start + sent) / 1000);
+      assert.equal(video.currentTime, local);
+      assert.equal(video.playbackRate, 1);
+    }
+    assert.equal(runtimeState.pendingPlaybackDrift, null);
+  }
+});
+
+test("half-speed playback tolerates the same downlink backlog", async (t) => {
+  t.after(installWindowStub().restore);
+  const { video, receive } = await startContinuousPlayback();
+  await receive(2, 0, 24, 24, {
+    playbackRate: 0.5,
+    syncIntent: "explicit-ratechange",
+  });
+  await receive(3, 5000, 26.5, 25, { playbackRate: 0.5 });
+  await receive(4, 7000, 27.5, 26, { playbackRate: 0.5 });
+  assert.equal(video.currentTime, 27.5);
+  await receive(5, 7100, 27.55, 27.55, { playbackRate: 0.5 });
+  assert.equal(video.playbackRate, 0.5);
+});
+
+test("a sustained large lead converges to a fresh target, but a backward seek applies immediately", async (t) => {
+  t.after(installWindowStub().restore);
+  const { video, receive } = await startContinuousPlayback();
+  for (const [index, elapsed] of [0, 2125, 4250, 6375].entries()) {
+    const local = 24 + elapsed / 1000;
+    const target = local - 3;
+    await receive(index + 2, elapsed, local, target);
+    assert.equal(video.currentTime, elapsed < 5000 ? local : target);
+  }
+  await receive(6, 8500, 29.5, 26.5);
+  assert.equal(video.currentTime, 29.5);
+  await receive(7, 8600, 29.6, 10, { syncIntent: "explicit-seek" });
+  assert.equal(video.currentTime, 10);
+});
+
+test("drift confirmation never blocks controls, hydration or forward catch-up", async (t) => {
   t.after(installWindowStub().restore);
   const { video, receive, runtimeState } = await startContinuousPlayback();
   await receive(2, 0, 24, 22.6);
@@ -2835,10 +2884,8 @@ test("drift confirmation never blocks controls, hydration, large jumps or forwar
   runtimeState.pendingRoomStateHydration = true;
   await receive(6, 5000, 23.8, 22.4);
   assert.equal(video.currentTime, 22.4);
-  await receive(7, 7000, 24.4, 21.8);
-  assert.equal(video.currentTime, 21.8);
-  await receive(8, 9000, 23.8, 25.2);
-  assert.equal(video.currentTime, 25.2);
+  await receive(7, 7000, 24.4, 25.8);
+  assert.equal(video.currentTime, 25.8);
 });
 
 test("sync controller converges a catch-up instead of stopping at the ignore threshold", async () => {
