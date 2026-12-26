@@ -32,6 +32,8 @@ const EVENT_STORE_BACKPRESSURE_EVENTS = new Set([
 const HIGH_VOLUME_EXCLUDED_EVENTS = new Set([
   "announcement_polled",
   "node_heartbeat_sent",
+  "room_event_consumed",
+  "room_event_published",
 ]);
 
 /**

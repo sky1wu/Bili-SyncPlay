@@ -8,6 +8,7 @@ import {
   getDefaultSecurityConfig,
   type AdminConfig,
   type SecurityConfig,
+  type SyncServerDependencies,
 } from "../../../server/src/app.js";
 import type { AdminRole } from "../../../server/src/admin/types.js";
 import { dispose, listen } from "../../../bench/spike/runtime.mjs";
@@ -48,6 +49,7 @@ export async function collectAdminEvents(
 type Disposer = () => void | Promise<void>;
 
 export type AdminServerOptions = {
+  roomStore?: SyncServerDependencies["roomStore"];
   role?: AdminRole;
   username?: string;
   password?: string;
@@ -140,6 +142,7 @@ export async function prepareAdminServer(
         },
         {
           now: options.now,
+          roomStore: options.roomStore,
           serviceVersion: "0.0.0-e2e",
           adminConfig,
           announcementPollIntervalMs: options.announcementPollIntervalMs,
