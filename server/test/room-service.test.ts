@@ -2798,6 +2798,54 @@ test("room service deduplicates repeated video:share within 5 seconds", async ()
   assert.equal(second.room.version, 1);
 });
 
+test("share replay cannot undo a newer share and equal sequences are independent per member", async () => {
+  const service = createIdentityService(
+    createInMemoryRoomStore({ now: () => 1_000 }),
+    "ROOMXY",
+  );
+  const alice = createSession("alice");
+  const bob = createSession("bob");
+  const a = await service.createRoomForSession(alice, "Alice");
+  const b = await service.joinRoomForSession(
+    bob,
+    a.room.code,
+    a.room.joinToken,
+    "Bob",
+  );
+  const x = createSharedVideo();
+  const y = createSharedVideo(x.url.replace("p=1", "p=2"));
+  const first = createPlayback(alice.id);
+  await service.shareVideoForSession(alice, a.memberToken, x, first);
+  const switched = await service.shareVideoForSession(
+    alice,
+    a.memberToken,
+    y,
+    createPlayback(alice.id, { url: y.url, seq: 2 }),
+  );
+  const replay = await service.shareVideoForSession(
+    alice,
+    a.memberToken,
+    x,
+    first,
+  );
+  assert.equal(replay.room.version, switched.room.version);
+  assert.equal(replay.room.sharedVideo?.url, y.url);
+  const returned = await service.shareVideoForSession(
+    alice,
+    a.memberToken,
+    x,
+    createPlayback(alice.id, { seq: 3 }),
+  );
+  assert.equal(returned.room.sharedVideo?.url, x.url);
+  const other = await service.shareVideoForSession(
+    bob,
+    b.memberToken,
+    x,
+    createPlayback(bob.id),
+  );
+  assert.equal(other.room.sharedVideo?.sharedByMemberId, bob.memberId);
+});
+
 test("room service deduplicates repeated playback:update with the same seq", async () => {
   let currentTime = 1_000;
   const roomStore = createInMemoryRoomStore({ now: () => currentTime });
