@@ -78,7 +78,6 @@ export function shouldIncludePlaybackInSharePayload(args: {
 export function createShareController(args: {
   runtimeState: ContentRuntimeState;
   festivalSnapshotTtlMs: number;
-  nextSeq: () => number;
   getFestivalSnapshot: () => CachedPageSnapshot | null;
   refreshFestivalBridge: (input: {
     pathname: string;
@@ -284,7 +283,9 @@ export function createShareController(args: {
           }
         : null,
       actorId: args.runtimeState.localMemberId ?? "local",
-      seq: args.nextSeq(),
+      // Preview reads are not shares. The background assigns the operation
+      // sequence when the user or auto-share commits this snapshot.
+      seq: 0,
       // Wall clock on purpose: this one goes on the wire. Everything the content
       // script measures a duration with reads the monotonic clock instead.
       updatedAt: Date.now(),

@@ -1,4 +1,5 @@
 import type { PlaybackState } from "@bili-syncplay/protocol";
+import type { PlaybackDraft } from "./playback-broadcast";
 import type {
   ContentRuntimeState,
   PendingLocalPlaybackOverride,
@@ -16,9 +17,9 @@ export interface PendingLocalOverrideController {
     extra?: string;
   };
   rememberPendingLocalPlaybackOverride(
-    payload: PlaybackState,
+    payload: PlaybackDraft,
     now: number,
-  ): void;
+  ): PendingLocalPlaybackOverride | null;
   clearPendingLocalPlaybackOverride(reason?: string): void;
 }
 
@@ -131,6 +132,7 @@ export function createPendingLocalOverrideController(args: {
     if (
       args.runtimeState.localMemberId &&
       playback.actorId === args.runtimeState.localMemberId &&
+      pending.seq !== null &&
       playback.seq >= pending.seq
     ) {
       clearPendingLocalPlaybackOverride("self-echo-ack");
@@ -145,9 +147,9 @@ export function createPendingLocalOverrideController(args: {
   }
 
   function rememberPendingLocalPlaybackOverride(
-    payload: PlaybackState,
+    payload: PlaybackDraft,
     now: number,
-  ): void {
+  ): PendingLocalPlaybackOverride | null {
     if (payload.syncIntent === "explicit-seek") {
       args.runtimeState.pendingLocalPlaybackOverride = {
         kind: "seek",
@@ -157,9 +159,9 @@ export function createPendingLocalOverrideController(args: {
         expiresAt: now + PENDING_LOCAL_EXPLICIT_SEEK_GUARD_MS,
       };
       args.debugLog(
-        `Remember pending local playback override kind=seek url=${payload.url} target=${payload.currentTime.toFixed(2)} seq=${payload.seq} expiresAt=${args.runtimeState.pendingLocalPlaybackOverride.expiresAt}`,
+        `Remember pending local playback override kind=seek url=${payload.url} target=${payload.currentTime.toFixed(2)} expiresAt=${args.runtimeState.pendingLocalPlaybackOverride.expiresAt}`,
       );
-      return;
+      return args.runtimeState.pendingLocalPlaybackOverride;
     }
 
     if (
@@ -175,9 +177,11 @@ export function createPendingLocalOverrideController(args: {
         expiresAt: now + PENDING_LOCAL_EXPLICIT_RATECHANGE_GUARD_MS,
       };
       args.debugLog(
-        `Remember pending local playback override kind=ratechange url=${payload.url} rate=${payload.playbackRate.toFixed(2)} seq=${payload.seq} expiresAt=${args.runtimeState.pendingLocalPlaybackOverride.expiresAt}`,
+        `Remember pending local playback override kind=ratechange url=${payload.url} rate=${payload.playbackRate.toFixed(2)} expiresAt=${args.runtimeState.pendingLocalPlaybackOverride.expiresAt}`,
       );
+      return args.runtimeState.pendingLocalPlaybackOverride;
     }
+    return null;
   }
 
   return {

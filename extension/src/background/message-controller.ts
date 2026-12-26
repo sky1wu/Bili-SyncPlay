@@ -28,6 +28,7 @@ export interface MessageController {
 }
 
 export function createMessageController(args: {
+  nextSeq: () => number;
   connectionState: {
     connected: boolean;
     lastError: string | null;
@@ -602,6 +603,9 @@ export function createMessageController(args: {
           }
         }
         sendResponse({ ok: true });
+        return;
+      case "content:next-playback-seq":
+        sendResponse(args.nextSeq());
         return;
       case "content:playback-update":
         if (

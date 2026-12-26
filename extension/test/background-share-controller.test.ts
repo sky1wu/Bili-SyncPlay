@@ -53,7 +53,9 @@ function createControllerHarness() {
   }> = [];
   let notifyAllCalls = 0;
 
+  let seq = 100;
   const controller = createShareController({
+    nextSeq: () => ++seq,
     connectionState: runtimeState.connection,
     roomSessionState: runtimeState.room,
     shareState: runtimeState.share,
@@ -84,7 +86,8 @@ function createControllerHarness() {
   };
 }
 
-test("background share controller forwards a share without playback when content omits stale snapshot", async () => {
+test("background share controller uses the paused default when content omits a stale snapshot", async () => {
+  const clock = installClockStubs({ wall: 123, monotonic: 1 });
   const selfHarness = installSelfStub();
   const harness = createControllerHarness();
   harness.runtimeState.connection.connected = true;
@@ -117,6 +120,16 @@ test("background share controller forwards a share without playback when content
         type: "video:share",
         payload: {
           memberToken: "member-token-1",
+          playback: {
+            url: "https://www.bilibili.com/video/BV199W9zEEcH",
+            currentTime: 0,
+            playState: "paused",
+            playbackRate: 1,
+            actorId: "member-1",
+            seq: 101,
+            serverTime: 0,
+            updatedAt: 123,
+          },
           video: {
             videoId: "BV199W9zEEcH",
             url: "https://www.bilibili.com/video/BV199W9zEEcH",
@@ -127,6 +140,7 @@ test("background share controller forwards a share without playback when content
     ]);
     assert.equal(harness.notifyAllCalls, 0);
   } finally {
+    clock.restore();
     selfHarness.restore();
   }
 });
@@ -260,6 +274,7 @@ test("background share controller keeps the member token for a second share duri
 });
 
 test("background share controller replaces a still-queued share when direct-sending a newer one", async () => {
+  const clock = installClockStubs({ wall: 123, monotonic: 1 });
   const selfHarness = installSelfStub();
   const harness = createControllerHarness();
   // The replacement socket opened (connected + writable) but `room:joined` has
@@ -296,6 +311,16 @@ test("background share controller replaces a still-queued share when direct-send
         type: "video:share",
         payload: {
           memberToken: "member-token-1",
+          playback: {
+            url: "https://www.bilibili.com/video/BV199W9zEEcH",
+            currentTime: 0,
+            playState: "paused",
+            playbackRate: 1,
+            actorId: "member-1",
+            seq: 101,
+            serverTime: 0,
+            updatedAt: 123,
+          },
           video: {
             videoId: "BV199W9zEEcH",
             url: "https://www.bilibili.com/video/BV199W9zEEcH",
@@ -312,6 +337,7 @@ test("background share controller replaces a still-queued share when direct-send
       title: "New Video",
     });
   } finally {
+    clock.restore();
     selfHarness.restore();
   }
 });
@@ -435,6 +461,49 @@ const PENDING_SHARE_VIDEO = {
   },
   playback: null,
 };
+
+test("fresh shares of X, X, Y, X get distinct sequences, including without a player", async (t) => {
+  const timers = installFakeSelfTimers();
+  t.after(timers.restore);
+  const { controller, runtimeState, sendToServerCalls } =
+    createControllerHarness();
+  runtimeState.connection.connected = true;
+  const room = runtimeState.room;
+  room.roomCode = "ROOM01";
+  room.memberId = "member-1";
+  room.memberToken = "member-token-1";
+  const x = PENDING_SHARE_VIDEO.video;
+  const y = { ...x, url: x.url + "?p=2" };
+  for (const [index, video] of [x, x, y, x, x].entries()) {
+    const playback =
+      index === 4
+        ? null
+        : {
+            url: video.url,
+            currentTime: 12,
+            playState: "paused" as const,
+            playbackRate: 1,
+            updatedAt: 123,
+            serverTime: 0,
+            actorId: "member-1",
+            seq: 1,
+          };
+    room.pendingSharedVideo = y;
+    await controller.queueOrSendSharedVideo(
+      { video, playback },
+      (index % 2) + 1,
+    );
+    assert.equal(room.pendingSharedPlayback?.seq, 101 + index);
+    assert.deepEqual(sendToServerCalls.at(-1), {
+      type: "video:share",
+      payload: {
+        memberToken: room.memberToken,
+        video,
+        playback: room.pendingSharedPlayback,
+      },
+    });
+  }
+});
 
 test("background share controller expires a pending local share across a backward wall-clock step", async () => {
   // No clock is injected into the controller: this asserts which source its

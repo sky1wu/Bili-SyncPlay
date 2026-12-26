@@ -18,6 +18,7 @@ import { notifyContentTabs } from "./content-bus";
 import { bootstrapBackground } from "./bootstrap";
 import { createClockController } from "./clock-controller";
 import { createDiagnosticsController } from "./diagnostics-controller";
+import { createPlaybackSequence } from "./playback-sequence";
 import { createMessageController } from "./message-controller";
 import { createOutgoingMessageController } from "./outgoing-message-controller";
 import { executeFlushPendingShare } from "./room-manager";
@@ -106,7 +107,9 @@ const clockController = createClockController({
   sendToServer,
   log: (scope, message) => diagnosticsController.log(scope, message),
 });
+const sequence = createPlaybackSequence();
 const shareController = createShareController({
+  nextSeq: sequence.next,
   connectionState,
   roomSessionState,
   shareState,
@@ -235,6 +238,7 @@ const popupStateController = createPopupStateController({
   }),
 });
 const messageController = createMessageController({
+  nextSeq: sequence.next,
   connectionState,
   roomSessionState,
   settingsState,
@@ -275,6 +279,7 @@ const bootstrapCompleted = bootstrap().catch((error) => {
 async function bootstrap(): Promise<void> {
   // Before the session is restored and reconnects: the join's announcement
   // must not arrive ahead of the dismissals it is checked against.
+  await sequence.reserve(chrome.storage.session);
   await announcementController.hydrate();
   await bootstrapBackground({
     state: {

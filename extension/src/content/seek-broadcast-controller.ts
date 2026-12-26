@@ -1,4 +1,5 @@
 import type { PlaybackState, SharedVideo } from "@bili-syncplay/protocol";
+import type { PlaybackDraft } from "./playback-broadcast";
 import type {
   ContentRuntimeState,
   LocalPlaybackEventSource,
@@ -10,7 +11,7 @@ export type SeekDelivery = "flush" | "retry";
 
 interface PendingSeek {
   video: HTMLVideoElement;
-  payload: PlaybackState;
+  payload: PlaybackDraft;
   mode: SeekDelivery | "sample";
   timer: number | null;
   isCurrent: () => boolean;
@@ -20,6 +21,7 @@ interface PendingSeek {
 // whether a position is authorized to carry explicit-seek on the wire.
 export function createSeekBroadcastController(args: {
   state: ContentRuntimeState;
+  nextSeq: () => Promise<number | null>;
   getVideoElement: () => HTMLVideoElement | null;
   getCurrentPlaybackVideo: () => Promise<SharedVideo | null>;
   normalizeUrl: (url: string | undefined | null) => string | null;
@@ -27,6 +29,7 @@ export function createSeekBroadcastController(args: {
     video: HTMLVideoElement,
     current: SharedVideo,
     mode: PendingSeek["mode"],
+    seq: number,
   ) => Promise<void>;
 }) {
   const { state } = args;
@@ -42,15 +45,18 @@ export function createSeekBroadcastController(args: {
     const current = entry.isCurrent()
       ? await args.getCurrentPlaybackVideo()
       : null;
+    // Keep the entry cancellable by an echo while reserving its next send.
+    const seq = current && entry === pending ? await args.nextSeq() : null;
     if (entry !== pending) return;
     pending = null;
     if (
+      seq !== null &&
       current &&
       entry.isCurrent() &&
       args.normalizeUrl(current.url) === args.normalizeUrl(entry.payload.url)
     ) {
       // Re-run the ordinary guards using the live playhead and the same action.
-      await args.send(entry.video, current, entry.mode);
+      await args.send(entry.video, current, entry.mode, seq);
     }
   }
 
@@ -90,7 +96,7 @@ export function createSeekBroadcastController(args: {
 
   function defer(
     video: HTMLVideoElement,
-    payload: PlaybackState,
+    payload: PlaybackDraft,
     source: LocalPlaybackEventSource,
     delivery?: SeekDelivery,
   ) {
@@ -166,7 +172,8 @@ export function createSeekBroadcastController(args: {
     defer,
     cancel,
     confirm(seq: number) {
-      if (pending && seq >= pending.payload.seq) cancel();
+      if (pending && pending.payload.seq !== null && seq >= pending.payload.seq)
+        cancel();
     },
     reset() {
       cancel();

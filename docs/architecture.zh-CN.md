@@ -83,6 +83,7 @@ flowchart LR
 
 - 房间由 `roomCode` 标识；加入需要邀请串（`roomCode:joinToken`）中的 `joinToken`，之后每条房间消息都需要加入时返回的会话绑定 `memberToken`。重连携带仍有效的旧 `memberToken` 时会保留原成员身份并复用该 token；否则服务端签发新 token。扩展在自动重连时会保留缓存的 `memberToken` 并随重新加入一起发送；只有显式离开房间或服务端主动终止会话（如管理员踢人）时才会清除该 token。
 - 扩展按生命周期拆分持久化状态：`chrome.storage.session` 保存房间成员信息（浏览器关闭即清除），`chrome.storage.local` 保存 `displayName` 与 `serverUrl`。实际影响见[开发指南](./development.zh-CN.md#状态持久化)。
+- 后台在接收消息前通过 `chrome.storage.session` 预留播放序号段，所有标签页和文档共用同一计数器。内容脚本先采样并合并播放器事件，再为需要发送的更新取号。旧序号的回显不能确认尚未取号的目标。分享在入队或直接发送时取号，重连补发沿用原号。序号允许跳号，后台重启后也如此。
 
 ## 新代码应该放在哪里
 

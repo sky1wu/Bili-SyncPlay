@@ -460,7 +460,7 @@ test("updateClockOffset still publishes the diagnostic offset and rtt", () => {
 });
 
 test("a reused seq at a repeated position is still a new snapshot", () => {
-  // `seq` restarts at 0 on every content-script load, so identity cannot rest on
+  // Older clients restart `seq` on page load, so identity cannot rest on
   // it: a member who reloads and resumes where an early-seq snapshot already was
   // would otherwise match a key the controller has seen, and inherit its anchor.
   const { controller, setMonotonicNow } = createHarness();

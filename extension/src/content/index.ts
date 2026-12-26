@@ -33,7 +33,6 @@ import { createToastCoordinatorState, createToastPresenter } from "./toast";
 import { reportCurrentUser } from "./user-reporter";
 
 const normalizeUrl = normalizeSharedVideoUrl;
-let seq = 0;
 let lastBroadcastAt = 0;
 const lastAppliedVersionByActor = new Map<
   string,
@@ -81,7 +80,6 @@ let navigationSignalUnsubscribe: (() => void) | null = null;
 const shareController = createShareController({
   runtimeState,
   festivalSnapshotTtlMs: FESTIVAL_SNAPSHOT_TTL_MS,
-  nextSeq: () => seq++,
   getFestivalSnapshot: () => festivalBridge.getSnapshot(),
   refreshFestivalBridge: (input) => festivalBridge.refreshSnapshot(input),
   getActiveCorrectionBaseRate: (url) =>
@@ -144,7 +142,12 @@ const syncController = createSyncController({
   bufferPauseUpgradeMs: BUFFER_PAUSE_UPGRADE_MS,
   remotePauseDebounceMs: REMOTE_PAUSE_DEBOUNCE_MS,
   duplicateBroadcastWindowMs: DUPLICATE_BROADCAST_WINDOW_MS,
-  nextSeq: () => seq++,
+  nextSeq: async () => {
+    const seq = await runtimeSendMessage<unknown>({
+      type: "content:next-playback-seq",
+    });
+    return typeof seq === "number" && Number.isSafeInteger(seq) ? seq : null;
+  },
   markBroadcastAt: (at) => {
     lastBroadcastAt = at;
   },
