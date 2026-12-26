@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   isGestureInsidePlayer,
   isRateControlGesture,
+  startPlayerPointerTracking,
   startUserGestureTracking,
 } from "../src/content/gesture-tracker";
 
@@ -211,6 +212,45 @@ function installEventTargetStubs() {
     },
   };
 }
+
+test("player pointer tracking ends on matching release, cancellation, blur or pagehide", (t) => {
+  const stubs = installEventTargetStubs();
+  t.after(stubs.restore);
+  const changes: boolean[] = [];
+  startPlayerPointerTracking(
+    (press) => changes.push(press !== null),
+    () => null,
+  );
+  withElementStub(() => {
+    const slider = new FakeElement({
+      [PLAYER_SELECTOR]: true,
+      [EDITABLE_SELECTOR]: true,
+    });
+    const fire = (type: string, pointerId = 1, target = slider) => {
+      const handler = stubs.windowListeners.find(
+        (listener) => listener.type === type,
+      )!.handler;
+      handler(
+        Object.assign(fakeEvent(type, target), {
+          pointerId,
+          isTrusted: true,
+          isPrimary: true,
+          button: 0,
+        }),
+      );
+    };
+    fire("pointerdown", 1, new FakeElement());
+    fire("pointerup");
+    assert.deepEqual(changes, []);
+    for (const end of ["pointerup", "pointercancel", "blur", "pagehide"]) {
+      fire("pointerdown");
+      fire("pointerup", 2);
+      assert.equal(changes.at(-1), true);
+      fire(end);
+      assert.equal(changes.at(-1), false);
+    }
+  });
+});
 
 test("startUserGestureTracking treats browser history popstate as a user gesture", () => {
   const stubs = installEventTargetStubs();

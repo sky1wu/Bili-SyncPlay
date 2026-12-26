@@ -11,7 +11,10 @@ import {
 import { createAutoShareNextController } from "./auto-share-next-controller";
 import { runtimeSendMessage } from "./content-messaging";
 import { createFestivalBridgeController } from "./festival-bridge";
-import { startUserGestureTracking } from "./gesture-tracker";
+import {
+  startPlayerPointerTracking,
+  startUserGestureTracking,
+} from "./gesture-tracker";
 import { getVideoElement, pauseVideo, playVideo } from "./player-binding";
 import { createContentStateStore } from "./content-store";
 import { createNavigationController } from "./navigation-controller";
@@ -288,6 +291,7 @@ function activatePauseHold(durationMs = PAUSE_HOLD_MS): void {
 }
 
 async function init(): Promise<void> {
+  startPlayerPointerTracking(syncController.setPlayerPointer, getVideoElement);
   startUserGestureTracking((insidePlayer, rateControl) => {
     const now = performance.now();
     runtimeState.lastUserGestureAt = now;

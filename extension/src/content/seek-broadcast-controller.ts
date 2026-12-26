@@ -1,0 +1,176 @@
+import type { PlaybackState, SharedVideo } from "@bili-syncplay/protocol";
+import type {
+  ContentRuntimeState,
+  LocalPlaybackEventSource,
+} from "./runtime-state";
+
+const SEEK_QUIET_MS = 100;
+const SEEK_RETRY_MS = 500;
+export type SeekDelivery = "flush" | "retry";
+
+interface PendingSeek {
+  video: HTMLVideoElement;
+  payload: PlaybackState;
+  mode: SeekDelivery | "sample";
+  timer: number | null;
+  isCurrent: () => boolean;
+}
+
+// One pending position per player. A press determines when to flush, never
+// whether a position is authorized to carry explicit-seek on the wire.
+export function createSeekBroadcastController(args: {
+  state: ContentRuntimeState;
+  getVideoElement: () => HTMLVideoElement | null;
+  getCurrentPlaybackVideo: () => Promise<SharedVideo | null>;
+  normalizeUrl: (url: string | undefined | null) => string | null;
+  send: (
+    video: HTMLVideoElement,
+    current: SharedVideo,
+    mode: PendingSeek["mode"],
+  ) => Promise<void>;
+}) {
+  const { state } = args;
+  let pending: PendingSeek | null = null;
+
+  function cancel() {
+    if (pending?.timer != null) window.clearTimeout(pending.timer);
+    pending = null;
+  }
+
+  async function deliver(entry: PendingSeek) {
+    if (entry !== pending) return;
+    const current = entry.isCurrent()
+      ? await args.getCurrentPlaybackVideo()
+      : null;
+    if (entry !== pending) return;
+    pending = null;
+    if (
+      current &&
+      entry.isCurrent() &&
+      args.normalizeUrl(current.url) === args.normalizeUrl(entry.payload.url)
+    ) {
+      // Re-run the ordinary guards using the live playhead and the same action.
+      await args.send(entry.video, current, entry.mode);
+    }
+  }
+
+  function arm(entry: PendingSeek) {
+    entry.timer = window.setTimeout(
+      () => void deliver(entry),
+      entry.mode === "retry" ? SEEK_RETRY_MS : SEEK_QUIET_MS,
+    );
+  }
+
+  function setPlayerPointer(press: ContentRuntimeState["playerPointer"]) {
+    state.playerPointer = press;
+    // A quiet interval between two steps of a held slider is not a release.
+    if (!press && pending?.timer === null) arm(pending);
+  }
+
+  function isIntermediate(
+    video: HTMLVideoElement,
+    source: LocalPlaybackEventSource,
+    playState: PlaybackState["playState"],
+    rate: number,
+  ) {
+    // Heartbeats and stall signals can repeat a position while the slider
+    // is held. A change in playback state is a new observation and must
+    // supersede the pending seek immediately, even before pointer release.
+    if (source !== "timeupdate" && source !== "waiting" && source !== "stalled")
+      return false;
+    return (
+      pending?.video === video &&
+      pending.payload.playState === playState &&
+      pending.payload.playbackRate === rate &&
+      pending.isCurrent() &&
+      (source === "timeupdate" ||
+        pending.payload.currentTime === video.currentTime)
+    );
+  }
+
+  function defer(
+    video: HTMLVideoElement,
+    payload: PlaybackState,
+    source: LocalPlaybackEventSource,
+    delivery?: SeekDelivery,
+  ) {
+    const previous = pending;
+    cancel();
+    const { playState } = payload;
+    if (delivery === "retry" || !state.activeRoomCode || !state.localMemberId)
+      return false;
+
+    const samePlayer = previous?.video === video;
+    const held = state.playerPointer?.video === video;
+    const explicit =
+      payload.syncIntent === "explicit-seek" &&
+      (playState === "paused" ||
+        (playState === "playing" &&
+          !video.paused &&
+          state.explicitSeekOriginPlayState === "playing"));
+
+    // A player can schedule the media write for another frame. A moving
+    // pointer plus seeking is enough to batch the burst, but not enough to
+    // assert user intent. Sample the live state once on release in that case.
+    const sample =
+      held &&
+      state.playerPointer.moved &&
+      (source === "seeking" ||
+        source === "seeked" ||
+        (samePlayer && (source === "canplay" || source === "playing")));
+    if (!explicit && !sample) return false;
+
+    // Only explicit targets get a leading update and a bounded retry.
+    const trailing =
+      samePlayer && (held || previous.payload.playState === playState);
+    const mode = !explicit ? "sample" : trailing ? "flush" : "retry";
+    const { lastForcedPauseAt, programmaticApplyAt } = state;
+    const {
+      playbackContextGeneration,
+      playerSessionGeneration,
+      activeRoomCode,
+      activeSharedUrl,
+      lastExplicitUserAction,
+    } = state;
+    pending = {
+      video,
+      payload,
+      mode,
+      timer: null,
+      isCurrent: () =>
+        state.playbackContextGeneration === playbackContextGeneration &&
+        state.playerSessionGeneration === playerSessionGeneration &&
+        state.activeRoomCode === activeRoomCode &&
+        state.activeSharedUrl === activeSharedUrl &&
+        state.localMemberId === payload.actorId &&
+        state.lastExplicitUserAction === lastExplicitUserAction &&
+        state.lastForcedPauseAt === lastForcedPauseAt &&
+        state.programmaticApplyAt === programmaticApplyAt &&
+        (!explicit ||
+          (lastExplicitUserAction?.kind === "seek" &&
+            lastExplicitUserAction.at > lastForcedPauseAt &&
+            lastExplicitUserAction.at >= programmaticApplyAt)) &&
+        args.getVideoElement() === video &&
+        (playState === "paused"
+          ? video.paused && video.currentTime === payload.currentTime
+          : !video.paused) &&
+        video.playbackRate === payload.playbackRate,
+    };
+    if (!held) arm(pending);
+    return mode !== "retry";
+  }
+
+  return {
+    setPlayerPointer,
+    isIntermediate,
+    defer,
+    cancel,
+    confirm(seq: number) {
+      if (pending && seq >= pending.payload.seq) cancel();
+    },
+    reset() {
+      cancel();
+      state.playerPointer = null;
+    },
+  };
+}

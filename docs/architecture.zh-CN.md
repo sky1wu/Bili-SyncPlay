@@ -54,6 +54,8 @@ flowchart LR
 
 状态收敛在 `content-store.ts`。主要关注点：播放绑定与广播（`playback-binding-controller.ts`、`playback-broadcast.ts`）、远端状态应用与调和（`room-state-apply-controller.ts`、`playback-reconcile.ts`、`soft-apply-controller.ts`）、SPA 导航跟踪（`navigation-controller.ts`）、访问播放器内部与 festival 页面的页面世界桥接（`page-bridge*.ts`、`festival-bridge.ts`）、分享（`share-controller.ts`、`auto-share-next-controller.ts`）以及页内 toast（`toast.ts`）。
 
+拖动期间，`gesture-tracker.ts` 记录指针移动，并检查可信事件是否改变了播放位置。`seek-broadcast-controller.ts` 合并中间更新，松手后只处理最新位置。只有确认由用户发起的跳转才能在补发时保留 `explicit-seek`。意图不明时，控制器只采集普通播放状态。新的控制操作、换片或离房会使待发送的更新失效。
+
 ### Popup（`extension/src/popup/`）
 
 本地 UI 状态收敛在 `popup-store.ts`；模板、refs/渲染、动作和 background 端口连接各自独立（`popup-template.ts`、`popup-render.ts`、`popup-actions.ts`、`popup-port.ts`）。

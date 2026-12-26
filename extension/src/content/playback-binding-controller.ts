@@ -283,6 +283,10 @@ export function createPlaybackBindingController(args: {
       : null;
   };
 
+  // A single drag can emit hundreds of identical delayed callbacks even
+  // when there is no explicit action. Keep only the latest per event type.
+  const followUps = new Map<LocalPlaybackEventSource, { timer: number }>();
+
   function scheduleBroadcast(
     video: HTMLVideoElement,
     eventSource: LocalPlaybackEventSource,
@@ -297,9 +301,24 @@ export function createPlaybackBindingController(args: {
     classifyUnobservedPauseAsBuffer(video);
     void args.broadcastPlayback(video, eventSource);
     if (followUpMs) {
-      const playerSessionGeneration = args.runtimeState.playerSessionGeneration;
-      window.setTimeout(() => {
+      // A drag schedules many seeked/canplay callbacks. Once a newer action
+      // owns the element, only its own follow-up should report the live state.
+      const {
+        playerSessionGeneration,
+        playbackContextGeneration,
+        lastExplicitUserAction,
+      } = args.runtimeState;
+      const previous = followUps.get(eventSource);
+      if (previous) window.clearTimeout(previous.timer);
+      const pending = { timer: 0 };
+      followUps.set(eventSource, pending);
+      pending.timer = window.setTimeout(() => {
+        if (followUps.get(eventSource) !== pending) return;
+        followUps.delete(eventSource);
         if (
+          lastExplicitUserAction !== args.runtimeState.lastExplicitUserAction ||
+          playbackContextGeneration !==
+            args.runtimeState.playbackContextGeneration ||
           playerSessionGeneration !==
             args.runtimeState.playerSessionGeneration ||
           getVideoElement() !== video
@@ -381,13 +400,27 @@ export function createPlaybackBindingController(args: {
     }
   }
 
-  function rememberExplicitUserAction(kind: ExplicitUserActionKind) {
+  function rememberExplicitUserAction(
+    kind: ExplicitUserActionKind,
+    pointerSeek = false,
+  ) {
     if (isProgrammaticEventEcho(kind)) {
       return;
     }
+    // An established drag can outlast the pointerdown gesture window.
+    const continuingDrag =
+      kind === "seek" &&
+      args.runtimeState.playerPointer?.video === getVideoElement() &&
+      args.runtimeState.lastExplicitUserAction?.kind === "seek" &&
+      args.runtimeState.lastExplicitUserAction.at >=
+        args.runtimeState.lastUserGestureAt &&
+      args.runtimeState.lastExplicitUserAction.at >=
+        args.runtimeState.programmaticApplyAt;
     if (
-      monotonicNow() - args.runtimeState.lastUserGestureAt <
-        args.userGestureGraceMs &&
+      (pointerSeek ||
+        continuingDrag ||
+        monotonicNow() - args.runtimeState.lastUserGestureAt <
+          args.userGestureGraceMs) &&
       args.runtimeState.lastUserGestureAt > args.runtimeState.lastForcedPauseAt
     ) {
       if (
@@ -418,7 +451,8 @@ export function createPlaybackBindingController(args: {
         const continuesInFlightSeek =
           previousAction?.kind === "seek" &&
           previousAction.at > args.runtimeState.lastForcedPauseAt &&
-          monotonicNow() - previousAction.at < args.userGestureGraceMs;
+          (continuingDrag ||
+            monotonicNow() - previousAction.at < args.userGestureGraceMs);
         if (!continuesInFlightSeek) {
           args.runtimeState.explicitSeekOriginPlayState =
             args.runtimeState.intendedPlayState;
@@ -1543,10 +1577,20 @@ export function createPlaybackBindingController(args: {
       },
       onSeeking: () => {
         args.runtimeState.pendingPlaybackDrift = null;
-        if (hasRecentUserGesture()) {
+        // Consume the matching write once, even on mismatch or remote apply.
+        const press = args.runtimeState.playerPointer;
+        const input = press?.seek;
+        if (press) press.seek = null;
+        const pointerSeek =
+          !!input &&
+          press?.video === video &&
+          input.at >= args.runtimeState.programmaticApplyAt &&
+          monotonicNow() - input.at < args.userGestureGraceMs &&
+          Math.abs(input.position - video.currentTime) < 0.05;
+        if (pointerSeek || hasRecentUserGesture()) {
           args.cancelActiveSoftApply(video, "seek");
         }
-        rememberExplicitUserAction("seek");
+        rememberExplicitUserAction("seek", pointerSeek);
         scheduleBroadcast(video, "seeking");
       },
       onSeeked: () => {
@@ -1682,6 +1726,8 @@ export function createPlaybackBindingController(args: {
     },
     destroy() {
       destroyed = true;
+      for (const { timer } of followUps.values()) window.clearTimeout(timer);
+      followUps.clear();
       pendingNaturalEndHandling = null;
       if (videoBindingTimer !== null) {
         window.clearInterval(videoBindingTimer);
