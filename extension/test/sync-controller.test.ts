@@ -3058,6 +3058,47 @@ test("playing scrubs leave room for the user's pause even with no echoes", async
   assert.equal(sent[1].userInitiated, true);
 });
 
+test("slow drag steps and heartbeats share one pending seek until release", async (t) => {
+  const { harness, video, sent, seek, flush, timers } =
+    createScrubHarness(true);
+  t.after(timers.restore);
+  const { controller } = harness;
+  controller.setPlayerPointerDown(true);
+  for (const time of [10, 15, 20, 25, 30]) {
+    await seek(time);
+    await controller.broadcastPlayback(video, "timeupdate");
+    await flush();
+  }
+  assert.deepEqual(
+    sent.map((p) => p.currentTime),
+    [10],
+  );
+  controller.setPlayerPointerDown(false);
+  await flush();
+  assert.deepEqual(
+    sent.map((p) => p.currentTime),
+    [10, 30],
+  );
+});
+
+test("a genuine stall after a drag cancels the delayed playing seek", async (t) => {
+  const { harness, video, sent, seek, flush, timers } =
+    createScrubHarness(true);
+  t.after(timers.restore);
+  harness.controller.setPlayerPointerDown(true);
+  await seek(10);
+  await seek(20);
+  harness.controller.setPlayerPointerDown(false);
+  harness.setNow(21_000);
+  video.readyState = 2;
+  await harness.controller.broadcastPlayback(video, "stalled");
+  await flush();
+  assert.deepEqual(
+    sent.map((p) => p.playState),
+    ["playing", "buffering"],
+  );
+});
+
 test("playing scrubs flush the live position when playback continues", async (t) => {
   const { video, sent, seek, flush, timers } = createScrubHarness(true);
   t.after(timers.restore);

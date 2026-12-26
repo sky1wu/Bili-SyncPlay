@@ -14,6 +14,7 @@ export async function verifyPausedScrub(
     const range = document.createElement("input");
     range.type = "range";
     range.max = "35";
+    range.step = "0.1";
     range.value = "0";
     range.style.cssText = "display:block;width:366px";
     range.oninput = (event) => {
@@ -28,13 +29,14 @@ export async function verifyPausedScrub(
   const x = (time: number) => box.x + 8 + time * 10;
   const y = box.y + box.height / 2;
 
-  for (const { from, targets, pauseAfter } of [
+  for (const { from, targets, pauseAfter, steps = 8, stepDelay = 0 } of [
     { from: 0, targets: [5] },
     { from: 5, targets: [35] },
     { from: 35, targets: [10] },
     { from: 10, targets: [30, 15] },
     { from: 15, targets: [30], pauseAfter: 40 },
-    { from: 30, targets: [5], pauseAfter: 320 },
+    { from: 30, targets: [5], pauseAfter: 320, steps: 120 },
+    { from: 5, targets: [15], pauseAfter: 40, steps: 18, stepDelay: 135 },
   ]) {
     const target = targets.at(-1)!;
     if (pauseAfter) {
@@ -53,7 +55,15 @@ export async function verifyPausedScrub(
         for (const next of targets) {
           await page.mouse.move(x(current), y);
           await page.mouse.down();
-          await page.mouse.move(x(next), y, { steps: 8 });
+          if (stepDelay) {
+            for (let i = 1; i <= steps; i++) {
+              await page.mouse.move(
+                x(current + ((next - current) * i) / steps),
+                y,
+              );
+              await wait(stepDelay);
+            }
+          } else await page.mouse.move(x(next), y, { steps });
           await page.mouse.up();
           current = next;
         }

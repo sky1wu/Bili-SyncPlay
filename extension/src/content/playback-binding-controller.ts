@@ -394,9 +394,20 @@ export function createPlaybackBindingController(args: {
     if (isProgrammaticEventEcho(kind)) {
       return;
     }
+    // A slow drag can outlast the pointerdown gesture window. Only renew a
+    // seek already owned by this press, never a play/pause or a remote apply.
+    const continuingDrag =
+      kind === "seek" &&
+      args.runtimeState.playerPointerDown &&
+      args.runtimeState.lastExplicitUserAction?.kind === "seek" &&
+      args.runtimeState.lastExplicitUserAction.at >=
+        args.runtimeState.lastUserGestureAt &&
+      args.runtimeState.lastExplicitUserAction.at >=
+        args.runtimeState.programmaticApplyAt;
     if (
-      monotonicNow() - args.runtimeState.lastUserGestureAt <
-        args.userGestureGraceMs &&
+      (continuingDrag ||
+        monotonicNow() - args.runtimeState.lastUserGestureAt <
+          args.userGestureGraceMs) &&
       args.runtimeState.lastUserGestureAt > args.runtimeState.lastForcedPauseAt
     ) {
       if (
@@ -427,7 +438,8 @@ export function createPlaybackBindingController(args: {
         const continuesInFlightSeek =
           previousAction?.kind === "seek" &&
           previousAction.at > args.runtimeState.lastForcedPauseAt &&
-          monotonicNow() - previousAction.at < args.userGestureGraceMs;
+          (continuingDrag ||
+            monotonicNow() - previousAction.at < args.userGestureGraceMs);
         if (!continuesInFlightSeek) {
           args.runtimeState.explicitSeekOriginPlayState =
             args.runtimeState.intendedPlayState;

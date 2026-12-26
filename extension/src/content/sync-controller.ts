@@ -54,6 +54,7 @@ const SEEK_QUIET_MS = 100;
 const SEEK_RETRY_MS = 500;
 
 export interface SyncController {
+  setPlayerPointerDown(down: boolean): void;
   resetPlaybackSyncState(reason: string): void;
   hasRecentRemoteStopIntent(currentVideoUrl: string): boolean;
   cancelActiveSoftApply(video: HTMLVideoElement | null, reason: string): void;
@@ -352,10 +353,19 @@ export function createSyncController(args: {
   // Send the first position immediately and the latest once the burst ends.
   // A silent drop still gets a bounded retry; only the room confirms delivery.
   let lastDispatchedSeq = -1;
-  let pendingSeek: { timer: number; payload: PlaybackState } | null = null;
+  let pendingSeek: {
+    timer: number | null;
+    payload: PlaybackState;
+    arm: () => void;
+  } | null = null;
+
+  function setPlayerPointerDown(down: boolean) {
+    args.runtimeState.playerPointerDown = down;
+    if (!down && pendingSeek?.timer === null) pendingSeek.arm();
+  }
 
   function cancelPendingSeek() {
-    if (pendingSeek) window.clearTimeout(pendingSeek.timer);
+    if (pendingSeek?.timer != null) window.clearTimeout(pendingSeek.timer);
     pendingSeek = null;
   }
 
@@ -406,14 +416,20 @@ export function createSyncController(args: {
         );
       }
     };
-    const pending = {
+    const pending: NonNullable<typeof pendingSeek> = {
       payload,
-      timer: window.setTimeout(
-        () => void flush(),
-        mode === "retry" ? SEEK_RETRY_MS : SEEK_QUIET_MS,
-      ),
+      timer: null,
+      arm() {
+        pending.timer = window.setTimeout(
+          () => void flush(),
+          mode === "retry" ? SEEK_RETRY_MS : SEEK_QUIET_MS,
+        );
+      },
     };
     pendingSeek = pending;
+    // Silence between two slider steps is not a release. Only start the
+    // quiet/retry clock once the pointer is up.
+    if (!state.playerPointerDown) pending.arm();
   }
 
   function resetPlaybackSyncState(reason: string): void {
@@ -1651,6 +1667,16 @@ export function createSyncController(args: {
       userGestureGraceMs: args.userGestureGraceMs,
     });
 
+    // A long drag spans the heartbeat interval. A periodic sample must
+    // not displace its pending target or end the drag.
+    if (
+      eventSource === "timeupdate" &&
+      args.runtimeState.playerPointerDown &&
+      pendingSeek &&
+      args.runtimeState.lastExplicitUserAction?.kind === "seek"
+    )
+      return;
+
     // A healthy seek also emits an untagged waiting/stalled at the same
     // position. It must neither consume a token nor cancel the explicit seek.
     if (
@@ -1916,6 +1942,7 @@ export function createSyncController(args: {
   }
 
   return {
+    setPlayerPointerDown,
     resetPlaybackSyncState,
     hasRecentRemoteStopIntent,
     cancelActiveSoftApply: softApply.cancelActiveSoftApply,

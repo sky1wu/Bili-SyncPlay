@@ -4918,6 +4918,28 @@ for (const next of ["pause", "play", "switch video", "leave"]) {
   );
 }
 
+test("only a continuing player drag renews a seek beyond gesture grace", (t) => {
+  const dom = installDomStub();
+  t.after(dom.restore);
+  const state = createContentRuntimeState();
+  state.intendedPlayState = "playing";
+  state.lastUserGestureAt = 5000;
+  state.playerPointerDown = true;
+  let now = 5050;
+  createEchoHarness(state, () => now).attachPlaybackListeners();
+  const seek = () => dom.listeners.get("seeking")?.(new Event("seeking"));
+  seek();
+  now = 7100;
+  seek();
+  assert.deepEqual(state.lastExplicitUserAction, { kind: "seek", at: 7100 });
+  assert.equal(state.explicitSeekOriginPlayState, "playing");
+  assert.equal(state.lastUserGestureAt, 5000);
+  state.playerPointerDown = false;
+  now = 7200;
+  seek();
+  assert.equal(state.lastExplicitUserAction?.at, 7100);
+});
+
 test("local playback interruptions invalidate unconfirmed drift", (t) => {
   const dom = installDomStub();
   t.after(dom.restore);

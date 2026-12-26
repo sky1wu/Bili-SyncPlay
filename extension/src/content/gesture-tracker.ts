@@ -109,6 +109,40 @@ export function isGestureInsidePlayer(event: Event): boolean {
   return target.closest(PLAYER_CONTAINER_SELECTOR) !== null;
 }
 
+// Track the lifetime of a press independently of play authorization. A native
+// range is an input, so it deliberately fails isGestureInsidePlayer. Neither
+// holding nor releasing a pointer should refresh the general gesture clock.
+export function startPlayerPointerTracking(onChange: (down: boolean) => void) {
+  let pointer: number | null = null;
+  const release = () => {
+    if (pointer === null) return;
+    pointer = null;
+    onChange(false);
+  };
+  const end = (event: PointerEvent) => {
+    if (event.pointerId === pointer) release();
+  };
+  window.addEventListener(
+    "pointerdown",
+    (event) => {
+      if (!event.isPrimary || event.button !== 0) return;
+      release();
+      if (
+        event.target instanceof Element &&
+        event.target.closest(PLAYER_CONTAINER_SELECTOR)
+      ) {
+        pointer = event.pointerId;
+        onChange(true);
+      }
+    },
+    true,
+  );
+  window.addEventListener("pointerup", end, true);
+  window.addEventListener("pointercancel", end, true);
+  window.addEventListener("blur", release);
+  window.addEventListener("pagehide", release);
+}
+
 export function startUserGestureTracking(
   onGesture: (insidePlayer: boolean, rateControl: boolean) => void,
 ): void {
