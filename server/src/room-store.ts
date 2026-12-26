@@ -24,6 +24,7 @@ export type PersistedRoomPatch = {
   ownerDisplayName?: string | null;
   sharedVideo?: SharedVideo | null;
   playback?: PlaybackState | null;
+  progressVersion?: number;
   lastActiveAt?: number;
   expiresAt?: number | null;
 };

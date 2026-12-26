@@ -1324,18 +1324,22 @@ test("room service reuses member identity when reconnecting with the same member
   assert.deepEqual(state.members, [{ id: originalMemberId, name: "Alice" }]);
 });
 
-function createIdentityService(roomStore: RoomStore, roomCode: string) {
+function createIdentityService(
+  roomStore: RoomStore,
+  roomCode: string,
+  now = () => 1_000,
+) {
   return createRoomService({
     config: getDefaultSecurityConfig(),
     persistence: getDefaultPersistenceConfig(),
     roomStore,
-    activeRooms: createActiveRoomRegistry(),
+    activeRooms: createActiveRoomRegistry(now),
     generateToken: (() => {
       let id = 0;
       return () => `token-${++id}`.padEnd(16, "x");
     })(),
     logEvent: (() => undefined) satisfies LogEvent,
-    now: () => 1_000,
+    now,
     createRoomCode: () => roomCode,
   });
 }
@@ -3718,6 +3722,192 @@ test("join admission does not fail after successful action when lock expires bef
     releaseCalls,
     0,
     "expired locks should not be released after the action commits",
+  );
+});
+
+async function playbackRace() {
+  let time = 1_000;
+  const store = createInMemoryRoomStore({ now: () => time });
+  let beforeWrite: (() => Promise<void>) | undefined;
+  const service = createIdentityService(
+    {
+      ...store,
+      async updateRoom(...args) {
+        // The contender has read its version and claimed its sequence. Commit
+        // the winner through the service before the contender's real CAS.
+        const run = beforeWrite;
+        beforeWrite = undefined;
+        if (run) await run();
+        return store.updateRoom(...args);
+      },
+    },
+    "RACE01",
+    () => time,
+  );
+  const owner = createSession("owner");
+  const guest = createSession("guest");
+  const { room, memberToken } = await service.createRoomForSession(
+    owner,
+    "Alice",
+  );
+  const joined = await service.joinRoomForSession(
+    guest,
+    room.code,
+    room.joinToken,
+    "Bob",
+  );
+  const playing = createPlayback(owner.id, {
+    playState: "playing",
+    currentTime: 10,
+  });
+  const shared = await service.shareVideoForSession(
+    owner,
+    memberToken,
+    createSharedVideo(),
+    playing,
+  );
+  time += 2_200;
+  const tick = { ...playing, seq: 2, currentTime: 12.2 };
+  return {
+    store,
+    room: shared.room,
+    service,
+    guest,
+    interleave(action: () => Promise<void>) {
+      beforeWrite = action;
+    },
+    async advance(overrides: Partial<PlaybackState> = {}) {
+      const result = await service.updatePlaybackForSession(
+        owner,
+        memberToken,
+        { ...tick, ...overrides },
+      );
+      assert.equal(result.ignored, false);
+      time += 10;
+    },
+    reshare(url?: string) {
+      return service.shareVideoForSession(
+        owner,
+        memberToken,
+        createSharedVideo(url),
+        tick,
+      );
+    },
+    submit(overrides: Partial<PlaybackState>) {
+      return service.updatePlaybackForSession(guest, joined.memberToken, {
+        ...tick,
+        actorId: guest.id,
+        ...overrides,
+      });
+    },
+    now: () => time,
+  };
+}
+
+const userPause = { playState: "paused", userInitiated: true } as const;
+
+for (const [kind, control] of [
+  ["pause", userPause],
+  ["seek", { syncIntent: "explicit-seek", currentTime: 35 }],
+  ["ratechange", { syncIntent: "explicit-ratechange", playbackRate: 1.5 }],
+] as const) {
+  test(`playback conflict: a user ${kind} survives another member's progress exactly once`, async () => {
+    const race = await playbackRace();
+    race.interleave(race.advance);
+    const result = await race.submit(control);
+    assert.equal(result.ignored, false);
+    assert.ok(result.room?.playback);
+    assert.equal(result.room.version, race.room.version + 2);
+    assert.equal(result.room.playback.actorId, race.guest.memberId);
+    assert.equal(result.room.playback.serverTime, race.now());
+    assert.partialDeepStrictEqual(result.room.playback, control);
+    assert.equal(race.service.getPlaybackAuthority(race.room.code)?.kind, kind);
+    assert.equal((await race.submit(control)).ignored, true);
+    assert.deepEqual(await race.store.getRoom(race.room.code), result.room);
+  });
+}
+
+test("playback conflict: ordinary ticks do not retry", async () => {
+  const race = await playbackRace();
+  race.interleave(race.advance);
+  assert.equal((await race.submit({})).ignored, true);
+  assert.equal(
+    (await race.store.getRoom(race.room.code))?.version,
+    race.room.version + 1,
+  );
+});
+
+for (const winner of [
+  "control",
+  "control then tick",
+  "reshare",
+  "switch",
+] as const) {
+  test(`playback conflict: a stale control never overwrites a ${winner}`, async () => {
+    const race = await playbackRace();
+    race.interleave(async () => {
+      if (winner === "control" || winner === "control then tick") {
+        await race.advance({ syncIntent: "explicit-seek" });
+        if (winner === "control then tick") await race.advance({ seq: 3 });
+      } else {
+        await race.reshare(
+          winner === "switch"
+            ? "https://www.bilibili.com/video/BV1xx411c7mD?p=2"
+            : undefined,
+        );
+      }
+    });
+    assert.equal((await race.submit(userPause)).ignored, true);
+    assert.equal(
+      (await race.store.getRoom(race.room.code))?.playback?.playState,
+      "playing",
+    );
+  });
+}
+
+test("playback conflict: a retry cannot write into a replacement at the same version", async () => {
+  const race = await playbackRace();
+  const { code, version } = race.room;
+  race.interleave(async () => {
+    await race.advance();
+    race.interleave(async () => {
+      await race.store.deleteRoom(race.room);
+      await race.store.createRoom({
+        code,
+        joinToken: "replacement-token",
+        createdAt: race.now(),
+      });
+      for (let i = 0; i <= version; i++) {
+        assert.ok((await race.store.updateRoom(code, i, {})).ok);
+      }
+    });
+  });
+  await assert.rejects(race.submit(userPause), { code: "room_not_found" });
+  assert.equal((await race.store.getRoom(code))?.playback, null);
+});
+
+test("playback conflict: a failed retry releases the original sequence", async () => {
+  const race = await playbackRace();
+  race.interleave(async () => {
+    await race.advance();
+    race.interleave(async () => {
+      throw new Error("retry failed");
+    });
+  });
+  await assert.rejects(race.submit(userPause), /retry failed/);
+  assert.equal((await race.submit(userPause)).ignored, false);
+});
+
+test("playback conflict: the sender left before the retry", async () => {
+  const race = await playbackRace();
+  race.interleave(async () => {
+    await race.advance();
+    await race.service.leaveRoomForSession(race.guest);
+  });
+  assert.equal((await race.submit(userPause)).ignored, true);
+  assert.equal(
+    (await race.store.getRoom(race.room.code))?.playback?.playState,
+    "playing",
   );
 });
 
