@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { until } from "../../../bench/spike/runtime.mjs";
 import { experiment, other, scope, video, type Lab } from "./lab.js";
 import { controls, drive, verifyControl } from "./control.js";
+import { verifyPausedScrub } from "./paused-scrub.js";
 import { stableWindow } from "./oracles.js";
 
 const events = {
@@ -27,7 +28,8 @@ export const duplex = (["owner", "member"] as const).map((side) => {
             Object.values(events).flat().includes(k.split(".").at(-1)!)))),
   );
   return experiment("duplex-" + side, keys, async (l) => {
-    await l.start();
+    const inspect = await l.start();
+    if (side === "owner") await verifyPausedScrub(l, inspect);
     for (const [name, button, playing, rate] of controls) {
       const page = l[other(side)].page;
       const index: number = await page.evaluate("audit.events.length");
