@@ -3,6 +3,7 @@ import type {
   PlaybackState,
   RoomState,
 } from "@bili-syncplay/protocol";
+import { isSocketWritable } from "./socket-manager";
 
 const HEARTBEAT_LOG_INTERVAL_MS = 10000;
 
@@ -24,6 +25,7 @@ type PendingOutgoingPlaybackUpdate = {
 
 export interface OutgoingMessageController {
   sendToServer(message: ClientMessage): void;
+  canReuseSocketForJoin(): boolean;
   consumeRoomState(roomState: RoomState): void;
   consumePlayback(playback: PlaybackState): void;
 }
@@ -31,6 +33,7 @@ export interface OutgoingMessageController {
 export function createOutgoingMessageController(args: {
   connectionState: {
     socket: WebSocket | null;
+    socketGeneration: number;
   };
   connect: () => Promise<void>;
   log: (message: string) => void;
@@ -38,6 +41,10 @@ export function createOutgoingMessageController(args: {
   normalizeUrl: (url: string | null | undefined) => string | null;
   now?: () => number;
 }): OutgoingMessageController {
+  // The server processes each socket serially. Only a completed explicit
+  // join is safe to retry in place. A create, share or sync request could
+  // still return a generic error; clock pings only receive pongs.
+  let otherTrafficGeneration: number | undefined;
   const nowOf = args.now ?? Date.now;
   let pendingOutgoingPlaybackUpdate: PendingOutgoingPlaybackUpdate | null =
     null;
@@ -167,6 +174,9 @@ export function createOutgoingMessageController(args: {
       args.log(`-> ${message.type}`);
     }
 
+    if (message.type !== "sync:ping" && message.type !== "room:join") {
+      otherTrafficGeneration = args.connectionState.socketGeneration;
+    }
     args.connectionState.socket.send(JSON.stringify(message));
   }
 
@@ -177,6 +187,9 @@ export function createOutgoingMessageController(args: {
 
   return {
     sendToServer,
+    canReuseSocketForJoin: () =>
+      isSocketWritable(args.connectionState.socket) &&
+      otherTrafficGeneration !== args.connectionState.socketGeneration,
     consumeRoomState,
     consumePlayback,
   };

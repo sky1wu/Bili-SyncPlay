@@ -55,7 +55,6 @@ export function createMessageController(args: {
   roomSessionController: {
     requestCreateRoom(): Promise<void>;
     requestJoinRoom(roomCode: string, joinToken: string): Promise<void>;
-    waitForJoinAttemptResult(timeoutMs?: number): Promise<unknown>;
     requestLeaveRoom(): Promise<void>;
   };
   shareController: {
@@ -143,11 +142,6 @@ export function createMessageController(args: {
           message.roomCode,
           message.joinToken,
         );
-        if (!args.connectionState.connected) {
-          sendResponse(args.popupStateController.popupState());
-          return;
-        }
-        await args.roomSessionController.waitForJoinAttemptResult();
         sendResponse(args.popupStateController.popupState());
         return;
       case "popup:leave-room":

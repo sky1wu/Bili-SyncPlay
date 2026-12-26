@@ -52,6 +52,7 @@ export function createSocketController(args: {
   buildConnectionCheckUrl: (serverUrl: string) => string | null;
   buildHealthcheckUrl: (serverUrl: string) => string | null;
   onOpen: () => void;
+  onSocketClosed: () => void;
   onAdminSessionReset: (reason: string) => void;
   formatAdminSessionResetReason: (reason: string) => string;
   getMonotonicNow?: () => number;
@@ -431,6 +432,7 @@ export function createSocketController(args: {
       if (args.roomSessionState.pendingSharedVideo === null) {
         args.clearPendingLocalShare("socket closed before share confirmation");
       }
+      args.onSocketClosed();
       scheduleReconnect();
       args.notifyAll();
     });

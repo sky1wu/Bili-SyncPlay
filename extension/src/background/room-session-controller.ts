@@ -20,10 +20,10 @@ import {
   createPendingShareToast as createRoomPendingShareToast,
   getPendingShareToastFor as getRoomPendingShareToastFor,
 } from "./room-manager";
-import { localizeServerError } from "../shared/i18n";
+import { localizeServerError, t } from "../shared/i18n";
 import { resolvePlaybackAnchorAtMs } from "./clock-sync";
 
-type JoinAttemptResult = "joined" | "failed" | "timeout";
+const JOIN_TIMEOUT_MS = 3000;
 type PendingMemberDelta = {
   type: "joined" | "left";
   roomCode: string;
@@ -37,7 +37,7 @@ const DEFAULT_BOOTSTRAP_ROOM_STATE_TIMEOUT_MS = 5_000;
 
 export interface RoomSessionController {
   sendJoinRequest(targetRoomCode: string, targetJoinToken: string): void;
-  waitForJoinAttemptResult(timeoutMs?: number): Promise<JoinAttemptResult>;
+  onSocketClosed(): void;
   handleServerMessage(message: ServerMessage): Promise<void>;
   clearCurrentRoomContext(
     reason: string,
@@ -61,6 +61,7 @@ export function createRoomSessionController(args: {
   sendToServer: (message: ClientMessage) => void;
   connect: () => Promise<void>;
   disconnectSocket: () => void;
+  canReuseSocketForJoin: () => boolean;
   resetReconnectState: () => void;
   resetRoomLifecycleTransientState: (
     action: RoomLifecycleAction,
@@ -97,8 +98,9 @@ export function createRoomSessionController(args: {
   getMonotonicNow?: () => number;
   bootstrapRoomStateTimeoutMs?: number;
 }): RoomSessionController {
-  let pendingJoinAttemptResolvers: Array<(result: JoinAttemptResult) => void> =
-    [];
+  let pendingJoin: (() => void) | null = null;
+  // A new room action invalidates any earlier persistence/probe continuation.
+  let roomAction = 0;
   let pendingMemberDeltas: PendingMemberDelta[] = [];
   let waitingForBootstrapRoomState = false;
   let bootstrapRoomStateGeneration = 0;
@@ -373,36 +375,34 @@ export function createRoomSessionController(args: {
     });
   }
 
-  function settlePendingJoinAttempt(result: JoinAttemptResult): void {
-    if (pendingJoinAttemptResolvers.length === 0) {
-      return;
-    }
-
-    const resolvers = pendingJoinAttemptResolvers;
-    pendingJoinAttemptResolvers = [];
-    for (const resolve of resolvers) {
-      resolve(result);
-    }
+  function finishJoin(): void {
+    args.roomSessionState.pendingJoinRoomCode = null;
+    args.roomSessionState.pendingJoinToken = null;
+    args.roomSessionState.pendingJoinRequestSent = false;
+    pendingJoin?.();
+    pendingJoin = null;
   }
 
-  function waitForJoinAttemptResult(
-    timeoutMs = 3000,
-  ): Promise<JoinAttemptResult> {
-    return new Promise((resolve) => {
-      const timer = globalThis.setTimeout(() => {
-        pendingJoinAttemptResolvers = pendingJoinAttemptResolvers.filter(
-          (candidate) => candidate !== finalize,
-        );
-        resolve("timeout");
-      }, timeoutMs);
+  function failJoin(error: string): void {
+    args.log(
+      "background",
+      `Join failed for room ${args.roomSessionState.pendingJoinRoomCode}`,
+    );
+    clearPendingMemberDeltas();
+    stopWaitingForBootstrapRoomState();
+    args.connectionState.lastError = error;
+    finishJoin();
+    args.notifyAll();
+  }
 
-      const finalize = (result: JoinAttemptResult) => {
-        globalThis.clearTimeout(timer);
-        resolve(result);
-      };
-
-      pendingJoinAttemptResolvers.push(finalize);
-    });
+  function onSocketClosed(): void {
+    // A stored room rejoins on the next socket. Only a popup join has a
+    // caller and no stored credentials with which to reconnect.
+    if (pendingJoin) {
+      failJoin(
+        args.connectionState.lastError ?? t("connectionServerUnreachable"),
+      );
+    }
   }
 
   async function handleServerMessage(message: ServerMessage): Promise<void> {
@@ -411,10 +411,10 @@ export function createRoomSessionController(args: {
     const receivedAtMs = monotonicNow();
     switch (message.type) {
       case "room:created":
+        if (pendingJoin) return;
         clearPendingMemberDeltas();
         startWaitingForBootstrapRoomState();
-        args.roomSessionState.pendingJoinRoomCode = null;
-        args.roomSessionState.pendingJoinToken = null;
+        finishJoin();
         args.roomSessionState.roomCode = message.payload.roomCode;
         args.roomSessionState.joinToken = message.payload.joinToken;
         args.roomSessionState.memberToken = message.payload.memberToken;
@@ -426,6 +426,13 @@ export function createRoomSessionController(args: {
         args.notifyAll();
         return;
       case "room:joined":
+        if (
+          message.payload.roomCode !==
+            (args.roomSessionState.pendingJoinRoomCode ??
+              args.roomSessionState.roomCode) ||
+          (pendingJoin && !args.roomSessionState.pendingJoinRequestSent)
+        )
+          return;
         clearPendingMemberDeltasExceptRoom(message.payload.roomCode);
         startWaitingForBootstrapRoomState();
         args.roomSessionState.roomCode = message.payload.roomCode;
@@ -434,11 +441,8 @@ export function createRoomSessionController(args: {
           args.roomSessionState.joinToken;
         args.roomSessionState.memberToken = message.payload.memberToken;
         args.roomSessionState.memberId = message.payload.memberId;
-        args.roomSessionState.pendingJoinRequestSent = false;
-        args.roomSessionState.pendingJoinRoomCode = null;
-        args.roomSessionState.pendingJoinToken = null;
         args.connectionState.lastError = null;
-        settlePendingJoinAttempt("joined");
+        finishJoin();
         syncProfileAfterRoomEstablished();
         await args.persistState();
         args.flushPendingShare();
@@ -446,6 +450,8 @@ export function createRoomSessionController(args: {
         return;
       case "room:playback-updated":
       case "room:state": {
+        // Only room:joined establishes the requested membership and token.
+        if (pendingJoin) return;
         const {
           playbackAgeMs,
           relayElapsedMs,
@@ -520,37 +526,28 @@ export function createRoomSessionController(args: {
           message.payload.member,
         );
         return;
-      case "error":
-        args.connectionState.lastError = localizeServerError(
+      case "error": {
+        args.logServerError(message.payload.code, message.payload.message);
+        // A manual join sends no member credentials. Errors requiring a
+        // membership, or arriving before the send, cannot reject it.
+        if (
+          pendingJoin &&
+          (!args.roomSessionState.pendingJoinRequestSent ||
+            message.payload.code === "not_in_room" ||
+            message.payload.code === "member_token_invalid")
+        )
+          return;
+        const error = localizeServerError(
           message.payload.code,
           message.payload.message,
         );
-        if (
-          args.roomSessionState.pendingJoinRoomCode &&
-          (message.payload.code === "room_not_found" ||
-            message.payload.code === "join_token_invalid" ||
-            message.payload.code === "invalid_message" ||
-            message.payload.code === "unsupported_protocol_version")
-        ) {
-          args.log(
-            "background",
-            `Join failed for room ${args.roomSessionState.pendingJoinRoomCode}`,
-          );
-          stopWaitingForBootstrapRoomState();
-          settlePendingJoinAttempt("failed");
-          args.roomSessionState.pendingJoinRequestSent = false;
-          args.roomSessionState.pendingJoinRoomCode = null;
-          args.roomSessionState.pendingJoinToken = null;
-          args.roomSessionState.roomCode = null;
-          args.roomSessionState.joinToken = null;
-          args.roomSessionState.memberToken = null;
-          args.roomSessionState.memberId = null;
-          args.roomSessionState.roomState = null;
-          await args.persistState();
+        if (pendingJoin) {
+          failJoin(error);
+          return;
         }
+        args.connectionState.lastError = error;
         if (
           args.roomSessionState.roomCode &&
-          !args.roomSessionState.pendingJoinRoomCode &&
           (message.payload.code === "room_not_found" ||
             message.payload.code === "join_token_invalid" ||
             message.payload.code === "unsupported_protocol_version")
@@ -559,16 +556,15 @@ export function createRoomSessionController(args: {
             `server rejected stored room context: ${message.payload.code}`,
             args.connectionState.lastError,
           );
-          args.logServerError(message.payload.code, message.payload.message);
           return;
         }
         if (message.payload.code === "member_token_invalid") {
           args.roomSessionState.memberToken = null;
           await args.persistState();
         }
-        args.logServerError(message.payload.code, message.payload.message);
         args.notifyAll();
         return;
+      }
       case "sync:pong":
         return;
     }
@@ -788,48 +784,44 @@ export function createRoomSessionController(args: {
     return result.shareToast;
   }
 
-  async function clearCurrentRoomContext(
+  function beginRoomAction(
+    action: RoomLifecycleAction,
     reason: string,
-    errorMessage: string | null = null,
-  ): Promise<void> {
+  ): number {
+    ++roomAction;
+    finishJoin();
     clearPendingMemberDeltas();
     stopWaitingForBootstrapRoomState();
-    args.log("background", `Clearing current room context (${reason})`);
     args.roomSessionState.roomCode = null;
     args.roomSessionState.joinToken = null;
     args.roomSessionState.memberToken = null;
     args.roomSessionState.memberId = null;
     args.roomSessionState.roomState = null;
     args.roomSessionState.pendingCreateRoom = false;
-    args.roomSessionState.pendingJoinRoomCode = null;
-    args.roomSessionState.pendingJoinToken = null;
-    args.roomSessionState.pendingJoinRequestSent = false;
     args.shareState.lastOpenedSharedUrl = null;
-    args.connectionState.lastError = errorMessage;
     args.resetReconnectState();
-    args.resetRoomLifecycleTransientState("leave-room", reason);
+    args.resetRoomLifecycleTransientState(action, reason);
+    return roomAction;
+  }
+
+  async function clearCurrentRoomContext(
+    reason: string,
+    errorMessage: string | null = null,
+  ): Promise<void> {
+    args.log("background", `Clearing current room context (${reason})`);
+    args.connectionState.lastError = errorMessage;
+    beginRoomAction("leave-room", reason);
     await args.persistState();
     args.notifyAll();
   }
 
   async function requestCreateRoom(): Promise<void> {
-    args.resetReconnectState();
-    clearPendingMemberDeltas();
-    stopWaitingForBootstrapRoomState();
-    args.roomSessionState.roomCode = null;
-    args.roomSessionState.joinToken = null;
-    args.roomSessionState.memberToken = null;
-    args.roomSessionState.memberId = null;
-    args.roomSessionState.roomState = null;
-    args.roomSessionState.pendingJoinRoomCode = null;
-    args.roomSessionState.pendingJoinToken = null;
-    args.resetRoomLifecycleTransientState(
-      "create-room",
-      "create room requested",
-    );
-    args.shareState.lastOpenedSharedUrl = null;
+    if (pendingJoin) args.disconnectSocket();
+    const action = beginRoomAction("create-room", "create room requested");
     await args.persistState();
+    if (action !== roomAction) return;
     await args.connect();
+    if (action !== roomAction) return;
     if (args.connectionState.connected) {
       args.roomSessionState.pendingCreateRoom = false;
       args.sendToServer({
@@ -844,47 +836,65 @@ export function createRoomSessionController(args: {
     args.roomSessionState.pendingCreateRoom = true;
   }
 
-  async function requestJoinRoom(
-    roomCode: string,
-    joinToken: string,
-  ): Promise<void> {
-    args.resetReconnectState();
-    clearPendingMemberDeltas();
-    stopWaitingForBootstrapRoomState();
-    args.roomSessionState.pendingCreateRoom = false;
+  function requestJoinRoom(roomCode: string, joinToken: string): Promise<void> {
+    // Retire an unresolved join or a previous membership before exposing
+    // new credentials. The socket controller drops superseded replies.
+    if (pendingJoin || args.roomSessionState.roomCode) {
+      args.disconnectSocket();
+    }
+    const action = beginRoomAction("join-room", "join room requested");
     args.roomSessionState.pendingJoinRoomCode = roomCode.trim().toUpperCase();
     args.roomSessionState.pendingJoinToken = joinToken.trim();
-    args.roomSessionState.pendingJoinRequestSent = false;
+    args.connectionState.lastError = null;
     args.log(
       "background",
       `Popup requested join for ${args.roomSessionState.pendingJoinRoomCode}`,
     );
-    args.roomSessionState.roomCode = null;
-    args.roomSessionState.joinToken = null;
-    args.roomSessionState.memberToken = null;
-    args.roomSessionState.memberId = null;
-    args.roomSessionState.roomState = null;
-    args.resetRoomLifecycleTransientState("join-room", "join room requested");
-    args.shareState.lastOpenedSharedUrl = null;
-    args.connectionState.lastError = null;
+    return new Promise<void>((resolve) => {
+      const timer = globalThis.setTimeout(() => {
+        args.disconnectSocket();
+        failJoin(t("joinTimeout"));
+      }, JOIN_TIMEOUT_MS);
+      pendingJoin = () => {
+        globalThis.clearTimeout(timer);
+        resolve();
+      };
+      void connectForJoin(action).catch(() => {
+        if (action !== roomAction || !pendingJoin) return;
+        args.disconnectSocket();
+        failJoin(t("connectionServerUnreachable"));
+      });
+    });
+  }
+
+  async function connectForJoin(action: number): Promise<void> {
     await args.persistState();
-    await args.connect();
-    if (
-      args.connectionState.connected &&
-      args.roomSessionState.pendingJoinRoomCode &&
-      args.roomSessionState.pendingJoinToken &&
-      !args.roomSessionState.pendingJoinRequestSent
-    ) {
-      sendJoinRequest(
-        args.roomSessionState.pendingJoinRoomCode,
-        args.roomSessionState.pendingJoinToken,
-      );
+    if (action !== roomAction || !pendingJoin) return;
+    // Generic errors have no request id. Check for competing writes AFTER
+    // persistence and send synchronously on a clean live socket. A rejected
+    // join leaves that socket reusable, preserving its per-session limits.
+    if (args.roomSessionState.pendingJoinRequestSent) return;
+    if (args.connectionState.connected && !args.canReuseSocketForJoin()) {
+      args.disconnectSocket();
+    }
+    if (!args.connectionState.connected) {
+      await args.connect();
+      if (action !== roomAction || !pendingJoin) return;
+    }
+    if (!args.connectionState.connected) {
+      // A successful probe can still be waiting for the socket's open event.
+      if (args.connectionState.lastError)
+        failJoin(args.connectionState.lastError);
+      return;
+    }
+    const { pendingJoinRoomCode, pendingJoinToken, pendingJoinRequestSent } =
+      args.roomSessionState;
+    if (pendingJoinRoomCode && pendingJoinToken && !pendingJoinRequestSent) {
+      sendJoinRequest(pendingJoinRoomCode, pendingJoinToken);
     }
   }
 
   async function requestLeaveRoom(): Promise<void> {
-    clearPendingMemberDeltas();
-    stopWaitingForBootstrapRoomState();
     args.log(
       "background",
       `Popup requested leave for ${args.roomSessionState.roomCode ?? "none"}`,
@@ -897,17 +907,7 @@ export function createRoomSessionController(args: {
           : undefined,
       });
     }
-    args.roomSessionState.roomCode = null;
-    args.roomSessionState.joinToken = null;
-    args.roomSessionState.memberToken = null;
-    args.roomSessionState.memberId = null;
-    args.roomSessionState.roomState = null;
-    args.roomSessionState.pendingJoinRoomCode = null;
-    args.roomSessionState.pendingJoinToken = null;
-    args.roomSessionState.pendingJoinRequestSent = false;
-    args.resetRoomLifecycleTransientState("leave-room", "leave room requested");
-    args.shareState.lastOpenedSharedUrl = null;
-    args.roomSessionState.pendingCreateRoom = false;
+    beginRoomAction("leave-room", "leave room requested");
     args.disconnectSocket();
     await args.persistState();
     args.notifyAll();
@@ -915,7 +915,7 @@ export function createRoomSessionController(args: {
 
   return {
     sendJoinRequest,
-    waitForJoinAttemptResult,
+    onSocketClosed,
     handleServerMessage,
     clearCurrentRoomContext,
     requestCreateRoom,
