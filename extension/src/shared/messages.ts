@@ -33,6 +33,7 @@ export interface ActiveVideoResponsePayload {
 }
 
 export type ContentToBackgroundMessage =
+  | { type: "content:next-playback-seq" }
   | { type: "content:playback-update"; payload: PlaybackState }
   | { type: "content:report-user"; payload: { displayName: string } }
   | { type: "content:get-room-state" }

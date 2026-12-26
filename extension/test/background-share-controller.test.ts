@@ -37,7 +37,9 @@ function createControllerHarness() {
   }> = [];
   let notifyAllCalls = 0;
 
+  let seq = 100;
   const controller = createShareController({
+    nextSeq: () => ++seq,
     connectionState: runtimeState.connection,
     roomSessionState: runtimeState.room,
     shareState: runtimeState.share,
@@ -68,7 +70,8 @@ function createControllerHarness() {
   };
 }
 
-test("background share controller forwards a share without playback when content omits stale snapshot", async () => {
+test("background share controller uses the paused default when content omits a stale snapshot", async () => {
+  const clock = installClockStubs({ wall: 123, monotonic: 1 });
   const selfHarness = installFakeSelfTimers();
   const harness = createControllerHarness();
   harness.runtimeState.connection.connected = true;
@@ -101,6 +104,16 @@ test("background share controller forwards a share without playback when content
         type: "video:share",
         payload: {
           memberToken: "member-token-1",
+          playback: {
+            url: "https://www.bilibili.com/video/BV199W9zEEcH",
+            currentTime: 0,
+            playState: "paused",
+            playbackRate: 1,
+            actorId: "member-1",
+            seq: 101,
+            serverTime: 0,
+            updatedAt: 123,
+          },
           video: {
             videoId: "BV199W9zEEcH",
             url: "https://www.bilibili.com/video/BV199W9zEEcH",
@@ -111,6 +124,7 @@ test("background share controller forwards a share without playback when content
     ]);
     assert.equal(harness.notifyAllCalls, 0);
   } finally {
+    clock.restore();
     selfHarness.restore();
   }
 });
@@ -244,6 +258,7 @@ test("background share controller keeps the member token for a second share duri
 });
 
 test("background share controller sends only the latest queued share once rejoined", async () => {
+  const clock = installClockStubs({ wall: 123, monotonic: 1 });
   const selfHarness = installFakeSelfTimers();
   const harness = createControllerHarness();
   // The replacement socket opened (connected + writable) but `room:joined` has
@@ -282,6 +297,16 @@ test("background share controller sends only the latest queued share once rejoin
         type: "video:share",
         payload: {
           memberToken: "member-token-1",
+          playback: {
+            url: "https://www.bilibili.com/video/BV199W9zEEcH",
+            currentTime: 0,
+            playState: "paused",
+            playbackRate: 1,
+            actorId: "member-1",
+            seq: 101,
+            serverTime: 0,
+            updatedAt: 123,
+          },
           video: {
             videoId: "BV199W9zEEcH",
             url: "https://www.bilibili.com/video/BV199W9zEEcH",
@@ -292,6 +317,7 @@ test("background share controller sends only the latest queued share once rejoin
     ]);
     assert.equal(harness.runtimeState.room.pendingSharedVideo, null);
   } finally {
+    clock.restore();
     selfHarness.restore();
   }
 });
@@ -416,6 +442,56 @@ const PENDING_SHARE_VIDEO = {
   playback: null,
 };
 
+test("fresh shares of X, X, Y, X get distinct sequences, including without a player", async (t) => {
+  const timers = installFakeSelfTimers();
+  t.after(timers.restore);
+  const { controller, runtimeState, sendToServerCalls } =
+    createControllerHarness();
+  runtimeState.connection.connected = true;
+  const room = runtimeState.room;
+  room.roomCode = "ROOM01";
+  room.memberId = "member-1";
+  room.memberToken = "member-token-1";
+  const x = PENDING_SHARE_VIDEO.video;
+  const y = { ...x, url: x.url + "?p=2" };
+  for (const [index, video] of [x, x, y, x, x].entries()) {
+    const playback =
+      index === 4
+        ? null
+        : {
+            url: video.url,
+            currentTime: 12,
+            playState: "paused" as const,
+            playbackRate: 1,
+            updatedAt: 123,
+            serverTime: 0,
+            actorId: "member-1",
+            seq: 1,
+          };
+    runtimeState.connection.socketGeneration++;
+    room.awaitingFreshRoomState = true;
+    room.pendingSharedVideo = y;
+    await controller.queueOrSendSharedVideo(
+      { video, playback },
+      (index % 2) + 1,
+    );
+    const queued = room.pendingSharedPlayback;
+    assert.equal(queued?.seq, 101 + index);
+    assert.equal(sendToServerCalls.length, index);
+    controller.onRoomEstablished(7);
+    assert.equal(room.pendingSharedPlayback, null);
+    assert.equal(sendToServerCalls.length, index + 1);
+    assert.deepEqual(sendToServerCalls.at(-1), {
+      type: "video:share",
+      payload: {
+        memberToken: room.memberToken,
+        video,
+        playback: queued,
+      },
+    });
+  }
+});
+
 test("background share controller expires a pending local share across a backward wall-clock step", async () => {
   // No clock is injected into the controller: this asserts which source its
   // DEFAULT reads, which an injected one would hide.
@@ -530,6 +606,10 @@ test("only the latest manual write can confirm, even for the same URL without pl
     outcome: "unconfirmed",
   });
   const secondId = h.requestId(1);
+  assert.partialDeepStrictEqual(h.sendToServerCalls, [
+    { payload: { playback: { seq: 101 } } },
+    { payload: { playback: { seq: 102 } } },
+  ]);
   assert.notEqual(firstId, secondId);
   h.controller.confirmShareSnapshot();
   h.reply(firstId);
@@ -604,7 +684,10 @@ test("only a flushed request on the rejoined socket can resolve an offline share
   room.memberToken = "new-member-token";
   h.controller.onRoomEstablished(8);
   assert.partialDeepStrictEqual(h.sendToServerCalls, [
-    { type: "video:share", payload: { memberToken: "new-member-token" } },
+    {
+      type: "video:share",
+      payload: { memberToken: "new-member-token", playback: { seq: 102 } },
+    },
   ]);
   assert.equal(room.pendingSharedVideo, null);
   assert.equal(
@@ -677,11 +760,16 @@ test("a legacy rejoin releases the button on send, without a receipt or a succes
   h.runtimeState.connection.socketGeneration++;
   h.controller.onRoomEstablished(7);
   assert.deepEqual(await queued, { ok: true, outcome: "sent" });
-  assert.deepEqual(h.sendToServerCalls, [
+  assert.equal(h.sendToServerCalls.length, 1);
+  const frame = h.sendToServerCalls[0];
+  assert.equal(frame.type, "video:share");
+  assert.equal("shareRequestId" in frame.payload, false);
+  assert.partialDeepStrictEqual(h.sendToServerCalls, [
     {
       type: "video:share",
       payload: {
         memberToken: "member-token-1",
+        playback: { seq: 101, playState: "paused", currentTime: 0 },
         video: PENDING_SHARE_VIDEO.video,
       },
     },

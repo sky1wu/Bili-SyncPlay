@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import {
   PROTOCOL_VERSION,
   type RoomState,
@@ -12,6 +13,8 @@ import { setLocaleForTests } from "../src/shared/i18n";
 
 function createControllerHarness(options?: {
   bootstrapRoomStateTimeoutMs?: number;
+  onConnect?: () => void;
+  canReuseSocketForJoin?: () => boolean;
   persistState?: (callCount: number) => Promise<void> | void;
   getMonotonicNow?: () => number;
   getActivePendingLocalShareUrl?: () => string | null;
@@ -61,9 +64,12 @@ function createControllerHarness(options?: {
     connect: async () => {
       connectCalls += 1;
       runtimeState.connection.connected = true;
+      options?.onConnect?.();
     },
+    canReuseSocketForJoin: options?.canReuseSocketForJoin ?? (() => true),
     disconnectSocket: () => {
       disconnectCalls += 1;
+      runtimeState.connection.connected = false;
     },
     resetReconnectState: () => {
       resetReconnectCalls += 1;
@@ -149,6 +155,197 @@ function createControllerHarness(options?: {
   };
 }
 
+for (const code of [
+  "room_full",
+  "rate_limited",
+  "internal_error",
+  "invalid_message",
+  "unsupported_protocol_version",
+  "room_not_found",
+  "join_token_invalid",
+] as const) {
+  test(`explicit join rejected with ${code} releases the popup and allows a real retry`, async () => {
+    const h = createControllerHarness();
+    const { room, connection } = h.runtimeState;
+    const first = h.controller.requestJoinRoom("ROOM01", "bad");
+    await nextTurn();
+    assert.equal(room.pendingJoinRequestSent, true);
+    await h.controller.handleServerMessage({
+      type: "error",
+      payload: { code, message: "Join rejected" },
+    });
+    await first;
+    assert.equal(room.pendingJoinRoomCode, null);
+    assert.equal(room.pendingJoinToken, null);
+    assert.equal(room.pendingJoinRequestSent, false);
+    assert.equal(room.awaitingFreshRoomState, false);
+    assert.equal(room.roomCode, null);
+    assert.ok(connection.lastError);
+    assert.equal(h.disconnectCalls, 0);
+
+    const retry = h.controller.requestJoinRoom("ROOM02", "good");
+    await nextTurn();
+    assert.equal(h.sendToServerCalls.length, 2);
+    await h.controller.handleServerMessage({
+      type: "room:joined",
+      payload: { roomCode: "ROOM02", memberId: "member", memberToken: "token" },
+    });
+    await retry;
+    assert.equal(room.roomCode, "ROOM02");
+    assert.equal(room.joinToken, "good");
+    assert.equal(room.pendingJoinRoomCode, null);
+    assert.equal(connection.lastError, null);
+  });
+}
+
+test("a timed out join retires its transport before retry even without a popup waiter", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const h = createControllerHarness();
+  const join = h.controller.requestJoinRoom("ROOM01", "old");
+  await nextTurn();
+  t.mock.timers.tick(3000);
+  await join;
+  assert.equal(h.runtimeState.room.pendingJoinRoomCode, null);
+  assert.equal(h.runtimeState.room.pendingJoinRequestSent, false);
+  assert.equal(h.disconnectCalls, 1);
+  assert.ok(h.runtimeState.connection.lastError);
+  await h.controller.requestCreateRoom();
+  assert.equal(h.sendToServerCalls.length, 2);
+});
+
+test("another request during persistence forces a clean socket before sending the join", async () => {
+  let clean = true;
+  const h = createControllerHarness({
+    canReuseSocketForJoin: () => clean,
+    persistState: () => {
+      clean = false;
+    },
+  });
+  h.runtimeState.connection.connected = true;
+  const join = h.controller.requestJoinRoom("ROOM01", "token");
+  await nextTurn();
+  assert.equal(h.disconnectCalls, 1);
+  assert.equal(h.sendToServerCalls.length, 1);
+  await h.controller.requestLeaveRoom();
+  await join;
+});
+
+test("a reply during socket open settles the same join even before connect returns", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const h = createControllerHarness({
+    onConnect: () => {
+      h.controller.sendJoinRequest("ROOM01", "token");
+      void h.controller.handleServerMessage({
+        type: "error",
+        payload: { code: "room_full", message: "full" },
+      });
+    },
+  });
+  await h.controller.requestJoinRoom("ROOM01", "token");
+  assert.equal(h.runtimeState.room.pendingJoinRoomCode, null);
+  assert.equal(h.sendToServerCalls.length, 1);
+  const error = h.runtimeState.connection.lastError;
+  assert.ok(error);
+  t.mock.timers.tick(3000);
+  assert.equal(h.runtimeState.connection.lastError, error);
+  assert.equal(h.disconnectCalls, 0);
+});
+
+test("only replies to a sent join can settle it, and losing the socket releases it", async () => {
+  const h = createControllerHarness();
+  const { room, connection } = h.runtimeState;
+  const join = h.controller.requestJoinRoom("ROOM01", "token");
+  await h.controller.handleServerMessage({
+    type: "error",
+    payload: { code: "rate_limited", message: "previous operation" },
+  });
+  await nextTurn();
+  assert.equal(room.pendingJoinRequestSent, true);
+  await h.controller.handleServerMessage({
+    type: "error",
+    payload: {
+      code: "rate_limited",
+      message: "previous share",
+      shareRequestId: 1,
+    },
+  });
+  for (const code of ["member_token_invalid", "not_in_room"] as const) {
+    await h.controller.handleServerMessage({
+      type: "error",
+      payload: { code, message: "not a join" },
+    });
+  }
+  await h.controller.handleServerMessage({
+    type: "room:joined",
+    payload: { roomCode: "OLD", memberId: "old", memberToken: "old" },
+  });
+  assert.equal(room.pendingJoinRoomCode, "ROOM01");
+  assert.equal(room.roomCode, null);
+  assert.equal(connection.lastError, null);
+  connection.connected = false;
+  connection.lastError = "disconnected";
+  h.controller.onSocketClosed();
+  await join;
+  assert.equal(room.pendingJoinRoomCode, null);
+  assert.equal(connection.lastError, "disconnected");
+});
+
+test("a timed out preflight cannot resume into a later join to the same room", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const h = createControllerHarness({
+    persistState: (n) => (n === 1 ? blocked : undefined),
+  });
+  const first = h.controller.requestJoinRoom("ROOM01", "old");
+  t.mock.timers.tick(3000);
+  await first;
+  const retry = h.controller.requestJoinRoom("ROOM01", "new");
+  release();
+  await nextTurn();
+  assert.equal(h.connectCalls, 1);
+  assert.equal(h.sendToServerCalls.length, 1);
+  assert.equal(h.runtimeState.room.pendingJoinToken, "new");
+  await h.controller.handleServerMessage({
+    type: "room:joined",
+    payload: { roomCode: "ROOM01", memberId: "member", memberToken: "token" },
+  });
+  await retry;
+  t.mock.timers.tick(3000);
+  assert.equal(h.runtimeState.room.joinToken, "new");
+  assert.equal(h.runtimeState.connection.lastError, null);
+});
+
+test("a stored rejoin keeps its membership across generic errors and socket loss", async () => {
+  const h = createControllerHarness();
+  const { room } = h.runtimeState;
+  room.roomCode = "ROOM01";
+  room.joinToken = "join";
+  room.memberToken = "member";
+  room.memberId = "id";
+  h.controller.sendJoinRequest(room.roomCode, room.joinToken);
+  for (const code of ["rate_limited", "internal_error", "room_full"] as const) {
+    await h.controller.handleServerMessage({
+      type: "error",
+      payload: { code, message: "retry" },
+    });
+  }
+  h.controller.onSocketClosed();
+  assert.equal(room.memberToken, "member");
+  assert.equal(room.memberId, "id");
+  assert.equal(room.joinToken, "join");
+  assert.equal(room.roomCode, "ROOM01");
+  h.controller.sendJoinRequest(room.roomCode, room.joinToken);
+  await h.controller.handleServerMessage({
+    type: "room:joined",
+    payload: { roomCode: "ROOM01", memberId: "id", memberToken: "renewed" },
+  });
+  assert.equal(room.memberToken, "renewed");
+  assert.equal(h.runtimeState.connection.lastError, null);
+});
+
 test("room session controller sends create request with protocolVersion", async () => {
   const harness = createControllerHarness();
   harness.runtimeState.room.displayName = "Bob";
@@ -165,28 +362,6 @@ test("room session controller sends create request with protocolVersion", async 
       protocolVersion: PROTOCOL_VERSION,
     },
   });
-});
-
-test("room session controller clears pending join on unsupported_protocol_version error", async () => {
-  const harness = createControllerHarness();
-  harness.runtimeState.room.pendingJoinRoomCode = "ROOM-PV";
-  harness.runtimeState.room.pendingJoinToken = "join-token-pv";
-  harness.runtimeState.room.pendingJoinRequestSent = true;
-
-  const resultPromise = harness.controller.waitForJoinAttemptResult(50);
-  await harness.controller.handleServerMessage({
-    type: "error",
-    payload: {
-      code: "unsupported_protocol_version",
-      message: "Your extension version is too old.",
-    },
-  } satisfies ServerMessage);
-
-  assert.equal(await resultPromise, "failed");
-  assert.equal(harness.runtimeState.room.pendingJoinRoomCode, null);
-  assert.equal(harness.runtimeState.room.pendingJoinToken, null);
-  assert.equal(harness.runtimeState.room.pendingJoinRequestSent, false);
-  assert.equal(harness.runtimeState.room.roomCode, null);
 });
 
 test("room session controller clears stored room on unsupported_protocol_version error", async () => {
@@ -225,7 +400,8 @@ test("room session controller sends join request after connect and normalizes pe
   harness.runtimeState.room.displayName = "Alice";
   harness.runtimeState.room.memberToken = "member-token-1";
 
-  await harness.controller.requestJoinRoom(" room01 ", " token-1 ");
+  const result = harness.controller.requestJoinRoom(" room01 ", " token-1 ");
+  await nextTurn();
 
   assert.equal(harness.connectCalls, 1);
   assert.equal(harness.runtimeState.room.pendingJoinRoomCode, "ROOM01");
@@ -245,39 +421,8 @@ test("room session controller sends join request after connect and normalizes pe
   assert.deepEqual(harness.roomLifecycleResets, [
     { action: "join-room", reason: "join room requested" },
   ]);
-});
-
-test("room session controller resolves failed join attempts and clears stale room context on server error", async () => {
-  const harness = createControllerHarness();
-  harness.runtimeState.room.pendingJoinRoomCode = "ROOM02";
-  harness.runtimeState.room.pendingJoinToken = "join-token-2";
-  harness.runtimeState.room.pendingJoinRequestSent = true;
-  harness.runtimeState.room.roomCode = "ROOM02";
-  harness.runtimeState.room.joinToken = "join-token-2";
-  harness.runtimeState.room.memberToken = "member-token-2";
-  harness.runtimeState.room.memberId = "member-2";
-
-  const resultPromise = harness.controller.waitForJoinAttemptResult(50);
-  await harness.controller.handleServerMessage({
-    type: "error",
-    payload: {
-      code: "room_not_found",
-      message: "The room was not found.",
-    },
-  } satisfies ServerMessage);
-
-  assert.equal(await resultPromise, "failed");
-  assert.equal(harness.runtimeState.room.pendingJoinRoomCode, null);
-  assert.equal(harness.runtimeState.room.pendingJoinToken, null);
-  assert.equal(harness.runtimeState.room.pendingJoinRequestSent, false);
-  assert.equal(harness.runtimeState.room.roomCode, null);
-  assert.equal(harness.runtimeState.room.memberToken, null);
-  assert.equal(
-    harness.runtimeState.connection.lastError,
-    "The room was not found.",
-  );
-  assert.equal(harness.persistReasons.length, 1);
-  assert.equal(harness.notifyAllCalls, 1);
+  await harness.controller.requestLeaveRoom();
+  await result;
 });
 
 test("room session controller confirms pending local share and notifies content on matching room state", async () => {
@@ -757,6 +902,7 @@ test("room session controller syncs display name after room join completes", asy
   const harness = createControllerHarness();
   harness.runtimeState.connection.connected = true;
   harness.runtimeState.room.displayName = "Alice";
+  harness.runtimeState.room.pendingJoinRoomCode = "ROOM05";
   harness.runtimeState.room.pendingJoinToken = "join-token-5";
 
   await harness.controller.handleServerMessage({

@@ -139,7 +139,6 @@ test("share controller reports a paused video as paused once its buffer-pause wi
     // 1.7s after the pause: past the window, so this is a real pause.
     getMonotonicNow: () => 9_700,
     festivalSnapshotTtlMs: 1_200,
-    nextSeq: () => 7,
     getFestivalSnapshot: () => null,
     refreshFestivalBridge: async () => null,
     debugLog: () => {},
@@ -183,7 +182,6 @@ test("share controller still reports buffering inside the buffer-pause window", 
     // 0.5s after the pause: still inside the window.
     getMonotonicNow: () => 8_500,
     festivalSnapshotTtlMs: 1_200,
-    nextSeq: () => 7,
     getFestivalSnapshot: () => null,
     refreshFestivalBridge: async () => null,
     debugLog: () => {},
@@ -224,7 +222,6 @@ test("share controller keeps playback snapshot while switching to another shared
     bufferPauseUpgradeMs: 1_500,
     getMonotonicNow: () => 10_000,
     festivalSnapshotTtlMs: 1_200,
-    nextSeq: () => 7,
     getFestivalSnapshot: () => null,
     refreshFestivalBridge: async () => null,
     debugLog: (message) => {
@@ -271,7 +268,6 @@ test("share controller resolves bangumi season pages through page snapshot", asy
     bufferPauseUpgradeMs: 1_500,
     getMonotonicNow: () => 10_000,
     festivalSnapshotTtlMs: 1_200,
-    nextSeq: () => 3,
     getFestivalSnapshot: () => null,
     refreshFestivalBridge: async () => ({
       videoId: "ep508404",
@@ -317,7 +313,6 @@ test("share controller does not reuse cached bangumi snapshot synchronously", ()
     bufferPauseUpgradeMs: 1_500,
     getMonotonicNow: () => 10_000,
     festivalSnapshotTtlMs: 1_200,
-    nextSeq: () => 4,
     getFestivalSnapshot: () => ({
       videoId: "ep-old",
       url: "https://www.bilibili.com/bangumi/play/ep-old",
@@ -363,7 +358,6 @@ test("share controller reuses matching cached bangumi snapshot for current page 
     bufferPauseUpgradeMs: 1_500,
     getMonotonicNow: () => 10_000,
     festivalSnapshotTtlMs: 1_200,
-    nextSeq: () => 5,
     getFestivalSnapshot: () => ({
       videoId: "ep508404",
       url: "https://www.bilibili.com/bangumi/play/ep508404",
@@ -413,7 +407,6 @@ test("share controller reuses cached bangumi snapshot by active episode id witho
     bufferPauseUpgradeMs: 1_500,
     getMonotonicNow: () => 10_000,
     festivalSnapshotTtlMs: 1_200,
-    nextSeq: () => 6,
     getFestivalSnapshot: () => ({
       videoId: "ep508404",
       url: "https://www.bilibili.com/bangumi/play/ep508404",
@@ -462,7 +455,6 @@ test("share controller reuses cached bangumi snapshot by active cid without titl
     bufferPauseUpgradeMs: 1_500,
     getMonotonicNow: () => 10_000,
     festivalSnapshotTtlMs: 1_200,
-    nextSeq: () => 7,
     getFestivalSnapshot: () => ({
       videoId: "BV1abc:987654",
       url: "https://www.bilibili.com/video/BV1abc?cid=987654",
@@ -511,7 +503,6 @@ test("share controller rejects same-title cached bangumi snapshot from another p
     bufferPauseUpgradeMs: 1_500,
     getMonotonicNow: () => 10_000,
     festivalSnapshotTtlMs: 1_200,
-    nextSeq: () => 6,
     getFestivalSnapshot: () => ({
       videoId: "ep-old",
       url: "https://www.bilibili.com/bangumi/play/ep-old",
@@ -558,7 +549,6 @@ test("share controller rejects cached bangumi snapshot on festival page", () => 
     bufferPauseUpgradeMs: 1_500,
     getMonotonicNow: () => 10_000,
     festivalSnapshotTtlMs: 1_200,
-    nextSeq: () => 8,
     getFestivalSnapshot: () => ({
       videoId: "ep508404",
       url: "https://www.bilibili.com/bangumi/play/ep508404",
@@ -603,7 +593,6 @@ test("share controller reuses cached festival snapshot across trailing slash pat
     bufferPauseUpgradeMs: 1_500,
     getMonotonicNow: () => 10_000,
     festivalSnapshotTtlMs: 1_200,
-    nextSeq: () => 9,
     getFestivalSnapshot: () => ({
       videoId: "BVfestival:123",
       url: "https://www.bilibili.com/festival/demo?bvid=BVfestival&cid=123",
@@ -665,7 +654,6 @@ test("share controller reports the room's base rate while a catch-up is running"
     bufferPauseUpgradeMs: 1_500,
     getMonotonicNow: () => 10_000,
     festivalSnapshotTtlMs: 1_200,
-    nextSeq: () => 7,
     getFestivalSnapshot: () => null,
     refreshFestivalBridge: async () => null,
     debugLog: () => {},
@@ -710,7 +698,6 @@ test("share controller falls back to the element rate with no catch-up running",
     bufferPauseUpgradeMs: 1_500,
     getMonotonicNow: () => 10_000,
     festivalSnapshotTtlMs: 1_200,
-    nextSeq: () => 7,
     getFestivalSnapshot: () => null,
     refreshFestivalBridge: async () => null,
     debugLog: () => {},
@@ -760,7 +747,6 @@ test("stops falling back to the frozen festival address bar once a snapshot has 
     bufferPauseUpgradeMs: 1_500,
     getMonotonicNow: () => 10_000,
     festivalSnapshotTtlMs: 1_200,
-    nextSeq: () => 1,
     getFestivalSnapshot: () => snapshot,
     refreshFestivalBridge: async () => null,
     debugLog: () => {},
@@ -797,7 +783,6 @@ test("still resolves the festival address bar before any snapshot has resolved",
     bufferPauseUpgradeMs: 1_500,
     getMonotonicNow: () => 10_000,
     festivalSnapshotTtlMs: 1_200,
-    nextSeq: () => 1,
     getFestivalSnapshot: () => null,
     refreshFestivalBridge: async () => null,
     debugLog: () => {},
@@ -844,7 +829,6 @@ test("uses the festival address bar again after leaving and returning to the pag
     bufferPauseUpgradeMs: 1_500,
     getMonotonicNow: () => 10_000,
     festivalSnapshotTtlMs: 1_200,
-    nextSeq: () => 1,
     getFestivalSnapshot: () => snapshot,
     refreshFestivalBridge: async () => null,
     debugLog: () => {},
@@ -910,7 +894,6 @@ test("uses a new festival share URL before that page visit resolves a snapshot",
     bufferPauseUpgradeMs: 1_500,
     getMonotonicNow: () => 10_000,
     festivalSnapshotTtlMs: 1_200,
-    nextSeq: () => 1,
     getFestivalSnapshot: () => snapshot,
     refreshFestivalBridge: async () => null,
     debugLog: () => {},
@@ -964,7 +947,6 @@ test("discards a festival snapshot refresh that resolves after the page visit ch
     bufferPauseUpgradeMs: 1_500,
     getMonotonicNow: () => 10_000,
     festivalSnapshotTtlMs: 1_200,
-    nextSeq: () => 1,
     getFestivalSnapshot: () => null,
     refreshFestivalBridge: async () => bridgeResult,
     debugLog: () => {},
@@ -1048,7 +1030,6 @@ function makeEpisodePageController(overrides: {
     bufferPauseUpgradeMs: 1_500,
     getMonotonicNow: overrides.getMonotonicNow ?? (() => 10_000),
     festivalSnapshotTtlMs: 1_200,
-    nextSeq: () => 414,
     getFestivalSnapshot: overrides.getFestivalSnapshot ?? (() => null),
     refreshFestivalBridge: overrides.refreshFestivalBridge,
     debugLog: overrides.debugLog ?? (() => undefined),
@@ -1574,7 +1555,6 @@ test("bangumi season page still retries for a snapshot that names no episode", a
     bufferPauseUpgradeMs: 1_500,
     getMonotonicNow: () => 10_000,
     festivalSnapshotTtlMs: 1_200,
-    nextSeq: () => 8,
     getFestivalSnapshot: () => null,
     refreshFestivalBridge: async () => {
       reads += 1;
@@ -1622,7 +1602,6 @@ test("natural-end playback read retains the episode requested from a bangumi sea
     bufferPauseUpgradeMs: 1_500,
     getMonotonicNow: () => 10_000,
     festivalSnapshotTtlMs: 1_200,
-    nextSeq: () => 8,
     getFestivalSnapshot: () => null,
     refreshFestivalBridge: (input) =>
       new Promise((resolve) => {
@@ -1675,7 +1654,6 @@ test("ordinary playback read still discards a bangumi season result after the vi
     bufferPauseUpgradeMs: 1_500,
     getMonotonicNow: () => 10_000,
     festivalSnapshotTtlMs: 1_200,
-    nextSeq: () => 8,
     getFestivalSnapshot: () => null,
     refreshFestivalBridge: (input) =>
       new Promise((resolve) => {
@@ -1723,7 +1701,6 @@ test("festival page still retries for its in-player identity", async () => {
     bufferPauseUpgradeMs: 1_500,
     getMonotonicNow: () => 10_000,
     festivalSnapshotTtlMs: 1_200,
-    nextSeq: () => 9,
     getFestivalSnapshot: () => null,
     refreshFestivalBridge: async () => {
       reads += 1;

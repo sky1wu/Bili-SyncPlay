@@ -29,6 +29,7 @@ export interface MessageController {
 }
 
 export function createMessageController(args: {
+  nextSeq: () => number;
   connectionState: {
     connected: boolean;
     lastError: string | null;
@@ -56,7 +57,6 @@ export function createMessageController(args: {
   roomSessionController: {
     requestCreateRoom(): Promise<void>;
     requestJoinRoom(roomCode: string, joinToken: string): Promise<void>;
-    waitForJoinAttemptResult(timeoutMs?: number): Promise<unknown>;
     requestLeaveRoom(): Promise<void>;
   };
   shareController: {
@@ -145,11 +145,6 @@ export function createMessageController(args: {
           message.roomCode,
           message.joinToken,
         );
-        if (!args.connectionState.connected) {
-          sendResponse(args.popupStateController.popupState());
-          return;
-        }
-        await args.roomSessionController.waitForJoinAttemptResult();
         sendResponse(args.popupStateController.popupState());
         return;
       case "popup:leave-room":
@@ -574,6 +569,9 @@ export function createMessageController(args: {
           }
         }
         sendResponse({ ok: true });
+        return;
+      case "content:next-playback-seq":
+        sendResponse(args.nextSeq());
         return;
       case "content:playback-update":
         if (

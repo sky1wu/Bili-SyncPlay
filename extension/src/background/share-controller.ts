@@ -85,6 +85,7 @@ export interface ShareController {
 }
 
 export function createShareController(args: {
+  nextSeq: () => number;
   connectionState: ConnectionState;
   roomSessionState: RoomSessionState;
   shareState: ShareState;
@@ -267,7 +268,7 @@ export function createShareController(args: {
     payload: { video: SharedVideo; playback: PlaybackState | null },
     isAutoShare: boolean,
   ): Promise<ShareVideoResult> {
-    const { video, playback } = payload;
+    const { video } = payload;
     const writable =
       connection.connected && isSocketWritable(connection.socket);
     // The socket may have opened but still be waiting for room:joined. A
@@ -289,13 +290,21 @@ export function createShareController(args: {
     args.shareState.pendingLocalShareIsAutoShare = isAutoShare;
     args.shareState.pendingLocalShareUrl = video.url;
     room.pendingSharedVideo = video;
-    room.pendingSharedPlayback = playback
-      ? {
-          ...playback,
-          serverTime: 0,
-          actorId: room.memberId ?? playback.actorId,
-        }
-      : null;
+    // Assign once, before choosing direct send or reconnect. A re-flush must
+    // replay this same operation. Without a player, carry the server's usual
+    // paused-at-zero default explicitly so the share still has an identity.
+    room.pendingSharedPlayback = {
+      ...(payload.playback ?? {
+        url: video.url,
+        currentTime: 0,
+        playState: "paused",
+        playbackRate: 1,
+        updatedAt: Date.now(),
+      }),
+      serverTime: 0,
+      actorId: room.memberId ?? payload.playback?.actorId ?? "local",
+      seq: args.nextSeq(),
+    };
     if (ready) {
       flush();
     } else if (
