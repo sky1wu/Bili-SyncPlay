@@ -1,6 +1,10 @@
 import type { PlaybackState, SharedVideo } from "@bili-syncplay/protocol";
 import type { LocalPlaybackEventSource } from "./runtime-state";
 
+// A coalesced target is visible to local guards immediately. It cannot be
+// acknowledged by sequence until a real send has reserved its number.
+export type PlaybackDraft = Omit<PlaybackState, "seq"> & { seq: number | null };
+
 const EXPLICIT_SEEK_BROADCAST_GRACE_MS = 2_500;
 
 export function shouldSkipBroadcastWhileHydrating(args: {
@@ -69,10 +73,9 @@ export function createPlaybackBroadcastPayload(args: {
   naturalEnd?: boolean;
   playbackRate: number;
   actorId: string;
-  seq: number;
   updatedAt: number;
-}): PlaybackState {
-  const payload: PlaybackState = {
+}): PlaybackDraft {
+  const payload: PlaybackDraft = {
     url: args.currentVideo.url,
     currentTime: args.currentTime,
     playState: args.playState,
@@ -81,7 +84,7 @@ export function createPlaybackBroadcastPayload(args: {
     updatedAt: args.updatedAt,
     serverTime: 0,
     actorId: args.actorId,
-    seq: args.seq,
+    seq: null,
   };
   // Omit these flags entirely (instead of serializing `false`) when not set, so
   // we stay byte-identical to legacy senders on the wire for non-user pauses.

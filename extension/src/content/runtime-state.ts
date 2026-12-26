@@ -86,7 +86,7 @@ export type PendingLocalPlaybackOverrideKind = "seek" | "ratechange";
 export interface PendingLocalPlaybackOverride {
   kind: PendingLocalPlaybackOverrideKind;
   url: string;
-  seq: number;
+  seq: number | null;
   expiresAt: number;
   targetTime?: number;
   playbackRate?: number;

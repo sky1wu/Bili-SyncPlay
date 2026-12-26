@@ -1,4 +1,5 @@
 import type { PlaybackState, SharedVideo } from "@bili-syncplay/protocol";
+import type { PlaybackDraft } from "./playback-broadcast";
 import type {
   ContentRuntimeState,
   LocalPlaybackEventSource,
@@ -10,7 +11,7 @@ export type SeekDelivery = "flush" | "retry";
 
 interface PendingSeek {
   video: HTMLVideoElement;
-  payload: PlaybackState;
+  payload: PlaybackDraft;
   mode: SeekDelivery | "sample";
   timer: number | null;
   isCurrent: () => boolean;
@@ -95,7 +96,7 @@ export function createSeekBroadcastController(args: {
 
   function defer(
     video: HTMLVideoElement,
-    payload: PlaybackState,
+    payload: PlaybackDraft,
     source: LocalPlaybackEventSource,
     delivery?: SeekDelivery,
   ) {
@@ -171,7 +172,8 @@ export function createSeekBroadcastController(args: {
     defer,
     cancel,
     confirm(seq: number) {
-      if (pending && seq >= pending.payload.seq) cancel();
+      if (pending && pending.payload.seq !== null && seq >= pending.payload.seq)
+        cancel();
     },
     reset() {
       cancel();

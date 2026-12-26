@@ -3042,6 +3042,79 @@ function createScrubHarness(playing = false) {
   return { harness, state, sharedVideo, sent, video, seek, flush, timers };
 }
 
+for (const source of ["waiting", "stalled"] as const) {
+  test(
+    "a delayed sequence cannot split a playing seek and its " +
+      source +
+      " echo",
+    async (t) => {
+      const { harness, state, video, sent, timers } = createScrubHarness(true);
+      t.after(timers.restore);
+      harness.controller.setPlayerPointer({ video, moved: true, seek: null });
+      state.lastExplicitUserAction = { kind: "seek", at: 20_000 };
+      const replies: Array<() => void> = [];
+      harness.setReserve(
+        () =>
+          new Promise((resolve) => {
+            const seq = replies.length + 1;
+            replies.push(() => resolve(seq));
+          }),
+      );
+      const seek = harness.controller.broadcastPlayback(video, "seeking");
+      const echo = harness.controller.broadcastPlayback(video, source);
+      const position = video.currentTime;
+      await new Promise<void>((done) => setImmediate(done));
+      for (const reply of replies) {
+        video.currentTime += 0.001;
+        reply();
+        await new Promise<void>((done) => setImmediate(done));
+      }
+      await Promise.all([seek, echo]);
+      assert.deepEqual(
+        sent.map((p) => [p.currentTime, p.syncIntent]),
+        [[position, "explicit-seek"]],
+      );
+      assert.equal(replies.length, 1);
+    },
+  );
+}
+
+test("an earlier reservation cannot number or confirm a newer held target", async (t) => {
+  const { harness, state, video, sent, timers, flush } =
+    createScrubHarness(true);
+  t.after(timers.restore);
+  const c = harness.controller;
+  c.setPlayerPointer({ video, moved: true, seek: null });
+  state.lastExplicitUserAction = { kind: "seek", at: 20_000 };
+  let release!: (seq: number) => void;
+  harness.setReserve(
+    () =>
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+  );
+  video.currentTime = 5;
+  const leading = c.broadcastPlayback(video, "seeking");
+  await new Promise<void>((done) => setImmediate(done));
+  video.currentTime = 20;
+  await c.broadcastPlayback(video, "seeking");
+  release(101);
+  await leading;
+  assert.equal(state.pendingLocalPlaybackOverride?.seq, null);
+  await echoOwnState(harness, sent[0]);
+  assert.equal(state.pendingLocalPlaybackOverride?.targetTime, 20);
+  harness.setReserve(async () => 102);
+  c.setPlayerPointer(null);
+  await flush();
+  assert.deepEqual(
+    sent.map((p) => [p.seq, p.currentTime]),
+    [
+      [101, 5],
+      [102, 20],
+    ],
+  );
+});
+
 test("a previous document's identical echo cannot suppress the first dispatch", async () => {
   const { harness, video } = createDedupeHarness();
   harness.setReserve(async () => 101);

@@ -10,6 +10,7 @@ import type {
 } from "../shared/messages";
 import {
   createPlaybackBroadcastPayload,
+  type PlaybackDraft,
   derivePlaybackSyncIntent,
   deriveUserInitiatedPause,
   shouldPauseForNonSharedBroadcast,
@@ -351,7 +352,7 @@ export function createSyncController(args: {
     debugLog: args.debugLog,
   });
 
-  let lastDispatchedSeq = -1;
+  let lastDispatch: PlaybackDraft | null = null;
   let lastReservedSeq = -1;
   const seeks = createSeekBroadcastController({
     nextSeq: args.nextSeq,
@@ -397,7 +398,7 @@ export function createSyncController(args: {
     // on every share (#258). A real navigation still clears it, through
     // `resetUserGestureState`, which is where the element genuinely changes.
     roomConfirmedBroadcast = null;
-    lastDispatchedSeq = -1;
+    lastDispatch = null;
     args.runtimeState.lastNonSharedGuardUrl = null;
     args.runtimeState.lastExplicitPlaybackAction = null;
     // Preserve the user's authorization to keep watching a non-shared local video
@@ -987,9 +988,6 @@ export function createSyncController(args: {
 
     const currentVideo =
       confirmedCurrentVideo ?? (await args.getCurrentPlaybackVideo());
-    // Reserve before recording local intent, including coalesced targets. The
-    // same number travels to the server and back, even across page reloads.
-    const seq = reservedSeq ?? (currentVideo ? await args.nextSeq() : null);
     if (
       playbackContextGeneration !==
         args.runtimeState.playbackContextGeneration ||
@@ -1021,10 +1019,6 @@ export function createSyncController(args: {
       );
       return;
     }
-    // A later reservation can complete first. Never let the older callback
-    // replace a pending target or dispatch a lower version.
-    if (seq === null || seq <= lastReservedSeq) return;
-    lastReservedSeq = seq;
     const hasRecentExplicitResumeIntent =
       (args.runtimeState.lastExplicitUserAction?.kind === "play" ||
         args.runtimeState.lastExplicitUserAction?.kind === "seek") &&
@@ -1640,8 +1634,8 @@ export function createSyncController(args: {
       duplicate &&
       // A -> B -> A: an echo of A cannot confirm the return to A while
       // the intervening B is still in flight.
-      lastDispatchedSeq >= 0 &&
-      duplicate.seq >= lastDispatchedSeq &&
+      lastDispatch?.seq != null &&
+      duplicate.seq >= lastDispatch.seq &&
       now - duplicate.at < args.duplicateBroadcastWindowMs &&
       duplicate.normalizedUrl === normalizedCurrentVideoUrl &&
       duplicate.playState === playState &&
@@ -1681,7 +1675,7 @@ export function createSyncController(args: {
     args.runtimeState.intendedPlaybackRate = broadcastPlaybackRate;
     args.runtimeState.lastLocalIntentAt = now;
     args.runtimeState.lastLocalIntentPlayState = playState;
-    const payload = createPlaybackBroadcastPayload({
+    const draft = createPlaybackBroadcastPayload({
       currentVideo,
       currentTime: video.currentTime,
       playState,
@@ -1690,19 +1684,41 @@ export function createSyncController(args: {
       userInitiated,
       playbackRate: broadcastPlaybackRate,
       actorId: args.runtimeState.localMemberId ?? "local",
-      seq,
       // NOT `now`. `now` is this machine's monotonic reading, which every local
       // window in this function is measured against; `updatedAt` is a wire field
       // documented as a wall-clock sender timestamp. They are different clocks
       // and this is the only place in the function where the wire one is right.
       updatedAt: Date.now(),
     });
-    pendingLocalOverride.rememberPendingLocalPlaybackOverride(payload, now);
+    const override = pendingLocalOverride.rememberPendingLocalPlaybackOverride(
+      draft,
+      now,
+    );
 
-    // Protect the latest target against intermediate echoes even when we
-    // coalesce its wire message. Sequence gaps are intentional.
-    if (seeks.defer(video, payload, eventSource, validatedSeek)) return;
-    lastDispatchedSeq = payload.seq;
+    // Sample and coalesce before yielding to the worker. A seek and its
+    // waiting event see the same frozen position only until playback resumes.
+    if (seeks.defer(video, draft, eventSource, validatedSeek)) return;
+    lastDispatch = draft;
+    const { playerSessionGeneration, programmaticApplyAt, lastForcedPauseAt } =
+      args.runtimeState;
+    const seq = reservedSeq ?? (await args.nextSeq());
+    if (
+      seq === null ||
+      seq <= lastReservedSeq ||
+      playbackContextGeneration !==
+        args.runtimeState.playbackContextGeneration ||
+      playerSessionGeneration !== args.runtimeState.playerSessionGeneration ||
+      programmaticApplyAt !== args.runtimeState.programmaticApplyAt ||
+      lastForcedPauseAt !== args.runtimeState.lastForcedPauseAt ||
+      args.getVideoElement() !== video
+    )
+      return;
+    lastReservedSeq = seq;
+    // Update only this observation. A newer coalesced target has its own
+    // unnumbered draft and must survive the earlier operation's echo.
+    draft.seq = seq;
+    if (override) override.seq = seq;
+    const payload: PlaybackState = { ...draft, seq };
     args.markBroadcastAt(now);
 
     if (eventSource === "timeupdate") {
