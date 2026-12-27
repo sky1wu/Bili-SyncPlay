@@ -557,6 +557,13 @@ overrun `close_event_store`'s budget (#264). The rules:
   for the other: the cap fires when Redis stops answering, and the depth limit
   when Redis answers more slowly than events arrive — a state in which no cap
   ever fires and the queue grows forever. Both are needed.
+- **Count every rejection and bound its diagnostic cost** (#405). Repeating
+  the same rate-limit diagnosis can consume the queue that records unrelated
+  rooms. Keep the first detail, then retain timestamps only. Up to 64 adjacent
+  timestamps share one write while it waits in the queue. Seal the group at the
+  first Redis command or an intervening write. A group owns one slot and one
+  promise. Closing, stalls and shutdown accounting still apply per occurrence.
+  Each timestamp gets a unique index member, including simultaneous rejections.
 - **Shedding is the right trade here, and is not elsewhere.** The event stream is
   observability data with a `MAXLEN` of its own; losing entries costs an
   incomplete list, which the drop counter then says out loud. That is the

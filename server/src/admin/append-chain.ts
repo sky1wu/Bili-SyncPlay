@@ -67,10 +67,8 @@ export type AppendChainCloseReport = {
    * Appends whose Redis commands had not all answered when the socket was
    * dropped.
    *
-   * Appends, not commands: one append may issue an `XADD` and then two or three
-   * more in parallel, and the cap tracks the batch as one call. The
-   * operationally useful unit is records anyway — one append is one record
-   * (#266 review).
+   * Count logical records. One detail can issue several Redis commands
+   * and one counter write can carry several occurrences (#266, #405).
    */
   pendingWrites: number;
   /** Appends chained but not yet settled, at the moment the report was made. */
@@ -151,6 +149,16 @@ export type AppendChain = {
     handlers: AppendChainHandlers<T>,
   ) => Promise<T>;
   /**
+   * Combine adjacent entries only while their write is waiting to start.
+   * One slot and one completion promise per bounded batch. Only the first
+   * caller owns that promise. Followers leave just their value in the batch.
+   */
+  batch: <T>(
+    size: number,
+    write: (items: readonly T[]) => Promise<void>,
+    handlers: AppendChainHandlers<void>,
+  ) => (item: T) => Promise<void> | void;
+  /**
    * Run a read against the same connection, under the two bounds it needs.
    *
    * Before: read-your-writes is best effort and bounded, and the read is not
@@ -198,8 +206,11 @@ export function createAppendChain(options: AppendChainOptions): AppendChain {
    */
   let abandonQueuedAppends = false;
   let pendingAppend = Promise.resolve();
-  /** Appends chained but not yet settled, including the one writing right now. */
+  // Capacity bounds pending work. Shutdown reports count logical records
+  // instead, even when several timestamps share one write.
+  let queuedWrites = 0;
   let queuedAppends = 0;
+  let activeRecords = 0;
   /** Whether the write in flight has already lost its race against the cap. */
   let writeIsStalled = false;
   /**
@@ -260,36 +271,81 @@ export function createAppendChain(options: AppendChainOptions): AppendChain {
     }
   }
 
+  function refusal(needsSlot: boolean): AppendChainRefusal | undefined {
+    if (closing) return "closing";
+    if (writeIsStalled) return "stalled";
+    if (needsSlot && queuedWrites >= maxPendingAppends) return "overflow";
+    return undefined;
+  }
+
+  function enqueue<T>(
+    write: () => Promise<T>,
+    handlers: AppendChainHandlers<T>,
+    count: () => number,
+  ): Promise<T> {
+    queuedWrites += 1;
+    queuedAppends += 1;
+    const appendPromise = pendingAppend.then(async () => {
+      try {
+        if (abandonQueuedAppends) {
+          return handlers.onAbandonedAtShutdown();
+        }
+        activeRecords = count();
+        return await capped(write);
+      } finally {
+        activeRecords = 0;
+        queuedWrites -= 1;
+        queuedAppends -= count();
+      }
+    });
+
+    pendingAppend = appendPromise.then(
+      () => undefined,
+      () => undefined,
+    );
+    return appendPromise;
+  }
+
   return {
     async run(write, handlers) {
-      if (closing) {
-        return handlers.onRefused("closing");
-      }
-      if (writeIsStalled) {
-        return handlers.onRefused("stalled");
-      }
-      if (queuedAppends >= maxPendingAppends) {
-        return handlers.onRefused("overflow");
-      }
-
-      queuedAppends += 1;
-      const appendPromise = pendingAppend.then(async () => {
-        try {
-          if (abandonQueuedAppends) {
-            return handlers.onAbandonedAtShutdown();
-          }
-          return await capped(write);
-        } finally {
-          queuedAppends -= 1;
+      const reason = refusal(true);
+      if (reason) return handlers.onRefused(reason);
+      return await enqueue(write, handlers, () => 1);
+    },
+    batch<T>(
+      size: number,
+      write: (items: readonly T[]) => Promise<void>,
+      handlers: AppendChainHandlers<void>,
+    ) {
+      let pending: { items: T[]; tail: Promise<void> } | undefined;
+      return (item: T) => {
+        // Seal the group at its first command, on an intervening write,
+        // or when it fills. Closing and stalled still refuse every item.
+        const target =
+          pending &&
+          pending.tail === pendingAppend &&
+          pending.items.length < size
+            ? pending.items
+            : undefined;
+        const reason = refusal(!target);
+        if (reason) return handlers.onRefused(reason);
+        if (target) {
+          queuedAppends += 1;
+          target.push(item);
+          return;
         }
-      });
-
-      pendingAppend = appendPromise.then(
-        () => undefined,
-        () => undefined,
-      );
-
-      return await appendPromise;
+        const items = [item];
+        const done = enqueue(
+          async () => {
+            if (pending?.items === items) pending = undefined;
+            await write(items);
+          },
+          handlers,
+          () => items.length,
+        );
+        pending = { items, tail: pendingAppend };
+        return done;
+      };
     },
     async runRead(read) {
       // Refused, not delayed. Waiting longer was the wrong lever: the read that
@@ -379,7 +435,7 @@ export function createAppendChain(options: AppendChainOptions): AppendChain {
         // Read before the socket goes, and after the wait: this is what
         // outlived the budget, and `disconnect()` rejects those commands, which
         // would settle them out of the very count that describes them.
-        pendingWrites = pacer.trackedCount();
+        pendingWrites = pacer.trackedCount() > 0 ? activeRecords : 0;
         // NOT `quit()`. It is an ordinary command on this connection and cannot
         // answer before the write we just gave up on, so a graceful close would
         // inherit the exact wait that was just bounded (#264 review). The socket

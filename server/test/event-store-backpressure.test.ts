@@ -884,3 +884,114 @@ test("startup prune deadlines begin when each ordered command is submitted", asy
     await store.close();
   }
 });
+
+test("count batches use one bounded queue slot and never cross a detail or a close", async () => {
+  const blocked = createBlockedWrite();
+  const redis = createFakeEventRedis({ xadd: blocked.write });
+  const refused: string[] = [];
+  const closed: number[] = [];
+  const store = await createStore(redis.client, {
+    // Two full details and three bounded batches.
+    maxPendingAppends: 5,
+    metricsCollector: {
+      declareEventStoreAppends: () => {},
+      recordEventStoreAppendDropped: (reason) => refused.push(reason),
+    },
+    onAppendsAbandonedAtShutdown: (report) =>
+      closed.push(report.closingAppends),
+  });
+  const count = store.countRateLimit;
+  assert.ok(count);
+  const at = Date.now();
+  const start = redis.issued().length;
+  const jobs = [
+    store.append(appendInput(0)),
+    ...Array.from({ length: 66 }, () => count(at)),
+    store.append(appendInput(1)),
+    count(at),
+    count(at),
+  ];
+  try {
+    await store.append(appendInput(2));
+    assert.deepEqual(refused, ["overflow"]);
+    const closing = store.close();
+    await count(at);
+    blocked.release();
+    await Promise.all([...jobs, closing]);
+    assert.deepEqual(closed, [1]);
+    assert.deepEqual(
+      redis
+        .issued()
+        .slice(start)
+        .filter((c) => ["eval", "xadd", "quit"].includes(c)),
+      ["xadd", "eval", "eval", "xadd", "eval", "quit"],
+    );
+  } finally {
+    blocked.release();
+  }
+});
+
+test("in-flight count batches are sealed, even when a subsequent batch stalls", async () => {
+  const blocked = createBlockedWrite({ blockedCalls: 1 });
+  const redis = createFakeEventRedis({ eval: blocked.write });
+  const refused: string[] = [];
+  const store = await createStore(redis.client, {
+    appendTimeoutMs: 20,
+    onAppendsDropped: ({ reason }) => refused.push(reason),
+  });
+  const count = store.countRateLimit;
+  assert.ok(count);
+  const at = Date.now();
+  try {
+    const first = count(at);
+    await new Promise((resolve) => setImmediate(resolve));
+    const second = count(at + 1);
+    await delay(60);
+    await count(at + 2);
+    assert.deepEqual(refused, ["stalled"]);
+    blocked.release();
+    await Promise.all([first, second]);
+    await count(at + 3);
+    assert.equal(redis.issued().filter((c) => c === "eval").length, 3);
+  } finally {
+    blocked.release();
+    await store.close();
+  }
+});
+
+test("shutdown reports each queued occurrence when a count batch hangs", async () => {
+  const blocked = createBlockedWrite();
+  const redis = createFakeEventRedis({ eval: blocked.write });
+  const abandoned: number[][] = [];
+  const store = await createStore(redis.client, {
+    closeSettleTimeoutMs: 20,
+    onAppendsAbandonedAtShutdown: (report) =>
+      abandoned.push([
+        report.pendingWrites,
+        report.queuedAppends,
+        report.closingAppends,
+      ]),
+  });
+  const count = store.countRateLimit;
+  assert.ok(count);
+  const at = Date.now();
+  const batch = [
+    count(at),
+    count(at),
+    count(at),
+    store.append(appendInput(4)),
+    count(at),
+  ];
+  try {
+    const closed = store.close();
+    await count(at);
+    await closed;
+    assert.deepEqual(abandoned, [[3, 5, 1]]);
+    assert.equal(redis.disconnectCalls(), 1);
+  } finally {
+    blocked.release();
+    await Promise.all(batch);
+  }
+  assert.equal(redis.xaddCalls(), 0);
+  assert.equal(redis.issued().filter((c) => c === "eval").length, 1);
+});

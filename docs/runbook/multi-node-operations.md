@@ -604,11 +604,18 @@ command stays out on the connection until Redis or the socket ends it.
 
 ### Why is the admin event list missing events?
 
-Only with `ADMIN_EVENT_STORE_PROVIDER=redis`. That store writes one chain of
-Redis commands per logged event, and when Redis stops answering it **sheds**
-rather than queueing: the list goes incomplete and every count derived from the
-stream reads low, but the process keeps its memory and shutdown still finishes
-(#264).
+First check whether the missing rows are repeated rate-limit diagnostics.
+Each session, room and message type contributes at most one `rate_limited`
+detail per second. Each logger tracks up to 256 combinations. Additional
+sources share a detail slot. Use `bili_syncplay_rate_limited_total` by
+`message_type` for all rejections. Both stores use the original timestamps
+for overview counts. Redis groups up to 64 adjacent repeats per write and
+requires `EVAL`, `ZADD` and `HINCRBY` for these counts. Consolidating details
+does not increase the drop counter.
+
+The drop signal below applies only to `ADMIN_EVENT_STORE_PROVIDER=redis`.
+The store refuses new work under backpressure to bound memory use and
+shutdown time. Both the list and overview counts may then be incomplete (#264).
 
 It does **not** keep the events page available. Reads share the one connection
 with the writes and Redis answers in order, so a read whose head-of-connection
@@ -636,7 +643,7 @@ not the page.
   answering: a stalled connection or a blocked server. Everything logged for as
   long as it lasts is dropped, and admin reads are refused.
 - `reason="overflow"` — Redis is answering, just slower than events arrive, and
-  the queue behind it reached its 1000-event depth limit. The store is behind,
+  the queue reached its default limit of 1000 writes. The store is behind,
   not broken; the same reading as the reaper's `skipped`. Reads still work.
 
 ```promql

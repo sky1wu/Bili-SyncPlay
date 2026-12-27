@@ -146,6 +146,14 @@ export function createStructuredLogger(
 
   const threshold = LEVEL_PRIORITY[logLevel];
   const sampleCounters = new Map<string, number>();
+  // The rejection counter and the admin windows need every occurrence.
+  // One detail per source per second is enough to diagnose a burst without
+  // evicting unrelated rooms from the shared event stream (#405).
+  const rejectionDetails = createDiagnosisThrottle({
+    intervalMs: 1_000,
+    maxTrackedDiagnoses: 256,
+    now: diagnosisNow,
+  });
   const appendFailureThrottle = createDiagnosisThrottle({
     intervalMs: APPEND_FAILURE_REPORT_INTERVAL_MS,
     maxTrackedDiagnoses: MAX_TRACKED_APPEND_FAILURE_REASONS,
@@ -225,8 +233,15 @@ export function createStructuredLogger(
     const levelPassesThreshold =
       level === "error" || LEVEL_PRIORITY[level] >= threshold;
 
-    let shouldWriteStdout = levelPassesThreshold;
-    if (levelPassesThreshold && level !== "error") {
+    const repeatedRejection =
+      event === "rate_limited" &&
+      typeof data.sessionId === "string" &&
+      typeof data.messageType === "string" &&
+      !rejectionDetails.allow(
+        JSON.stringify([data.sessionId, data.roomCode, data.messageType]),
+      );
+    let shouldWriteStdout = levelPassesThreshold && !repeatedRejection;
+    if (shouldWriteStdout && level !== "error") {
       const sampleRate = sampling[event];
       if (typeof sampleRate === "number" && sampleRate > 1) {
         const nextCounter = (sampleCounters.get(event) ?? 0) + 1;
@@ -259,9 +274,17 @@ export function createStructuredLogger(
       // .then() defers the append call so a synchronous throw is routed to
       // .catch() instead of escaping into the logging call site.
       void Promise.resolve()
-        .then(() =>
-          eventStore.append({ event, timestamp, data: { level, ...data } }),
-        )
+        .then(async () => {
+          if (repeatedRejection && eventStore.countRateLimit) {
+            await eventStore.countRateLimit(Date.parse(timestamp));
+          } else {
+            await eventStore.append({
+              event,
+              timestamp,
+              data: { level, ...data },
+            });
+          }
+        })
         .catch((error: unknown) => {
           reportAppendFailure(event, error);
         });

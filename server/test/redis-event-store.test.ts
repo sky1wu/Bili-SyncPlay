@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Redis } from "ioredis";
+import { createStructuredLogger } from "../src/logger.js";
 import { createRedisEventStore } from "../src/admin/redis-event-store.js";
 
 const REDIS_URL = process.env.REDIS_URL;
@@ -663,6 +664,124 @@ test("startup cleanup escapes glob metacharacters in the window index prefix", a
     }
   } finally {
     await redis.del(siblingNamespaceKey);
+    await redis.quit();
+  }
+});
+
+test("rate limit counts survive simultaneous rejections, window edges and a restart without extra rows", async (t) => {
+  if (!REDIS_URL) {
+    t.skip("REDIS_URL is not configured.");
+    return;
+  }
+  const keys = createKeyTriplet();
+  const at = Date.now() - 2000;
+  const redis = new Redis(REDIS_URL, { maxRetriesPerRequest: 1 });
+  try {
+    const writer = await createRedisEventStore(REDIS_URL, keys);
+    try {
+      const count = writer.countRateLimit;
+      assert.ok(count);
+      await writer.append({
+        event: "rate_limited",
+        timestamp: new Date(at).toISOString(),
+        data: { sessionId: "a" },
+      });
+      await Promise.all([
+        ...Array.from({ length: 130 }, () => count(at)),
+        count(at + 1),
+        writer.append({
+          event: "room_joined",
+          timestamp: new Date(at + 1).toISOString(),
+          data: { roomCode: "other" },
+        }),
+        count(at + 2),
+      ]);
+    } finally {
+      await writer.close();
+    }
+    const reader = await createRedisEventStore(REDIS_URL, keys);
+    try {
+      const fields = ["rate_limited"];
+      assert.deepEqual(await reader.totalCountsByEvent(fields), {
+        rate_limited: 133,
+      });
+      assert.deepEqual(await reader.countsByEventInWindow(fields, at, at), {
+        rate_limited: 131,
+      });
+      assert.deepEqual(
+        await reader.countsByEventInWindow(fields, at + 1, at + 2),
+        { rate_limited: 2 },
+      );
+      const rows = await reader.query({ page: 1, pageSize: 10 });
+      assert.deepEqual(
+        rows.items.map((row) => row.event),
+        ["room_joined", "rate_limited"],
+      );
+    } finally {
+      await reader.close();
+    }
+  } finally {
+    await redis.del(
+      keys.streamKey,
+      keys.countsKey,
+      keys.windowIndexKeyPrefix + ":rate_limited",
+      keys.windowIndexKeyPrefix + ":room_joined",
+    );
+    await redis.quit();
+  }
+});
+
+test("an uninterrupted rejection burst preserves other rooms and the exact counter after drain", async (t) => {
+  if (!REDIS_URL) {
+    t.skip("REDIS_URL is not configured.");
+    return;
+  }
+  const keys = createKeyTriplet();
+  const refused: string[] = [];
+  const store = await createRedisEventStore(REDIS_URL, {
+    ...keys,
+    maxLen: 12,
+    onAppendsDropped: ({ reason }) => refused.push(reason),
+  });
+  const log = createStructuredLogger({
+    eventStore: store,
+    writeLine: () => {},
+    diagnosisNow: () => 0,
+  });
+  const redis = new Redis(REDIS_URL, { maxRetriesPerRequest: 1 });
+  try {
+    const start = Date.now();
+    for (let i = 1; i <= 256; i++) {
+      log("rate_limited", {
+        sessionId: "noisy",
+        roomCode: "one",
+        messageType: "playback:update",
+        result: "rejected",
+      });
+      if (i % 64 === 0) log("room_joined", { roomCode: "other", result: "ok" });
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+    const totals = await store.totalCountsByEvent([
+      "room_joined",
+      "rate_limited",
+    ]);
+    assert.deepEqual(refused, []);
+    assert.deepEqual(totals, { room_joined: 4, rate_limited: 256 });
+    assert.deepEqual(
+      await store.countsByEventInWindow(["rate_limited"], start, Date.now()),
+      { rate_limited: 256 },
+    );
+    const rows = await store.query({ page: 1, pageSize: 12 });
+    assert.equal(rows.total, 5);
+    assert.equal(rows.items.filter((r) => r.roomCode === "other").length, 4);
+  } finally {
+    await store.close();
+    await redis.del(
+      keys.streamKey,
+      keys.countsKey,
+      keys.windowIndexKeyPrefix + ":rate_limited",
+      keys.windowIndexKeyPrefix + ":room_joined",
+    );
     await redis.quit();
   }
 });
