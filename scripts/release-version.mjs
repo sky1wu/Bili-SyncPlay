@@ -2,6 +2,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
+import { requireManifestVersion } from "../extension/scripts/manifest-version.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
@@ -13,8 +14,10 @@ if (!nextVersion) {
   process.exit(1);
 }
 
-if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(nextVersion)) {
-  console.error(`Invalid version: ${nextVersion}`);
+try {
+  requireManifestVersion(nextVersion);
+} catch (error) {
+  console.error(error.message);
   process.exit(1);
 }
 

@@ -674,21 +674,25 @@ Chrome 侧调试建议：
 
 ## 构建发布包
 
-先更新 workspace 版本：
+在发版分支上选择 npm 和两种浏览器都接受的三段式版本 `X.Y.Z`。每段是 0 到 65535 的整数，不能含前导零。版本不能为 `0.0.0`，也不能带 `-rc.1` 等后缀。输入无效时，脚本在修改文件前退出。打包脚本在替换压缩包前还会核对根包、扩展包与构建清单的版本是否一致。
+
+将 `X.Y.Z` 换成选定的版本，更新工作区。
 
 ```bash
-npm run release:version -- 1.3.0
+npm run release:version -- X.Y.Z
 ```
 
 该命令会更新：
 
 - 根目录 `package.json`
 - `packages/protocol/package.json`
+- `packages/admin-ui/package.json`
 - `server/package.json`
 - `extension/package.json`
+- `extension/public/manifest.json`
 - `package-lock.json`
 
-脚本会对自己重写的每个文件跑 Prettier，版本号变更已经是格式化好的——照常走提交前的检查序列即可，不需要额外补格式化。
+脚本使用 Prettier 格式化各包的清单和扩展清单，锁文件由 npm 更新。提交前仍需运行常规检查。
 
 构建扩展发布包：
 
@@ -706,7 +710,9 @@ release/bili-syncplay-extension-v<version>-firefox.zip
 release/bili-syncplay-extension-v<version>-firefox.xpi
 ```
 
-`.xpi` 与 Firefox zip 字节一致，Firefox 用户可直接拖入浏览器安装。
+Firefox 的 `.xpi` 与 ZIP 内容完全相同，均未签名。GitHub Release 工作流也不会签名。[临时测试](https://extensionworkshop.com/documentation/develop/temporary-installation-in-firefox/)时，在 `about:debugging#/runtime/this-firefox` 中载入 `extension/dist-firefox/manifest.json`。重启 Firefox 后，临时扩展会被移除。
+
+在 Firefox 正式版或 Beta 中持久安装，需要先通过 addons.mozilla.org [取得 Mozilla 签名](https://extensionworkshop.com/documentation/publish/signing-and-distribution-overview/)，再分发签名后的版本。自行分发同样需要签名。
 
 ## 自动化 GitHub Release
 
@@ -715,11 +721,11 @@ release/bili-syncplay-extension-v<version>-firefox.xpi
 - `release.yml` 构建双浏览器目标，并创建 GitHub Release，附带 Chrome/Edge zip 与 Firefox zip + xpi
 - `docker-release.yml` 构建服务端容器镜像并推送 GHCR（`ghcr.io/sky1wu/bili-syncplay-server`）；配置了 `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` 仓库 secrets 时同步推送 Docker Hub，未配置时跳过且不影响发布
 
-示例：
+通过 PR 合并版本变更，等合并提交的 CI 通过。将 `MERGED_SHA` 换成这次合并的提交号，核对该提交中的版本并替换 `X.Y.Z`，只推送对应的标签。
 
 ```bash
-npm run release:version -- 1.3.0
-git push origin main
-git tag v1.3.0
-git push origin v1.3.0
+git fetch origin main
+git show MERGED_SHA:package.json
+git tag vX.Y.Z MERGED_SHA
+git push origin refs/tags/vX.Y.Z
 ```

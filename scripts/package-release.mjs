@@ -1,5 +1,5 @@
-import { access, copyFile, mkdir, readFile, rm } from "node:fs/promises";
-import { constants } from "node:fs";
+import { copyFile, mkdir, readFile, rm } from "node:fs/promises";
+import { requireManifestVersion } from "../extension/scripts/manifest-version.mjs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
@@ -12,21 +12,32 @@ const targetBrowser = resolveTargetBrowser();
 const distDir = path.join(extensionDir, distDirName(targetBrowser));
 const releaseDir = path.join(rootDir, "release");
 
-const extensionPackageRaw = await readFile(
-  path.join(extensionDir, "package.json"),
-  "utf8",
-);
-const extensionPackage = JSON.parse(extensionPackageRaw);
-const version = extensionPackage.version;
+async function readVersion(file) {
+  return JSON.parse(await readFile(file, "utf8")).version;
+}
+
+// Check the actual build before removing a previous archive. A direct
+// invocation can encounter a dist directory from an earlier release.
+const [rootVersion, packageVersion, manifestVersion] = await Promise.all([
+  readVersion(path.join(rootDir, "package.json")),
+  readVersion(path.join(extensionDir, "package.json")),
+  readVersion(path.join(distDir, "manifest.json")),
+]);
+const version = requireManifestVersion(rootVersion);
+if (packageVersion !== version || manifestVersion !== version) {
+  throw new Error(
+    `Release version mismatch for ${targetBrowser}: workspace=${version}, extension=${packageVersion}, built manifest=${manifestVersion}. Update the workspace version and rebuild before packaging.`,
+  );
+}
+
 const zipName = `bili-syncplay-extension-v${version}-${targetBrowser}.zip`;
 const zipPath = path.join(releaseDir, zipName);
-// Firefox 用户可直接拖入 .xpi 安装；与 zip 同字节流，复制即可。
+// This copy is an unsigned XPI. Mozilla signing is a separate distribution step.
 const xpiPath =
   targetBrowser === "firefox"
     ? path.join(releaseDir, `bili-syncplay-extension-v${version}-firefox.xpi`)
     : null;
 
-await access(distDir, constants.F_OK);
 await mkdir(releaseDir, { recursive: true });
 await rm(zipPath, { force: true });
 if (xpiPath) {
