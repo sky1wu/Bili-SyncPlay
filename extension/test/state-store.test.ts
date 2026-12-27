@@ -1,5 +1,7 @@
+import { seedSession } from "./room-session-fixture";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { RoomSession } from "../src/background/room-session";
 import { createBackgroundStateStore } from "../src/background/state-store";
 
 test("background state store exposes stable mutable state and patch semantics", () => {
@@ -12,8 +14,7 @@ test("background state store exposes stable mutable state and patch semantics", 
       serverUrl: "ws://localhost:9999",
     },
     room: {
-      roomCode: "ROOM01",
-      pendingJoinRequestSent: true,
+      session: seedSession(new RoomSession(), { phase: "rejoining" }),
     },
     settings: {
       pageShareButtonEnabled: false,
@@ -24,8 +25,8 @@ test("background state store exposes stable mutable state and patch semantics", 
   assert.equal(nextState, initialState);
   assert.equal(nextState.connection.connected, true);
   assert.equal(nextState.connection.serverUrl, "ws://localhost:9999");
-  assert.equal(nextState.room.roomCode, "ROOM01");
-  assert.equal(nextState.room.pendingJoinRequestSent, true);
+  assert.equal(nextState.room.session.target?.roomCode, "ROOM01");
+  assert.equal(nextState.room.session.phase, "rejoining");
   assert.equal(nextState.share.sharedTabId, null);
   assert.equal(nextState.settings.pageShareButtonEnabled, false);
 });
@@ -40,7 +41,7 @@ test("background state store replace and reset restore runtime defaults", () => 
     },
     room: {
       ...store.getState().room,
-      roomCode: "ROOM02",
+      session: seedSession(new RoomSession(), { roomCode: "ROOM02" }),
     },
     settings: {
       ...store.getState().settings,
@@ -49,11 +50,11 @@ test("background state store replace and reset restore runtime defaults", () => 
   });
 
   assert.equal(replaced.connection.connected, true);
-  assert.equal(replaced.room.roomCode, "ROOM02");
+  assert.equal(replaced.room.session.target?.roomCode, "ROOM02");
   assert.equal(replaced.settings.pageShareButtonEnabled, false);
 
   const resetState = store.reset();
   assert.equal(resetState.connection.connected, false);
-  assert.equal(resetState.room.roomCode, null);
+  assert.equal(resetState.room.session.target, null);
   assert.equal(resetState.settings.pageShareButtonEnabled, true);
 });

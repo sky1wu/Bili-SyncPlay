@@ -1,3 +1,4 @@
+import { seedSession } from "./room-session-fixture";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createBackgroundRuntimeState } from "../src/background/runtime-state";
@@ -20,22 +21,17 @@ class FakeWebSocket {
 
 function createHarness() {
   const runtimeState = createBackgroundRuntimeState();
-  const reasons: string[] = [];
   let resetReconnectCalls = 0;
   let stopClockCalls = 0;
 
   function run(): void {
     disconnectSocket({
       connectionState: runtimeState.connection,
-      memberTokenState: runtimeState.room,
       resetReconnectState: () => {
         resetReconnectCalls += 1;
       },
       stopClockSyncTimer: () => {
         stopClockCalls += 1;
-      },
-      clearPendingLocalShare: (reason) => {
-        reasons.push(reason);
       },
     });
   }
@@ -43,7 +39,6 @@ function createHarness() {
   return {
     runtimeState,
     run,
-    reasons,
     get resetReconnectCalls() {
       return resetReconnectCalls;
     },
@@ -53,20 +48,22 @@ function createHarness() {
   };
 }
 
-test("disconnectSocket tears down the live socket and clears session state", () => {
+test("disconnectSocket retires only transport and leaves identity cleanup to the room", () => {
   const harness = createHarness();
   const socket = new FakeWebSocket();
   harness.runtimeState.connection.socket = socket as unknown as WebSocket;
   harness.runtimeState.connection.connected = true;
-  harness.runtimeState.room.memberToken = "member-token-1";
+  seedSession(harness.runtimeState.room.session);
 
   harness.run();
 
   assert.equal(socket.closeCalls, 1);
   assert.equal(harness.runtimeState.connection.socket, null);
   assert.equal(harness.runtimeState.connection.connected, false);
-  assert.equal(harness.runtimeState.room.memberToken, null);
-  assert.deepEqual(harness.reasons, ["socket disconnected"]);
+  assert.equal(
+    harness.runtimeState.room.session.target?.memberToken,
+    "member-token-1",
+  );
   assert.equal(harness.resetReconnectCalls, 1);
   assert.equal(harness.stopClockCalls, 1);
 });

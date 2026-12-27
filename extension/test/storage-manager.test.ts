@@ -1,3 +1,4 @@
+import { seedSession } from "./room-session-fixture";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
@@ -88,10 +89,13 @@ test("persistBackgroundState only writes session storage", async () => {
   };
 
   const state = createBackgroundRuntimeState();
-  state.room.roomCode = "ROOM02";
-  state.room.joinToken = "join-token-2";
-  state.room.memberToken = "member-token-2";
-  state.room.memberId = "member-2";
+  seedSession(state.room.session, {
+    roomCode: "ROOM02",
+    joinToken: "join-token-2",
+    memberToken: "member-token-2",
+    memberId: "member-2",
+    roomState: null,
+  });
 
   await persistBackgroundState(state);
 
@@ -149,8 +153,11 @@ test("persistBackgroundState failure does not mutate local profile storage", asy
   };
 
   const state = createBackgroundRuntimeState();
-  state.room.roomCode = "ROOM04";
-  state.room.joinToken = "join-token-4";
+  seedSession(state.room.session, {
+    roomCode: "ROOM04",
+    joinToken: "join-token-4",
+    roomState: null,
+  });
 
   await assert.rejects(() => persistBackgroundState(state), /set failed/);
   assert.deepEqual(localBucket["bili-syncplay-profile"], {

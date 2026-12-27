@@ -10,8 +10,7 @@ import type {
 import { t } from "../shared/i18n";
 import { areSharedVideoUrlsEqual } from "../shared/url";
 import type { ShareController } from "./share-controller";
-import { getRoomSessionView } from "./runtime-state";
-import { isSocketWritable } from "./socket-manager";
+import type { ConnectionState, RoomSessionState } from "./runtime-state";
 import type {
   PlaybackState,
   RoomState,
@@ -32,20 +31,11 @@ export interface MessageController {
 export function createMessageController(args: {
   nextSeq: () => number;
   requestRoomRefresh: () => void;
-  connectionState: {
-    connected: boolean;
-    lastError: string | null;
-    socket: WebSocket | null;
-  };
-  roomSessionState: {
-    roomCode: string | null;
-    memberToken: string | null;
-    memberId: string | null;
-    displayName: string | null;
-    roomState: RoomState | null;
-    awaitingFreshRoomState: boolean;
-    pendingJoinRequestSent: boolean;
-  };
+  connectionState: Pick<
+    ConnectionState,
+    "connected" | "socket" | "socketGeneration" | "lastError"
+  >;
+  roomSessionState: Pick<RoomSessionState, "session" | "displayName">;
   settingsState: {
     pageShareButtonEnabled: boolean;
   };
@@ -111,29 +101,14 @@ export function createMessageController(args: {
   notifyPageShareButtonSettings: () => Promise<void>;
   notifyAll: () => void;
 }): MessageController {
-  const session = () =>
-    getRoomSessionView(args.connectionState, args.roomSessionState);
+  const { session } = args.roomSessionState;
+  const access = () => session.access(args.connectionState);
 
   async function updatePageShareButtonEnabled(enabled: boolean): Promise<void> {
     args.settingsState.pageShareButtonEnabled = enabled;
     await args.persistProfileState();
     args.notifyAll();
     await args.notifyPageShareButtonSettings();
-  }
-
-  function canAutoShareNextVideoFromSender(): boolean {
-    const sharedByMemberId =
-      args.roomSessionState.roomState?.sharedVideo?.sharedByMemberId;
-    // Identity check only: the sender must be the room's current sharer. The
-    // source-tab binding is verified separately in the handler (after the room
-    // check) so it can be re-claimed when an MV3 worker restart lost it. This is
-    // also deliberately not gated on connectivity — the handler defers offline.
-    return (
-      args.roomSessionState.roomCode !== null &&
-      args.roomSessionState.memberToken !== null &&
-      args.roomSessionState.memberId !== null &&
-      sharedByMemberId === args.roomSessionState.memberId
-    );
   }
 
   async function handleRuntimeMessage(
@@ -163,13 +138,26 @@ export function createMessageController(args: {
         return;
       case "popup:get-state":
         args.diagnosticsController.maybeLogPopupStateRequest();
-        if (args.roomSessionState.roomCode && !args.connectionState.connected) {
+        if (session.wantsConnection && !args.connectionState.connected) {
           void args.socketController.connect();
         }
         sendResponse(args.popupStateController.popupState());
         return;
       case "popup:get-active-video": {
+        const before = access();
         const response = await args.shareController.getActiveVideoPayload();
+        const live = access();
+        if (before.member !== live.member || !live.canStartShare) {
+          // The old read must not replace the new session's error or authorize
+          // a confirmation for a room the user no longer occupies.
+          sendResponse({
+            ok: false,
+            payload: null,
+            tabId: response.tabId,
+            error: t("shareContextChanged"),
+          });
+          return;
+        }
         if (!response.ok && response.error) {
           args.connectionState.lastError = response.error;
         } else {
@@ -185,16 +173,15 @@ export function createMessageController(args: {
         // cannot authorize replacing the video, and a failed new request
         // should leave any previously confirmed queued share intact.
         const { confirmation } = message;
-        const { socket } = args.connectionState;
+        const { member: initialMember } = access();
         const validate = (video?: SharedVideo): string | null => {
-          const { roomCode, roomState } = session();
-          if (roomCode && !roomState) return t("shareRoomNotReady");
+          const { member, snapshot, canStartShare } = access();
+          if (!canStartShare) return t("shareRoomNotReady");
           if (
             !confirmation ||
-            confirmation.roomCode !== roomCode ||
-            confirmation.previousUrl !==
-              (roomState?.sharedVideo?.url ?? null) ||
-            (roomCode && args.connectionState.socket !== socket) ||
+            confirmation.roomCode !== (member?.roomCode ?? null) ||
+            confirmation.previousUrl !== (snapshot?.sharedVideo?.url ?? null) ||
+            member !== initialMember ||
             (video &&
               !areSharedVideoUrlsEqual(confirmation.videoUrl, video.url))
           ) {
@@ -239,14 +226,13 @@ export function createMessageController(args: {
         sendResponse(args.popupStateController.popupState());
         return;
       case "content:get-share-context": {
-        const { roomCode, roomState } = session();
-        const sharedVideo = roomState?.sharedVideo ?? null;
-        const unavailable = Boolean(roomCode && !roomState);
+        const { snapshot, canStartShare } = access();
+        const sharedVideo = snapshot?.sharedVideo ?? null;
         sendResponse({
-          ok: !unavailable,
-          ...(unavailable ? { error: t("shareRoomNotReady") } : {}),
-          roomCode,
-          memberCount: roomState?.members.length ?? null,
+          ok: canStartShare,
+          ...(!canStartShare ? { error: t("shareRoomNotReady") } : {}),
+          roomCode: session.target?.roomCode ?? null,
+          memberCount: snapshot?.members.length ?? null,
           sharedVideo: sharedVideo
             ? {
                 videoId: sharedVideo.videoId,
@@ -277,39 +263,14 @@ export function createMessageController(args: {
           } satisfies ShareCurrentVideoResponse);
           return;
         }
-        if (!canAutoShareNextVideoFromSender()) {
+        if (!session.ownedCachedVideo) {
           sendResponse({ ok: true } satisfies ShareCurrentVideoResponse);
           return;
         }
 
-        // While disconnected the local room state may be stale, and queuing the
-        // share to flush on reconnect would let it overwrite whatever another
-        // member shared in the meantime (the `room:joined` path flushes pending
-        // shares before the fresh `room:state` arrives). Defer with a retryable
-        // failure so the content controller retries once reconnected, when the
-        // room check below can run against authoritative state.
-        //
-        // `awaitingFreshRoomState` extends the same guard across the reconnect
-        // handshake: the socket reports `connected` as soon as it opens, but the
-        // re-sent `room:join` is not acknowledged (`room:joined` → fresh
-        // `room:state`) until later. Sending in that window would run against a
-        // stale `roomState`/member token, and `queueOrSendSharedVideo` returns
-        // success immediately — silencing the content retry — even if the server
-        // rejects the `video:share` for not-yet-rejoined, or the room has since
-        // been advanced by another member. Keep deferring until authoritative
-        // room state lands.
-        //
-        // `!isSocketWritable` closes the CLOSING micro-window: the socket has
-        // already moved to CLOSING/CLOSED but its close event has not fired, so
-        // `connected` still reads true. Without this the auto-share would reach
-        // `queueOrSendSharedVideo`, take its offline branch, and queue a
-        // `pendingSharedVideo` that the reconnect `room:joined` flushes before
-        // fresh `room:state` — clobbering whatever the room advanced to.
-        if (
-          !args.connectionState.connected ||
-          !isSocketWritable(args.connectionState.socket) ||
-          args.roomSessionState.awaitingFreshRoomState
-        ) {
+        // Auto-share must never enter the explicit share queue during a rejoin.
+        const initial = access();
+        if (!initial.snapshot) {
           args.diagnosticsController.log(
             "content",
             args.connectionState.connected
@@ -345,7 +306,8 @@ export function createMessageController(args: {
         //     skip so this stale autoplay does not override it.
         const classifyRoomSchedule = ():
           "on-scheduled" | "share-in-flight" | "moved-on" => {
-          const sharedVideo = args.roomSessionState.roomState?.sharedVideo;
+          const { member, snapshot } = access();
+          const sharedVideo = snapshot?.sharedVideo;
           const sharedVideoUrl = sharedVideo?.url ?? null;
           if (
             sharedVideoUrl !== null &&
@@ -357,8 +319,8 @@ export function createMessageController(args: {
             // re-shared the same URL during an await, the URL is unchanged but
             // `sharedByMemberId` is now someone else's — this stale autoplay must
             // not override the new sharer's freshly acquired control.
-            args.roomSessionState.memberId !== null &&
-            sharedVideo?.sharedByMemberId === args.roomSessionState.memberId
+            member !== null &&
+            sharedVideo?.sharedByMemberId === member.memberId
           ) {
             return "on-scheduled";
           }
@@ -460,6 +422,21 @@ export function createMessageController(args: {
           return;
         }
 
+        // A new membership, even in the same room, needs a new check
+        // against its own snapshot before claiming the source tab.
+        const current = access();
+        if (!current.snapshot || current.member !== initial.member) {
+          args.diagnosticsController.log(
+            "content",
+            "Auto-share next video deferred: connection dropped while validating, will retry after reconnect",
+          );
+          sendResponse({
+            ok: false,
+            deferred: true,
+          } satisfies ShareCurrentVideoResponse);
+          return;
+        }
+
         // `getVideoPayloadFromTab` yielded the event loop, so re-confirm the room
         // is still on `previousSharedUrl` before overwriting it. A manual share
         // or fresh room state received in that window means the room has moved
@@ -500,31 +477,6 @@ export function createMessageController(args: {
             sendResponse({ ok: true } satisfies ShareCurrentVideoResponse);
             return;
           }
-        }
-
-        // Re-check connectivity right before sending. The validations above
-        // (`getVideoPayloadFromTab`, the re-claim) yielded the event loop, so the
-        // socket may have dropped (or a reconnect handshake started) in between.
-        // `queueOrSendSharedVideo` would then take its offline branch and store
-        // this non-explicit auto-share as a pending share that flushes on the
-        // next `room:joined` — before the fresh `room:state` — clobbering whatever
-        // the room advanced to while we were disconnected. Defer instead so the
-        // content controller retries against authoritative state. `!isSocketWritable`
-        // also covers the CLOSING micro-window where `connected` still reads true.
-        if (
-          !args.connectionState.connected ||
-          !isSocketWritable(args.connectionState.socket) ||
-          args.roomSessionState.awaitingFreshRoomState
-        ) {
-          args.diagnosticsController.log(
-            "content",
-            "Auto-share next video deferred: connection dropped while validating, will retry after reconnect",
-          );
-          sendResponse({
-            ok: false,
-            deferred: true,
-          } satisfies ShareCurrentVideoResponse);
-          return;
         }
 
         // An explicit share the user just made only sets a pending local share;
@@ -594,31 +546,22 @@ export function createMessageController(args: {
         if (args.roomSessionState.displayName !== message.payload.displayName) {
           args.roomSessionState.displayName = message.payload.displayName;
           await args.persistProfileState();
-          if (
-            session().connected &&
-            args.roomSessionState.roomCode &&
-            args.roomSessionState.memberToken
-          ) {
-            args.sendToServer({
-              type: "profile:update",
-              payload: {
-                memberToken: args.roomSessionState.memberToken,
-                displayName: args.roomSessionState.displayName,
-              },
-            });
-          }
+          const update = session.profileUpdate(
+            args.connectionState,
+            args.roomSessionState.displayName,
+          );
+          if (update) args.sendToServer(update);
         }
         sendResponse({ ok: true });
         return;
       case "content:next-playback-seq":
         sendResponse(args.nextSeq());
         return;
-      case "content:playback-update":
+      case "content:playback-update": {
+        const { member, snapshot } = access();
         if (
-          session().connected &&
-          isSocketWritable(args.connectionState.socket) &&
-          !args.roomSessionState.awaitingFreshRoomState &&
-          args.roomSessionState.memberToken &&
+          member &&
+          snapshot &&
           args.tabController.isActiveSharedTab(
             sender.tab?.id,
             message.payload.url,
@@ -627,12 +570,11 @@ export function createMessageController(args: {
           args.sendToServer({
             type: "playback:update",
             payload: {
-              memberToken: args.roomSessionState.memberToken,
+              memberToken: member.memberToken,
               playback: {
                 ...message.payload,
                 serverTime: 0,
-                actorId:
-                  args.roomSessionState.memberId ?? message.payload.actorId,
+                actorId: member.memberId,
               },
             },
           });
@@ -641,9 +583,12 @@ export function createMessageController(args: {
           sendResponse({ ok: false });
         }
         return;
+      }
       case "content:get-room-state": {
-        const { roomCode, memberId, roomState } = session();
-        if (args.roomSessionState.roomCode && !args.connectionState.connected) {
+        const { roomCode, memberId, roomState } = session.view(
+          args.connectionState,
+        );
+        if (session.wantsConnection && !args.connectionState.connected) {
           void args.socketController.connect();
         }
         // Return the cache immediately, but always ask the shared socket

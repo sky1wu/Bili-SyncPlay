@@ -18,8 +18,7 @@ test("reconnect scheduling requires an active room or pending create and has no 
     shouldReconnect({
       connected: false,
       reconnectTimer: null,
-      roomCode: "ROOM01",
-      pendingCreateRoom: false,
+      wantsConnection: true,
     }),
     true,
   );
@@ -28,8 +27,7 @@ test("reconnect scheduling requires an active room or pending create and has no 
     shouldReconnect({
       connected: false,
       reconnectTimer: null,
-      roomCode: null,
-      pendingCreateRoom: false,
+      wantsConnection: false,
     }),
     false,
   );
@@ -38,8 +36,7 @@ test("reconnect scheduling requires an active room or pending create and has no 
     shouldReconnect({
       connected: true,
       reconnectTimer: null,
-      roomCode: "ROOM01",
-      pendingCreateRoom: false,
+      wantsConnection: true,
     }),
     false,
   );
@@ -48,8 +45,7 @@ test("reconnect scheduling requires an active room or pending create and has no 
     shouldReconnect({
       connected: false,
       reconnectTimer: 42,
-      roomCode: "ROOM01",
-      pendingCreateRoom: false,
+      wantsConnection: true,
     }),
     false,
   );

@@ -23,23 +23,24 @@
   每一处 `room:state` 和 v7 `room:playback-updated` 发送点都必须打上它，
   扩展端则在状态进入存储或被 member-delta 重新包装之前把它剥掉。
 
-- **播放快照的到达时刻，必须记录在快照可被观测之前。** 一旦它写进 `roomSessionState.roomState`，
-  正在重新水合的内容脚本（`content:get-room-state`）就能读到它，成员的加入/离开也能把它重新包装；
-  而谁先做补偿，谁就会把它锚在**自己**的那一刻上，丢掉房间在此之前播过的一切。
-  `markPlaybackArrival` 必须在写入之前、且在任何 `await` 之前执行。把 socket 消息串行化并不能覆盖这一点：
-  那些读取方走的是 `chrome.runtime` 通道，不是 socket。
+- **在播放快照对外可见之前记录到达时刻。** 先调用 `markPlaybackArrival`，再调用 `session.apply`，
+  并在第一次 `await` 之前完成。只要[房间会话](./room-session.zh-CN.md)开放了快照，
+  内容脚本就能通过 `content:get-room-state` 读取它，成员变更也可以复用它。
+  如果没有到达时间，最先读取快照的一方就会把播放锚定在读取时刻，丢掉从到达到读取之间的进度。
+  即使 socket 消息串行处理，`chrome.runtime` 通道上的读取仍可同时发生。
 
 - **下行延迟的变化只能从实时播放快照推断。** 同一连接、房间、视频和基础倍速下，比较扣除快照年龄后的
   本地到达间隔、服务端更新间隔和视频进度增量除以基础倍速得到的时长。只补偿后两者共同支持的变化量，
   累计补偿上限为 2.5 秒。本地到达节奏与播放进度一致时，单独的服务端校时不能增加或清除已有补偿。
   重读缓存不能建立延迟基准，首条快照也无法推断传输耗时。
 
-- **每个 `await` 之后，先确认手里的房间状态仍是当前的，再做补偿或投递。** 处理器是按 socket 消息逐条以
-  `void handleServerMessage(...)` 启动的，彼此不串行，所以某个处理器在 await 期间（`ensureSharedVideoOpen`
-  可能要开一个标签页）新状态可以后来居上。被取代的快照必须丢弃而不是投递：内容脚本的陈旧判断是按 actor 做的
-  （`lastAppliedVersionByActor`），因此一份来自**另一位成员**的、已被超越的快照会被接受，并把播放拉回过去。
-  `handleRoomStateMessage`、`applyRoomMemberState`、`expireBootstrapRoomStateWait` 各自都带着这道检查；
-  新增的投递路径需要自己那一份。
+- **每次 `await` 之后，先复核入房身份和快照，再补偿或投递播放状态。** 各条 socket 消息并发处理，
+  来自其他成员的旧快照可能通过内容脚本按 actor 做的版本检查，把播放进度拉回过去。
+  `handleRoomStateMessage` 和 `applyRoomMemberState` 通过 `captureDeliveryGuard` 确认本次入房授权仍然有效、
+  连接仍可写，再检查 `session.cache` 是否已有更新。重入时房间码和成员 ID 都可能复用，
+  新增投递路径也需要这两道检查。等待首份全量状态期间，`expireBootstrapRoomStateWait`
+  可通过 `applyRoomMemberState` 将成员变化合并进缓存。超时本身不能授权投递缓存中的视频或播放进度。
+  最后一次等待包括 `chrome.tabs.query`。查询返回后才构造通知，重新核实本次入房授权，使用原快照的播放锚点。
 
 - **凡是代表"这不是用户干的"的标记，都必须以它自己的窗口去问手势，且不得开任何例外。**
   `lastUserGestureAt` 是内容脚本判断某次导航/暂停是否出自用户的唯一证据，而 `userGestureGraceMs`（约 1.2s）

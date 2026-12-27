@@ -1,3 +1,4 @@
+import { seedSession } from "./room-session-fixture";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createPopupStateSnapshot } from "../src/background/popup-bus";
@@ -9,12 +10,9 @@ test("popup snapshot includes connection, room, retry, clock, and logs state", (
   state.connection.serverUrl = "ws://localhost:9999";
   state.connection.lastError = "boom";
   state.connection.reconnectAttempt = 2;
-  state.room.roomCode = "ROOM01";
-  state.room.joinToken = "join-token";
-  state.room.memberId = "member-1";
+  state.connection.socket = { readyState: WebSocket.OPEN } as WebSocket;
+  seedSession(state.room.session);
   state.room.displayName = "Alice";
-  state.room.pendingCreateRoom = true;
-  state.room.pendingJoinRoomCode = "ROOM02";
   state.clock.clockOffsetMs = 120;
   state.clock.rttMs = 45;
   state.settings.pageShareButtonEnabled = false;
@@ -44,8 +42,8 @@ test("popup snapshot includes connection, room, retry, clock, and logs state", (
 test("an explicit join keeps transport status separate from pending membership", () => {
   const state = createBackgroundRuntimeState();
   state.connection.connected = true;
-  state.room.pendingJoinRoomCode = "ROOM01";
-  state.room.pendingJoinRequestSent = true;
+  state.room.session.queueJoin("ROOM01", "token");
+  state.room.session.nextRequest(state.connection.socketGeneration, null);
   const { payload } = createPopupStateSnapshot({
     state,
     retryInMs: null,

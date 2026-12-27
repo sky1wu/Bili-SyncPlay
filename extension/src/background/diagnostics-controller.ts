@@ -56,14 +56,16 @@ export function createDiagnosticsController(args: {
   }
 
   function maybeLogPopupStateRequest(): void {
-    const key = `${args.roomSessionState.roomCode ?? "none"}|${args.connectionState.connected}|${args.roomSessionState.pendingJoinRoomCode ?? "none"}`;
+    const { roomCode, connected, pendingJoinRoomCode } =
+      args.roomSessionState.session.view(args.connectionState);
+    const key = `${roomCode ?? "none"}|${connected}|${pendingJoinRoomCode ?? "none"}`;
     if (key === args.diagnosticsState.lastPopupStateLogKey) {
       return;
     }
     args.diagnosticsState.lastPopupStateLogKey = key;
     log(
       "background",
-      `Popup requested state room=${args.roomSessionState.roomCode ?? "none"} connected=${args.connectionState.connected} pendingJoin=${args.roomSessionState.pendingJoinRoomCode ?? "none"}`,
+      `Popup requested state room=${roomCode ?? "none"} connected=${connected} pendingJoin=${pendingJoinRoomCode ?? "none"}`,
     );
   }
 

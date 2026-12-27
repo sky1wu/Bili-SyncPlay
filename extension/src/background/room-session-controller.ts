@@ -4,10 +4,10 @@ import type {
   ServerMessage,
   ClientMessage,
 } from "@bili-syncplay/protocol";
+import type { CreationFrames } from "./room-session";
 import type { RoomRefreshController } from "./room-refresh-controller";
 import type { ShareController } from "./share-controller";
-import { PROTOCOL_VERSION } from "@bili-syncplay/protocol";
-import type { BackgroundToContentMessage } from "../shared/messages";
+import type { ContentNotification } from "./content-bus";
 import {
   decideIncomingRoomState,
   isSharedVideoChange,
@@ -29,6 +29,8 @@ import { resolvePlaybackAnchorAtMs } from "./clock-sync";
 // rejoin waits only for the server reply, with no popup caller to release.
 const JOIN_TIMEOUT_MS = 3000;
 const REJOIN_TIMEOUT_MS = 10_000;
+// A sent create cannot be replayed safely. Bound the wait for its result.
+const CREATE_TIMEOUT_MS = 10_000;
 type PendingMemberDelta = {
   type: "joined" | "left";
   roomCode: string;
@@ -40,7 +42,9 @@ const FULL_REFRESH_INTERVAL_MS = 60_000;
 const DEFAULT_BOOTSTRAP_ROOM_STATE_TIMEOUT_MS = 5_000;
 
 export interface RoomSessionController {
-  sendJoinRequest(targetRoomCode: string, targetJoinToken: string): void;
+  onSocketOpen(): void;
+  createRoomForShare(): Promise<void>;
+  cancelRoomForShare(reason: "replace" | "cancel"): void;
   onSocketClosed(): void;
   handleServerMessage(message: ServerMessage): Promise<void>;
   clearCurrentRoomContext(
@@ -76,7 +80,7 @@ export function createRoomSessionController(args: {
   onRoomEstablished: ShareController["onRoomEstablished"];
   handleShareReply: ShareController["handleShareReply"];
   ensureSharedVideoOpen: (state: RoomState) => Promise<void>;
-  notifyContentScripts: (message: BackgroundToContentMessage) => Promise<void>;
+  notifyContentScripts: (read: ContentNotification) => Promise<void>;
   compensateRoomState: (state: RoomState, anchorAtMs?: number) => RoomState;
   markPlaybackArrival: (
     playback: RoomState["playback"],
@@ -105,17 +109,17 @@ export function createRoomSessionController(args: {
   getMonotonicNow?: () => number;
   bootstrapRoomStateTimeoutMs?: number;
 }): RoomSessionController {
-  // Both join paths own a deadline. Only a popup request has a caller to
-  // resolve. A stored session keeps its credentials across failed attempts.
-  let pendingJoin: {
+  const { session } = args.roomSessionState;
+  const member = () => session.access(args.connectionState).member;
+  // The deadline owns only resources. The session decides whether a reply
+  // belongs to a manual join, a rejoin or an established room.
+  let entryDeadline: {
     timer: ReturnType<typeof globalThis.setTimeout>;
+    expiresAt: number;
+    expire: () => void;
     resolve?: () => void;
   } | null = null;
-  // A new room action invalidates any earlier persistence/probe continuation.
-  let roomAction = 0;
   let pendingMemberDeltas: PendingMemberDelta[] = [];
-  let waitingForBootstrapRoomState = false;
-  let bootstrapRoomStateGeneration = 0;
   let bootstrapRoomStateTimer: ReturnType<typeof globalThis.setTimeout> | null =
     null;
   const bootstrapRoomStateTimeoutMs =
@@ -198,18 +202,9 @@ export function createRoomSessionController(args: {
   }
 
   function isAwaitingRoomBootstrapFor(roomCode: string): boolean {
-    if (
-      waitingForBootstrapRoomState &&
-      args.roomSessionState.roomCode === roomCode
-    ) {
-      return true;
-    }
-    if (!args.roomSessionState.pendingJoinRequestSent) {
-      return false;
-    }
     return (
-      args.roomSessionState.roomCode === roomCode ||
-      args.roomSessionState.pendingJoinRoomCode === roomCode
+      (bootstrapRoomStateTimer !== null && member()?.roomCode === roomCode) ||
+      session.joiningRoom(args.connectionState.socketGeneration) === roomCode
     );
   }
 
@@ -219,39 +214,27 @@ export function createRoomSessionController(args: {
       roomVersion = undefined;
       lastFullAt = 0;
     }
-    waitingForBootstrapRoomState = false;
-    args.roomSessionState.awaitingFreshRoomState = false;
-    bootstrapRoomStateGeneration += 1;
     if (bootstrapRoomStateTimer !== null) {
       globalThis.clearTimeout(bootstrapRoomStateTimer);
       bootstrapRoomStateTimer = null;
     }
   }
 
-  // A CLOSING socket can be replaced before it dispatches close. The new
-  // generation already owns delivery, even while it is still CONNECTING.
+  // A closing transport loses its write permission before the close event.
+  // Every admission has its own identity, even on a same-room reconnect.
   function captureDeliveryGuard(): () => boolean {
-    const generation = bootstrapRoomStateGeneration;
-    const { socketGeneration } = args.connectionState;
-    return () =>
-      generation === bootstrapRoomStateGeneration &&
-      socketGeneration === args.connectionState.socketGeneration;
+    const admitted = member();
+    return () => admitted !== null && member() === admitted;
   }
 
   async function expireBootstrapRoomStateWait(
     isCurrent: () => boolean,
   ): Promise<void> {
-    if (!waitingForBootstrapRoomState || !isCurrent()) return;
-
-    waitingForBootstrapRoomState = false;
-    // Deliberately do NOT clear `awaitingFreshRoomState` here: this timeout only
-    // bounds how long queued member deltas wait, not the authoritative room
-    // state. If `room:state` is simply slow, releasing the guard would let a
-    // deferred auto-share send against the pre-disconnect room snapshot/member
-    // token and clobber whatever the room advanced to. Keep deferring until a
-    // real `room:state` (or room teardown) lands.
+    if (bootstrapRoomStateTimer === null || !isCurrent()) return;
+    // The deadline bounds only the member queue. Snapshot access is still
+    // withheld until a full state arrives.
     bootstrapRoomStateTimer = null;
-    const roomCode = args.roomSessionState.roomCode;
+    const roomCode = member()?.roomCode;
     if (!roomCode) {
       clearPendingMemberDeltas();
       return;
@@ -260,7 +243,7 @@ export function createRoomSessionController(args: {
       return;
     }
 
-    const currentState = args.roomSessionState.roomState;
+    const currentState = session.cache;
     if (!currentState || currentState.roomCode !== roomCode) {
       clearPendingMemberDeltasForRoom(roomCode);
       args.log(
@@ -281,10 +264,7 @@ export function createRoomSessionController(args: {
 
   function startWaitingForBootstrapRoomState(): void {
     stopWaitingForBootstrapRoomState();
-    waitingForBootstrapRoomState = true;
     args.roomRefresh.awaitBootstrap();
-    args.roomSessionState.awaitingFreshRoomState = true;
-    bootstrapRoomStateGeneration += 1;
     const isCurrent = captureDeliveryGuard();
     bootstrapRoomStateTimer = globalThis.setTimeout(() => {
       void expireBootstrapRoomStateWait(isCurrent);
@@ -295,163 +275,173 @@ export function createRoomSessionController(args: {
     timerControls?.unref?.();
   }
 
-  function syncProfileAfterRoomEstablished(): void {
-    if (
-      !args.connectionState.connected ||
-      !args.roomSessionState.memberToken ||
-      !args.roomSessionState.displayName
-    ) {
-      return;
-    }
-
-    args.sendToServer({
-      type: "profile:update",
-      payload: {
-        memberToken: args.roomSessionState.memberToken,
-        displayName: args.roomSessionState.displayName,
-      },
-    });
-  }
-
-  function startJoin(resolve?: () => void): void {
-    const { socketGeneration } = args.connectionState;
-    const timer = globalThis.setTimeout(
-      () => {
-        if (pendingJoin?.timer !== timer) return;
-        if (resolve) {
-          args.disconnectSocket();
-          failJoin(t("joinTimeout"));
-        } else if (args.connectionState.socketGeneration === socketGeneration) {
-          retryRejoin(t("rejoinTimeout"));
-        }
-      },
-      resolve ? JOIN_TIMEOUT_MS : REJOIN_TIMEOUT_MS,
-    );
-    pendingJoin = { timer, resolve };
-  }
-
-  function sendJoinRequest(
-    targetRoomCode: string,
-    targetJoinToken: string,
+  function startEntryDeadline(
+    kind: "join" | "rejoin" | "create",
+    resolve?: () => void,
   ): void {
-    if (!pendingJoin?.resolve) {
-      // A replacement socket can open before the old one's close event.
-      resetRoomHandshake();
-      startJoin();
-    }
-    args.roomSessionState.awaitingFreshRoomState = true;
-    args.roomSessionState.pendingJoinRequestSent = true;
-    args.sendToServer({
-      type: "room:join",
-      payload: {
-        roomCode: targetRoomCode,
-        joinToken: targetJoinToken,
-        ...(args.roomSessionState.memberToken
-          ? { memberToken: args.roomSessionState.memberToken }
-          : {}),
-        displayName: args.roomSessionState.displayName ?? undefined,
-        protocolVersion: PROTOCOL_VERSION,
-      },
-    });
+    const timeout =
+      kind === "join"
+        ? JOIN_TIMEOUT_MS
+        : kind === "create"
+          ? CREATE_TIMEOUT_MS
+          : REJOIN_TIMEOUT_MS;
+    const expiresAt = monotonicNow() + timeout;
+    const expire = () => {
+      if (entryDeadline?.timer !== timer) return;
+      if (kind === "create") {
+        // The share's deadline includes the preceding tab lookup and may
+        // already have elapsed before the creation deadline.
+        args.expirePendingLocalShareIfNeeded();
+        if (entryDeadline?.timer !== timer) return;
+      }
+      if (kind === "rejoin") {
+        if (
+          !session.hasSupersededRequest(args.connectionState.socketGeneration)
+        )
+          retryRejoin(t("rejoinTimeout"));
+      } else {
+        args.disconnectSocket();
+        failEntry(t(kind === "join" ? "joinTimeout" : "roomCreateInterrupted"));
+      }
+    };
+    const timer = globalThis.setTimeout(expire, timeout);
+    entryDeadline = { timer, expiresAt, expire, resolve };
+    (timer as { unref?: () => void }).unref?.();
   }
 
-  function finishJoin(): void {
-    args.roomSessionState.pendingJoinRoomCode = null;
-    args.roomSessionState.pendingJoinToken = null;
-    args.roomSessionState.pendingJoinRequestSent = false;
-    if (pendingJoin) {
-      globalThis.clearTimeout(pendingJoin.timer);
-      pendingJoin.resolve?.();
+  // Timers can be dispatched late. A reply must not win solely because it
+  // was delivered before the timeout callback.
+  function expireEntryIfDue(): boolean {
+    if (session.pendingCreate) {
+      args.expirePendingLocalShareIfNeeded();
+      if (!session.pendingCreate) return true;
     }
-    pendingJoin = null;
+    if (!entryDeadline || monotonicNow() < entryDeadline.expiresAt)
+      return false;
+    entryDeadline.expire();
+    return true;
+  }
+
+  function onSocketOpen(): void {
+    const { socketGeneration } = args.connectionState;
+    if (session.hasSupersededRequest(socketGeneration)) onSocketClosed();
+    if (expireEntryIfDue() || !session.access(args.connectionState).writable)
+      return;
+    const request = session.nextRequest(
+      socketGeneration,
+      args.roomSessionState.displayName,
+    );
+    if (!request) return;
+    if (session.phase === "rejoining") {
+      // The replacement can open before the old socket dispatches close.
+      resetRoomHandshake();
+      startEntryDeadline("rejoin");
+    } else if (request.type === "room:create") {
+      startEntryDeadline("create");
+    }
+    args.sendToServer(request);
+  }
+
+  function finishEntry(): void {
+    if (!entryDeadline) return;
+    globalThis.clearTimeout(entryDeadline.timer);
+    entryDeadline.resolve?.();
+    entryDeadline = null;
   }
 
   function resetRoomHandshake(): void {
-    finishJoin();
+    finishEntry();
     clearPendingMemberDeltas();
     stopWaitingForBootstrapRoomState();
   }
 
   function retryRejoin(error: string): void {
     args.connectionState.lastError = error;
-    // Retire the unconfirmed connection before releasing its join guard.
-    // Its eventual close / late replies must not own the next attempt.
-    args.retryConnection();
+    session.disconnected();
     resetRoomHandshake();
+    args.retryConnection();
     args.notifyAll();
   }
 
-  function failJoin(error: string): void {
-    args.log(
-      "background",
-      `Join failed for room ${args.roomSessionState.pendingJoinRoomCode}`,
-    );
+  function failEntry(error: string): void {
+    const invite = session.pendingJoin;
+    if (invite)
+      args.log("background", `Join failed for room ${invite.roomCode}`);
     args.connectionState.lastError = error;
-    args.resetRoomLifecycleTransientState("join-room", "join failed");
+    session.clear();
     resetRoomHandshake();
+    args.resetRoomLifecycleTransientState(
+      invite ? "join-room" : "create-room",
+      invite ? "join failed" : "create failed",
+    );
     args.notifyAll();
   }
 
   function onSocketClosed(): void {
-    // A stored room rejoins on the next socket. Only a popup join has a
-    // caller and no stored credentials with which to reconnect.
-    if (pendingJoin?.resolve) {
-      failJoin(
+    if (session.pendingJoin) {
+      failEntry(
         args.connectionState.lastError ?? t("connectionServerUnreachable"),
       );
-    } else {
-      resetRoomHandshake();
+      return;
     }
+    if (session.pendingCreate && session.phase !== "create-pending") {
+      failEntry(args.connectionState.lastError ?? t("roomCreateInterrupted"));
+      return;
+    }
+    session.disconnected();
+    resetRoomHandshake();
   }
 
-  async function handleServerMessage(message: ServerMessage): Promise<void> {
-    // Stamped before anything can await: everything between the socket event and
-    // here is synchronous, so this is when the message reached us.
-    const receivedAtMs = monotonicNow();
+  async function establishMembership(frames?: CreationFrames): Promise<void> {
+    args.connectionState.lastError = null;
+    args.resetReconnectState();
+    finishEntry();
+    startWaitingForBootstrapRoomState();
+    const update = session.profileUpdate(
+      args.connectionState,
+      args.roomSessionState.displayName,
+    );
+    if (update) args.sendToServer(update);
+    args.onRoomEstablished();
+    const isCurrent = captureDeliveryGuard();
+    // Replay any bootstrap received while the tab read was pending before
+    // yielding. A newer socket frame must observe the correct revision.
+    const full = frames?.full;
+    const playback = frames?.playback;
+    await Promise.all([
+      full && handleServerMessage(full.message, full.receivedAtMs),
+      playback && handleServerMessage(playback.message, playback.receivedAtMs),
+      args.persistState(),
+    ]);
+    if (isCurrent()) args.notifyAll();
+  }
+
+  async function handleServerMessage(
+    message: ServerMessage,
+    receivedAtMs = monotonicNow(),
+  ): Promise<void> {
+    if (expireEntryIfDue()) return;
+    const { socketGeneration } = args.connectionState;
     switch (message.type) {
       case "room:created":
-        if (pendingJoin) return;
-        clearPendingMemberDeltas();
-        finishJoin();
-        args.roomSessionState.roomCode = message.payload.roomCode;
-        args.roomSessionState.joinToken = message.payload.joinToken;
-        args.roomSessionState.memberToken = message.payload.memberToken;
-        args.roomSessionState.memberId = message.payload.memberId;
-        args.connectionState.lastError = null;
-        startWaitingForBootstrapRoomState();
-        syncProfileAfterRoomEstablished();
-        args.onRoomEstablished(message.payload.serverProtocolVersion);
-        await args.persistState();
-        args.notifyAll();
-        return;
-      case "room:joined":
+      case "room:joined": {
         if (
-          message.payload.roomCode !==
-            (args.roomSessionState.pendingJoinRoomCode ??
-              args.roomSessionState.roomCode) ||
-          !args.roomSessionState.pendingJoinRequestSent
+          !session.accept(
+            message,
+            socketGeneration,
+            args.roomSessionState.pendingSharedVideo !== null,
+          )
         )
           return;
-        clearPendingMemberDeltasExceptRoom(message.payload.roomCode);
-        args.roomSessionState.roomCode = message.payload.roomCode;
-        args.roomSessionState.joinToken =
-          args.roomSessionState.pendingJoinToken ??
-          args.roomSessionState.joinToken;
-        args.roomSessionState.memberToken = message.payload.memberToken;
-        args.roomSessionState.memberId = message.payload.memberId;
-        args.connectionState.lastError = null;
-        args.resetReconnectState();
-        finishJoin();
-        startWaitingForBootstrapRoomState();
-        syncProfileAfterRoomEstablished();
-        args.onRoomEstablished(message.payload.serverProtocolVersion);
-        await args.persistState();
-        args.notifyAll();
+        if (message.type === "room:created") clearPendingMemberDeltas();
+        else clearPendingMemberDeltasExceptRoom(message.payload.roomCode);
+        await establishMembership();
         return;
+      }
       case "room:playback-updated":
       case "room:state": {
-        // Only room:joined establishes the requested membership and token.
-        if (pendingJoin) return;
+        if (session.stageCreationFrame(message, receivedAtMs, socketGeneration))
+          return;
         const {
           roomCode,
           playback,
@@ -461,9 +451,9 @@ export function createRoomSessionController(args: {
         } = message.payload;
         // A delayed read can cross a room change on the same socket.
         // Only the active room's snapshot can settle its refresh.
-        if (roomCode !== args.roomSessionState.roomCode) return;
+        if (roomCode !== member()?.roomCode) return;
         let state: RoomState;
-        const current = args.roomSessionState.roomState;
+        const current = session.cache;
         if (message.type === "room:playback-updated") {
           const { roomVersion: revision } = message.payload;
           if (roomVersion !== undefined && revision <= roomVersion) return;
@@ -471,8 +461,7 @@ export function createRoomSessionController(args: {
           if (
             !current ||
             current.roomCode !== roomCode ||
-            args.roomSessionState.awaitingFreshRoomState ||
-            isAwaitingRoomBootstrapFor(roomCode) ||
+            session.phase !== "ready" ||
             !sharedUrl ||
             sharedUrl !== args.normalizeUrl(playback.url)
           ) {
@@ -533,49 +522,42 @@ export function createRoomSessionController(args: {
         args.handleShareReply(message);
         return;
       case "error": {
-        args.logServerError(message.payload.code, message.payload.message);
-        // A tagged error belongs to a share, never to a newer join. An
-        // untagged rejoin rejection can also fail a queued manual share.
-        const tagged = message.payload.shareRequestId !== undefined;
-        if ((tagged || !pendingJoin?.resolve) && args.handleShareReply(message))
-          return;
-        if (pendingJoin && tagged) return;
-        // A manual join sends no member credentials. Errors requiring a
-        // membership, or arriving before the send, cannot reject it.
+        const { code, message: detail, shareRequestId } = message.payload;
+        args.logServerError(code, detail);
+        const tagged = shareRequestId !== undefined;
+        const action = session.errorAction(
+          code,
+          tagged,
+          args.connectionState.socketGeneration,
+        );
+        // A rejected handshake can also reject a manual share already queued
+        // behind it. Tagged errors are correlated by the share controller.
         if (
-          pendingJoin?.resolve &&
-          (!args.roomSessionState.pendingJoinRequestSent ||
-            message.payload.code === "not_in_room" ||
-            message.payload.code === "member_token_invalid")
+          (tagged || (!session.pendingJoin && action !== "ignore")) &&
+          args.handleShareReply(message, action === "forget")
         )
           return;
-        const error = localizeServerError(
-          message.payload.code,
-          message.payload.message,
-        );
-        if (pendingJoin?.resolve) {
-          failJoin(error);
+        if (action === "ignore") return;
+        const error = localizeServerError(code, detail);
+        if (action === "join-failed" || action === "create-failed") {
+          if (session.phase === "awaiting-share") args.disconnectSocket();
+          failEntry(error);
           return;
         }
-        args.connectionState.lastError = error;
-        if (
-          args.roomSessionState.roomCode &&
-          (message.payload.code === "room_not_found" ||
-            message.payload.code === "join_token_invalid" ||
-            message.payload.code === "unsupported_protocol_version")
-        ) {
-          if (pendingJoin) args.disconnectSocket();
+        if (action === "forget") {
+          args.disconnectSocket();
           await clearCurrentRoomContext(
-            `server rejected stored room context: ${message.payload.code}`,
-            args.connectionState.lastError,
+            `server rejected stored room context: ${code}`,
+            error,
           );
           return;
         }
-        const invalidMember = message.payload.code === "member_token_invalid";
-        if (invalidMember) args.roomSessionState.memberToken = null;
-        if (pendingJoin) retryRejoin(error);
-        else args.notifyAll();
-        if (invalidMember) await args.persistState();
+        if (action === "retry") {
+          retryRejoin(error);
+          return;
+        }
+        args.connectionState.lastError = error;
+        args.notifyAll();
         return;
       }
       case "sync:pong":
@@ -585,9 +567,16 @@ export function createRoomSessionController(args: {
 
   async function applyRoomMemberState(nextState: RoomState): Promise<void> {
     const isCurrent = captureDeliveryGuard();
-    const cacheOnly = args.roomSessionState.awaitingFreshRoomState;
-    args.roomSessionState.roomState = nextState;
-    args.roomSessionState.roomCode = nextState.roomCode;
+    if (!isCurrent()) return;
+    const cacheOnly = session.phase === "awaiting-snapshot";
+    if (
+      !session.apply(
+        nextState,
+        "members",
+        args.connectionState.socketGeneration,
+      )
+    )
+      return;
     if (!cacheOnly) args.connectionState.lastError = null;
 
     await args.persistState();
@@ -599,7 +588,7 @@ export function createRoomSessionController(args: {
     // The newer state carries the server's own member list, so nothing is lost by
     // dropping this delta — its join/leave toast comes from the content script
     // diffing that state.
-    if (!isCurrent() || args.roomSessionState.roomState !== nextState) {
+    if (!isCurrent() || session.cache !== nextState) {
       // A late timeout write must not leave the old cache on disk over a
       // fresh snapshot or a room teardown.
       if (cacheOnly) await args.persistState();
@@ -612,22 +601,16 @@ export function createRoomSessionController(args: {
 
     if (cacheOnly) return;
 
-    // No arrival stamp: a member delta carries the playback snapshot we already
-    // have, and its anchor was established when that snapshot arrived at ingress.
-    const compensatedRoomState = args.compensateRoomState(nextState);
-    await args.notifyContentScripts({
-      type: "background:apply-room-state",
-      payload: compensatedRoomState,
-      shareToast: null,
-    });
-    args.notifyAll();
+    // Member changes retain the existing playback anchor.
+    await deliverRoomState(nextState, isCurrent);
+    if (isCurrent()) args.notifyAll();
   }
 
   async function handleRoomMemberJoined(
     roomCode: string,
     member: RoomMember,
   ): Promise<void> {
-    const currentState = args.roomSessionState.roomState;
+    const currentState = session.cache;
     if (isAwaitingRoomBootstrapFor(roomCode)) {
       queueMemberDelta({ type: "joined", roomCode, member });
       return;
@@ -645,7 +628,7 @@ export function createRoomSessionController(args: {
     roomCode: string,
     member: RoomMember,
   ): Promise<void> {
-    const currentState = args.roomSessionState.roomState;
+    const currentState = session.cache;
     if (isAwaitingRoomBootstrapFor(roomCode)) {
       queueMemberDelta({ type: "left", roomCode, member });
       return;
@@ -671,7 +654,7 @@ export function createRoomSessionController(args: {
   ): Promise<void> {
     args.expirePendingLocalShareIfNeeded();
     const decision = decideIncomingRoomState({
-      currentRoomState: args.roomSessionState.roomState,
+      currentRoomState: session.cache,
       normalizedPendingLocalShareUrl: args.normalizeUrl(
         args.getActivePendingLocalShareUrl(),
       ),
@@ -723,8 +706,14 @@ export function createRoomSessionController(args: {
       resolvedState.roomCode,
       relayAnchorMs,
     );
-    args.roomSessionState.roomState = resolvedState;
-    args.roomSessionState.roomCode = resolvedState.roomCode;
+    if (
+      !session.apply(
+        resolvedState,
+        delivery.delta ? "playback" : "full",
+        args.connectionState.socketGeneration,
+      )
+    )
+      return;
     args.connectionState.lastError = null;
 
     if (!delivery.delta && decision.confirmedPendingLocalShare) {
@@ -737,7 +726,7 @@ export function createRoomSessionController(args: {
     await args.persistState();
     // A member delta can rewrap this share while persistence waits. It
     // delivers playback itself but does not open the shared tab.
-    const current = args.roomSessionState.roomState;
+    const current = session.cache;
     if (
       !isCurrent() ||
       !current ||
@@ -761,7 +750,7 @@ export function createRoomSessionController(args: {
     // applied — the position is a real regression, not a dropped message. Even for
     // the same actor, compensating here would already have re-pointed the single
     // anchor at the older snapshot before the content script rejects it.
-    if (!isCurrent() || args.roomSessionState.roomState !== resolvedState) {
+    if (!isCurrent() || session.cache !== resolvedState) {
       args.log(
         "background",
         `Dropped superseded room state for ${resolvedState.roomCode}`,
@@ -769,20 +758,26 @@ export function createRoomSessionController(args: {
       return;
     }
 
-    // Anchored where the snapshot was actually current, not on reaching this
-    // line: the awaits above can take a while and the room played on through
-    // them. `resolvedState` and its own anchor, never a re-read of shared state —
-    // a snapshot must only ever be paired with the anchor that belongs to it.
-    const compensatedRoomState = args.compensateRoomState(
-      resolvedState,
-      playbackAnchorAtMs,
-    );
-    await args.notifyContentScripts({
-      type: "background:apply-room-state",
-      payload: compensatedRoomState,
-      shareToast: getPendingShareToastFor(nextState),
+    await deliverRoomState(resolvedState, isCurrent, playbackAnchorAtMs);
+    if (isCurrent() && session.cache === resolvedState) args.notifyAll();
+  }
+
+  function deliverRoomState(
+    state: RoomState,
+    isCurrent: () => boolean,
+    anchorAtMs?: number,
+  ) {
+    return args.notifyContentScripts(() => {
+      // tabs.query can outlive a leave, a rejoin or a newer room update.
+      // Compensate only after that wait, against this snapshot's own anchor.
+      if (!isCurrent() || session.cache !== state) return null;
+      return {
+        type: "background:apply-room-state",
+        payload: args.compensateRoomState(state, anchorAtMs),
+        shareToast:
+          anchorAtMs === undefined ? null : getPendingShareToastFor(state),
+      };
     });
-    if (args.roomSessionState.roomState === resolvedState) args.notifyAll();
   }
 
   function createPendingShareToast(
@@ -810,22 +805,12 @@ export function createRoomSessionController(args: {
     return result.shareToast;
   }
 
-  function beginRoomAction(
-    action: RoomLifecycleAction,
-    reason: string,
-  ): number {
-    ++roomAction;
+  function beginRoomAction(action: RoomLifecycleAction, reason: string): void {
+    session.clear();
     resetRoomHandshake();
-    args.roomSessionState.roomCode = null;
-    args.roomSessionState.joinToken = null;
-    args.roomSessionState.memberToken = null;
-    args.roomSessionState.memberId = null;
-    args.roomSessionState.roomState = null;
-    args.roomSessionState.pendingCreateRoom = false;
     args.shareState.lastOpenedSharedUrl = null;
     args.resetReconnectState();
     args.resetRoomLifecycleTransientState(action, reason);
-    return roomAction;
   }
 
   async function clearCurrentRoomContext(
@@ -839,93 +824,99 @@ export function createRoomSessionController(args: {
     args.notifyAll();
   }
 
-  async function requestCreateRoom(): Promise<void> {
-    if (pendingJoin || args.roomSessionState.roomCode) args.disconnectSocket();
-    const action = beginRoomAction("create-room", "create room requested");
-    await args.persistState();
-    if (action !== roomAction) return;
-    await args.connect();
-    if (action !== roomAction) return;
-    if (args.connectionState.connected) {
-      args.roomSessionState.pendingCreateRoom = false;
-      args.sendToServer({
-        type: "room:create",
-        payload: {
-          displayName: args.roomSessionState.displayName ?? undefined,
-          protocolVersion: PROTOCOL_VERSION,
-        },
-      });
-      return;
+  async function startCreate(source: "popup" | "share"): Promise<void> {
+    const pending = session.queueCreate(source);
+    args.connectionState.lastError = null;
+    try {
+      await args.persistState();
+      if (!pending()) return;
+      await args.connect();
+      if (!pending()) return;
+      // A failed probe may already have scheduled a retry. An invalid
+      // endpoint has no such continuation and must release the caller.
+      const { lastError, reconnectTimer, connected } = args.connectionState;
+      if (!connected && lastError && reconnectTimer === null) {
+        failEntry(lastError);
+        return;
+      }
+      onSocketOpen();
+    } catch {
+      if (!pending()) return;
+      args.disconnectSocket();
+      failEntry(t("roomCreateInterrupted"));
     }
-    args.roomSessionState.pendingCreateRoom = true;
+  }
+
+  async function requestCreateRoom(): Promise<void> {
+    if (session.pendingCreate) return;
+    if (session.phase !== "idle") args.disconnectSocket();
+    beginRoomAction("create-room", "create room requested");
+    await startCreate("popup");
+  }
+
+  async function createRoomForShare(): Promise<void> {
+    if (session.phase === "idle") return startCreate("share");
+    if (expireEntryIfDue()) return;
+    const frames = session.completeShareCreate(
+      args.connectionState.socketGeneration,
+    );
+    if (frames) await establishMembership(frames);
+  }
+
+  function cancelRoomForShare(reason: "replace" | "cancel"): void {
+    if (!session.cancelShareCreate(reason)) return;
+    resetRoomHandshake();
+    args.disconnectSocket();
   }
 
   function requestJoinRoom(roomCode: string, joinToken: string): Promise<void> {
-    // Retire an unresolved join or a previous membership before exposing
-    // new credentials. The socket controller drops superseded replies.
-    if (pendingJoin || args.roomSessionState.roomCode) {
-      args.disconnectSocket();
-    }
-    const action = beginRoomAction("join-room", "join room requested");
-    args.roomSessionState.pendingJoinRoomCode = roomCode.trim().toUpperCase();
-    args.roomSessionState.pendingJoinToken = joinToken.trim();
+    // Retire any unresolved entry or previous membership before exposing new
+    // credentials. The socket controller drops superseded replies.
+    if (session.phase !== "idle") args.disconnectSocket();
+    beginRoomAction("join-room", "join room requested");
+    const pending = session.queueJoin(roomCode, joinToken);
     args.connectionState.lastError = null;
     args.log(
       "background",
-      `Popup requested join for ${args.roomSessionState.pendingJoinRoomCode}`,
+      `Popup requested join for ${session.pendingJoin?.roomCode}`,
     );
     return new Promise<void>((resolve) => {
-      startJoin(resolve);
-      void connectForJoin(action).catch(() => {
-        if (action !== roomAction || !pendingJoin) return;
+      startEntryDeadline("join", resolve);
+      void connectForJoin(pending).catch(() => {
+        if (!pending()) return;
         args.disconnectSocket();
-        failJoin(t("connectionServerUnreachable"));
+        failEntry(t("connectionServerUnreachable"));
       });
     });
   }
 
-  async function connectForJoin(action: number): Promise<void> {
+  async function connectForJoin(pending: () => boolean): Promise<void> {
     await args.persistState();
-    if (action !== roomAction || !pendingJoin) return;
-    // Generic errors have no request id. Check for competing writes AFTER
-    // persistence and send synchronously on a clean live socket. A rejected
-    // join leaves that socket reusable, preserving its per-session limits.
-    if (args.roomSessionState.pendingJoinRequestSent) return;
-    if (args.connectionState.connected && !args.canReuseSocketForJoin()) {
+    if (!pending()) return;
+    // Only the requesting socket may supply this join's untagged errors.
+    if (args.connectionState.connected && !args.canReuseSocketForJoin())
       args.disconnectSocket();
-    }
     if (!args.connectionState.connected) {
       await args.connect();
-      if (action !== roomAction || !pendingJoin) return;
+      if (!pending()) return;
     }
-    if (!args.connectionState.connected) {
-      // A successful probe can still be waiting for the socket's open event.
-      if (args.connectionState.lastError)
-        failJoin(args.connectionState.lastError);
+    if (!args.connectionState.connected && args.connectionState.lastError) {
+      failEntry(args.connectionState.lastError);
       return;
     }
-    const { pendingJoinRoomCode, pendingJoinToken, pendingJoinRequestSent } =
-      args.roomSessionState;
-    if (pendingJoinRoomCode && pendingJoinToken && !pendingJoinRequestSent) {
-      sendJoinRequest(pendingJoinRoomCode, pendingJoinToken);
-    }
+    onSocketOpen();
   }
 
   async function requestLeaveRoom(): Promise<void> {
     args.log(
       "background",
-      `Popup requested leave for ${args.roomSessionState.roomCode ?? "none"}`,
+      `Popup requested leave for ${session.target?.roomCode ?? "none"}`,
     );
-    if (
-      args.connectionState.connected &&
-      !pendingJoin &&
-      args.roomSessionState.roomCode
-    ) {
+    const { member } = session.access(args.connectionState);
+    if (member) {
       args.sendToServer({
         type: "room:leave",
-        payload: args.roomSessionState.memberToken
-          ? { memberToken: args.roomSessionState.memberToken }
-          : undefined,
+        payload: { memberToken: member.memberToken },
       });
     }
     args.connectionState.lastError = null;
@@ -936,11 +927,13 @@ export function createRoomSessionController(args: {
   }
 
   return {
-    sendJoinRequest,
+    onSocketOpen,
     onSocketClosed,
     handleServerMessage,
     clearCurrentRoomContext,
     requestCreateRoom,
+    createRoomForShare,
+    cancelRoomForShare,
     requestJoinRoom,
     requestLeaveRoom,
   };

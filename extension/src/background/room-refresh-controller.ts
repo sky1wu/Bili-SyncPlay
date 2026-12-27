@@ -1,6 +1,5 @@
 import type { ClientMessage } from "@bili-syncplay/protocol";
 import type { ConnectionState, RoomSessionState } from "./runtime-state";
-import { isSocketWritable } from "./socket-manager";
 
 // All tabs, delta repairs and failed shares spend the same socket's budget
 // (six requests per ten seconds by default). A reply never refills it.
@@ -18,10 +17,7 @@ export function createRoomRefreshController(args: {
     ConnectionState,
     "connected" | "socket" | "socketGeneration"
   >;
-  roomSessionState: Pick<
-    RoomSessionState,
-    "roomCode" | "memberToken" | "pendingJoinRequestSent"
-  >;
+  roomSessionState: Pick<RoomSessionState, "session">;
   sendToServer: (message: ClientMessage) => void;
   getMonotonicNow?: () => number;
 }) {
@@ -53,13 +49,11 @@ export function createRoomRefreshController(args: {
   function currentWork(): Work {
     if (active?.isCurrent()) return active;
     cancel();
-    const { socketGeneration } = connection;
-    const { roomCode, memberToken } = room;
+    const member = room.session.memberOn(connection.socketGeneration);
     active = {
       isCurrent: () =>
-        connection.socketGeneration === socketGeneration &&
-        room.roomCode === roomCode &&
-        room.memberToken === memberToken,
+        member !== null &&
+        room.session.memberOn(connection.socketGeneration) === member,
       unanswered: 0,
       suppressedByShare: false,
       next: null,
@@ -68,17 +62,9 @@ export function createRoomRefreshController(args: {
   }
 
   function schedule(demand: Demand, delayMs = 0): void {
-    const { memberToken, roomCode } = room;
-    const { socketGeneration } = connection;
-    if (
-      !connection.connected ||
-      !isSocketWritable(connection.socket) ||
-      room.pendingJoinRequestSent ||
-      !roomCode ||
-      !memberToken
-    )
-      return;
-
+    const { member } = room.session.access(connection);
+    if (!member) return;
+    const { memberToken, socketGeneration } = member;
     const work = currentWork();
     const now = args.getMonotonicNow?.() ?? performance.now();
     const remaining = Math.max(
