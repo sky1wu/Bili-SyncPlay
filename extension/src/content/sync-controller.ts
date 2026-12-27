@@ -1,3 +1,4 @@
+import { playbackPermission } from "./playback-session";
 import type {
   PlaybackState,
   RoomState,
@@ -14,7 +15,6 @@ import {
   derivePlaybackSyncIntent,
   deriveUserInitiatedPause,
   shouldPauseForNonSharedBroadcast,
-  shouldSkipBroadcastWhileHydrating,
 } from "./playback-broadcast";
 import {
   applyPendingPlaybackApplication as applyPendingPlaybackApplicationWithBinding,
@@ -44,10 +44,8 @@ import {
 import { createSoftApplyController } from "./soft-apply-controller";
 import { createPendingLocalOverrideController } from "./pending-local-override";
 import {
-  GESTURE_NEVER_AT,
   hasGestureBeenRecorded,
   invalidatePlaybackContext,
-  isRestoringPlayback,
 } from "./runtime-state";
 import type {
   ContentRuntimeState,
@@ -544,41 +542,6 @@ export function createSyncController(args: {
     }
   }
 
-  function acceptInitialRoomStateHydration(): void {
-    if (isRestoringPlayback(args.runtimeState)) {
-      // End offline player callbacks and gesture credit together. Preserve
-      // the document-level gesture that can veto an automatic navigation.
-      invalidatePlaybackContext(args.runtimeState);
-      args.runtimeState.lastUserGestureInPlayerAt = GESTURE_NEVER_AT;
-      args.runtimeState.lastRateControlGestureAt = GESTURE_NEVER_AT;
-      args.runtimeState.lastExplicitPlaybackAction = null;
-      args.runtimeState.lastExplicitUserAction = null;
-      args.runtimeState.explicitSeekOriginPlayState = null;
-    }
-    args.runtimeState.hydrationReady = true;
-    args.runtimeState.pendingRoomStateHydration = false;
-    args.runtimeState.hasReceivedInitialRoomState = true;
-  }
-
-  function acceptInitialRoomStateHydrationIfPending(): void {
-    if (args.runtimeState.pendingRoomStateHydration) {
-      acceptInitialRoomStateHydration();
-    }
-  }
-
-  // Mark the room's initial state as *received* without clearing
-  // `pendingRoomStateHydration`. Used when the state is known but its
-  // application is intentionally deferred (e.g. a remote `paused` held by the
-  // flicker debounce): `hasReceivedInitialRoomState` gates `handleSyncStatus`'s
-  // 150ms hydrate retry, so leaving it false while re-deferring the paused every
-  // ~150ms (< the 250ms debounce) resets the defer timer forever, spamming
-  // `sync:request` until the server rate-limits us. `pendingRoomStateHydration`
-  // stays true so the longer initial pause hold / protection still apply when
-  // the deferred snapshot finally fires and accepts hydration for real.
-  function markInitialRoomStateReceived(): void {
-    args.runtimeState.hasReceivedInitialRoomState = true;
-  }
-
   function logIgnoredRemotePlayback(argsForLog: {
     playback: PlaybackState;
     video: HTMLVideoElement;
@@ -960,10 +923,18 @@ export function createSyncController(args: {
     const playbackContextGeneration =
       args.runtimeState.playbackContextGeneration;
     let now = monotonicNow();
-    if (!args.runtimeState.hydrationReady) {
-      args.debugLog("Skip broadcast before hydration ready");
+    const permission = playbackPermission(
+      args.runtimeState.playbackPhase,
+      now - args.runtimeState.lastUserGestureAt < args.userGestureGraceMs,
+    );
+    if (permission === "before-hydration" || permission === "hydration-gate") {
+      args.debugLog(
+        permission === "before-hydration"
+          ? "Skip broadcast before hydration ready"
+          : `Skip broadcast while waiting for initial room state of ${args.runtimeState.activeRoomCode ?? "unknown-room"}`,
+      );
       logBroadcastTrace(
-        "before-hydration",
+        permission,
         eventSource,
         formatBroadcastTrace({
           eventSource,
@@ -974,42 +945,14 @@ export function createSyncController(args: {
           playbackRate: video.playbackRate,
         }),
         null,
+        now,
       );
       return;
     }
-    if (args.runtimeState.pendingRoomStateHydration) {
-      if (
-        !shouldSkipBroadcastWhileHydrating({
-          pendingRoomStateHydration:
-            args.runtimeState.pendingRoomStateHydration,
-          now,
-          lastUserGestureAt: args.runtimeState.lastUserGestureAt,
-          userGestureGraceMs: args.userGestureGraceMs,
-        })
-      ) {
-        args.debugLog(
-          `Allowed user-initiated broadcast while waiting for initial room state of ${args.runtimeState.activeRoomCode ?? "unknown-room"}`,
-        );
-      } else {
-        args.debugLog(
-          `Skip broadcast while waiting for initial room state of ${args.runtimeState.activeRoomCode ?? "unknown-room"}`,
-        );
-        logBroadcastTrace(
-          "hydration-gate",
-          eventSource,
-          formatBroadcastTrace({
-            eventSource,
-            currentVideoUrl: null,
-            normalizedCurrentVideoUrl: null,
-            playState: reportedPlayState(video, now),
-            currentTime: video.currentTime,
-            playbackRate: video.playbackRate,
-          }),
-          null,
-          now,
-        );
-        return;
-      }
+    if (permission === "gesture") {
+      args.debugLog(
+        `Allowed user-initiated broadcast while waiting for initial room state of ${args.runtimeState.activeRoomCode ?? "unknown-room"}`,
+      );
     }
 
     const currentVideo =
@@ -1894,9 +1837,6 @@ export function createSyncController(args: {
     resetPlaybackSyncState,
     activatePauseHold,
     clearRemoteFollowPlayingWindow,
-    acceptInitialRoomStateHydration,
-    acceptInitialRoomStateHydrationIfPending,
-    markInitialRoomStateReceived,
     logIgnoredRemotePlayback,
     getPendingLocalPlaybackOverrideDecision:
       pendingLocalOverride.getPendingLocalPlaybackOverrideDecision,

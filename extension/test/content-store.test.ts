@@ -13,7 +13,7 @@ test("content state store exposes stable mutable state and patch semantics", () 
     suppressedLocalEndPauseUrl:
       "https://www.bilibili.com/video/BV1xx411c7mD?p=1",
     suppressedLocalEndPauseUntil: 1_500,
-    hydrationReady: true,
+    playbackPhase: "resolving",
   });
 
   const nextState = store.getState();
@@ -29,8 +29,7 @@ test("content state store exposes stable mutable state and patch semantics", () 
     "https://www.bilibili.com/video/BV1xx411c7mD?p=1",
   );
   assert.equal(nextState.suppressedLocalEndPauseUntil, 1_500);
-  assert.equal(nextState.hydrationReady, true);
-  assert.equal(nextState.pendingRoomStateHydration, true);
+  assert.equal(nextState.playbackPhase, "resolving");
 });
 
 test("content state store replace and reset restore runtime defaults", () => {
@@ -38,12 +37,12 @@ test("content state store replace and reset restore runtime defaults", () => {
   const replaced = store.replace({
     ...store.getState(),
     activeRoomCode: "ROOM02",
-    hydrationReady: true,
+    playbackPhase: "resolving",
     intendedPlayState: "playing",
   });
 
   assert.equal(replaced.activeRoomCode, "ROOM02");
-  assert.equal(replaced.hydrationReady, true);
+  assert.equal(replaced.playbackPhase, "resolving");
   assert.equal(replaced.intendedPlayState, "playing");
 
   const resetState = store.reset();
@@ -51,6 +50,6 @@ test("content state store replace and reset restore runtime defaults", () => {
   assert.equal(resetState.activeSharedByMemberId, null);
   assert.equal(resetState.suppressedLocalEndPauseUrl, null);
   assert.equal(resetState.suppressedLocalEndPauseUntil, 0);
-  assert.equal(resetState.hydrationReady, false);
+  assert.equal(resetState.playbackPhase, "loading");
   assert.equal(resetState.intendedPlayState, "paused");
 });

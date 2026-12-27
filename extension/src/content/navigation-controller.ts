@@ -1,3 +1,4 @@
+import { transitionPlayback } from "./playback-session";
 import {
   hasGestureBeenRecorded,
   resetUserGestureState,
@@ -700,8 +701,7 @@ export function createNavigationController(args: {
     // Pause an already-playing video immediately too: waiting for a later
     // `play` event is not enough because it never fires for a video that is
     // already playing when navigation completes.
-    args.runtimeState.hasReceivedInitialRoomState = false;
-    args.runtimeState.pendingRoomStateHydration = true;
+    transitionPlayback(args.runtimeState, "navigated");
     args.runtimeState.intendedPlayState = "paused";
     args.activatePauseHold(args.initialRoomStatePauseHoldMs);
     args.debugLog(

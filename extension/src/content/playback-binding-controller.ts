@@ -1,3 +1,4 @@
+import { awaitingPlayback } from "./playback-session";
 import type { SharedVideo } from "@bili-syncplay/protocol";
 import {
   bindVideoElement,
@@ -1164,7 +1165,9 @@ export function createPlaybackBindingController(args: {
     if (
       !shouldForcePauseWhileWaitingForInitialRoomState({
         activeRoomCode: args.runtimeState.activeRoomCode,
-        pendingRoomStateHydration: args.runtimeState.pendingRoomStateHydration,
+        pendingRoomStateHydration: awaitingPlayback(
+          args.runtimeState.playbackPhase,
+        ),
         videoPaused: video.paused,
       })
     ) {
@@ -1183,8 +1186,9 @@ export function createPlaybackBindingController(args: {
         !isKnownNonSharedVideo(latestCurrentVideo) &&
         shouldForcePauseWhileWaitingForInitialRoomState({
           activeRoomCode: args.runtimeState.activeRoomCode,
-          pendingRoomStateHydration:
-            args.runtimeState.pendingRoomStateHydration,
+          pendingRoomStateHydration: awaitingPlayback(
+            args.runtimeState.playbackPhase,
+          ),
           videoPaused: video.paused,
         })
       );

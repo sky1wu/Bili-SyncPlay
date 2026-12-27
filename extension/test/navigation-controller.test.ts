@@ -1,3 +1,5 @@
+import { establishPlayback } from "./playback-session-fixture";
+import { awaitingPlayback } from "../src/content/playback-session";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { normalizeSharedVideoUrl } from "../src/shared/url";
@@ -101,7 +103,7 @@ test("navigation controller ignores same-video url variants during in-room navig
 
     assert.equal(hydrateCalls, 0);
     assert.equal(pauseCalls, 0);
-    assert.equal(runtimeState.pendingRoomStateHydration, true);
+    assert.equal(awaitingPlayback(runtimeState.playbackPhase), true);
   } finally {
     windowHarness.restore();
   }
@@ -111,7 +113,7 @@ test("navigation controller hydrates and suppresses autoplay when switching to a
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BV1Em421N7uU";
 
   let currentUrl = "https://www.bilibili.com/video/BV1DbiMBwEry";
@@ -160,7 +162,7 @@ test("navigation controller hydrates and suppresses autoplay when switching to a
 
     assert.equal(hydrateCalls, 1);
     assert.equal(pauseCalls, 1);
-    assert.equal(runtimeState.pendingRoomStateHydration, true);
+    assert.equal(awaitingPlayback(runtimeState.playbackPhase), true);
     assert.equal(runtimeState.intendedPlayState, "paused");
     assert.equal(runtimeState.lastForcedPauseAt, 10_001);
     assert.equal(
@@ -176,7 +178,7 @@ test("navigation controller suppresses autoplay (load paused) when switching to 
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BV1DbiMBwEry";
   runtimeState.activeSharedByMemberId = "member-1";
   runtimeState.localMemberId = "member-2";
@@ -237,7 +239,7 @@ test("navigation controller suppresses autoplay (load paused) when switching to 
     );
     // Not pre-authorised as explicit local playback — only a manual play does that.
     assert.equal(runtimeState.explicitNonSharedPlaybackUrl, null);
-    assert.equal(runtimeState.pendingRoomStateHydration, false);
+    assert.equal(awaitingPlayback(runtimeState.playbackPhase), false);
   } finally {
     windowHarness.restore();
   }
@@ -247,7 +249,7 @@ test("navigation controller suppresses a non-shared SPA navigation immediately v
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BV1DbiMBwEry";
   runtimeState.activeSharedByMemberId = "member-1";
   runtimeState.localMemberId = "member-2";
@@ -305,7 +307,7 @@ test("navigation controller schedules auto-share when a shared source autoplays 
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BV1DbiMBwEry";
   runtimeState.activeSharedByMemberId = "member-1";
   runtimeState.localMemberId = "member-1";
@@ -377,7 +379,7 @@ test("navigation controller schedules auto-share when a bangumi season page auto
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   // The room shares the resolved episode URL, not the season URL.
   runtimeState.activeSharedUrl =
     "https://www.bilibili.com/bangumi/play/ep249469";
@@ -447,7 +449,7 @@ test("navigation controller waits for the season natural-end identity before cla
   const runtimeState = createContentRuntimeState();
   const sharedEpisodeUrl = "https://www.bilibili.com/bangumi/play/ep249469";
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl = sharedEpisodeUrl;
   runtimeState.activeSharedByMemberId = "member-1";
   runtimeState.localMemberId = "member-1";
@@ -525,7 +527,7 @@ test("navigation controller holds a non-sharer when a bangumi season page autopl
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl =
     "https://www.bilibili.com/bangumi/play/ep249469";
   // The shared video belongs to another member: the local member is a non-sharer.
@@ -590,7 +592,7 @@ test("navigation controller schedules auto-share for a season-page autoplay that
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl =
     "https://www.bilibili.com/bangumi/play/ep249469";
   runtimeState.activeSharedByMemberId = "member-1";
@@ -660,7 +662,7 @@ test("navigation controller does not auto-share a manual episode click whose nav
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl =
     "https://www.bilibili.com/bangumi/play/ep249469";
   runtimeState.activeSharedByMemberId = "member-1";
@@ -724,7 +726,7 @@ test("navigation controller does not auto-share a manual episode click that prec
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl =
     "https://www.bilibili.com/bangumi/play/ep249469";
   runtimeState.activeSharedByMemberId = "member-1";
@@ -787,7 +789,7 @@ test("navigation controller vetoes a pre-end manual click even when the navigati
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl =
     "https://www.bilibili.com/bangumi/play/ep249469";
   runtimeState.activeSharedByMemberId = "member-1";
@@ -850,7 +852,7 @@ test("navigation controller still auto-shares an autoplay whose only gesture lon
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl =
     "https://www.bilibili.com/bangumi/play/ep249469";
   runtimeState.activeSharedByMemberId = "member-1";
@@ -919,7 +921,7 @@ test("navigation controller does not auto-share a seek-to-end autoplay, the acce
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl =
     "https://www.bilibili.com/bangumi/play/ep249469";
   runtimeState.activeSharedByMemberId = "member-1";
@@ -984,7 +986,7 @@ test("navigation controller does not force-pause a non-sharer's manual episode c
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl =
     "https://www.bilibili.com/bangumi/play/ep249469";
   // Same slow-resolving manual click, but from a non-sharer: the wrong call here
@@ -1042,7 +1044,7 @@ test("navigation controller does not reuse one natural end for a second navigati
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl =
     "https://www.bilibili.com/bangumi/play/ep249469";
   runtimeState.activeSharedByMemberId = "member-1";
@@ -1122,7 +1124,7 @@ test("navigation controller ignores a natural-end marker for a video the room no
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   // Control for the test above: the same countdown-length gap, well inside the
   // widened window, but the room has since moved to a different episode. The
   // marker still names the OLD share, so widening the window must not make this
@@ -1184,7 +1186,7 @@ test("navigation controller does not treat an expired end marker as a season-pag
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl =
     "https://www.bilibili.com/bangumi/play/ep249469";
   runtimeState.activeSharedByMemberId = "member-2";
@@ -1246,7 +1248,7 @@ test("navigation controller does not auto-share a manual click even when its ges
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl =
     "https://www.bilibili.com/bangumi/play/ep249469";
   runtimeState.activeSharedByMemberId = "member-1";
@@ -1304,7 +1306,7 @@ test("navigation controller chains the next auto-share before the room confirms 
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BV1aaaaaaaaa";
   runtimeState.activeSharedByMemberId = "member-1";
   runtimeState.localMemberId = "member-1";
@@ -1389,7 +1391,7 @@ test("navigation controller does not auto-share a recent user-initiated navigati
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BV1DbiMBwEry";
   runtimeState.activeSharedByMemberId = "member-1";
   runtimeState.localMemberId = "member-1";
@@ -1442,7 +1444,7 @@ test("navigation controller cancels a pending auto-share on a manual non-autopla
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BV1DbiMBwEry";
   runtimeState.activeSharedByMemberId = "member-1";
   runtimeState.localMemberId = "member-1";
@@ -1497,7 +1499,7 @@ test("navigation controller suppresses autoplay and does not auto-share a manual
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BV1DbiMBwEry";
   runtimeState.activeSharedByMemberId = "member-1";
   runtimeState.localMemberId = "member-2";
@@ -1567,7 +1569,7 @@ test("navigation controller does not auto-share an autoplay that started from a 
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BV1DbiMBwEry";
   runtimeState.activeSharedByMemberId = "member-1";
   runtimeState.localMemberId = "member-1";
@@ -1629,7 +1631,7 @@ test("navigation controller pauses non-sharer autoplay to a different video", ()
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BV1DbiMBwEry";
   runtimeState.activeSharedByMemberId = "member-1";
   runtimeState.localMemberId = "member-2";
@@ -1698,7 +1700,7 @@ test("navigation controller arms autoplay suppression for a non-shared video tha
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BV1DbiMBwEry";
   runtimeState.activeSharedByMemberId = "member-1";
   runtimeState.localMemberId = "member-2";
@@ -1764,7 +1766,7 @@ test("navigation controller arms autoplay suppression for a non-shared video tha
     );
     // The stale authorization for this URL is dropped so the load stays paused.
     assert.equal(runtimeState.explicitNonSharedPlaybackUrl, null);
-    assert.equal(runtimeState.pendingRoomStateHydration, false);
+    assert.equal(awaitingPlayback(runtimeState.playbackPhase), false);
   } finally {
     windowHarness.restore();
   }
@@ -1774,7 +1776,7 @@ test("navigation controller suppresses autoplay when navigating through an unsta
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl =
     "https://www.bilibili.com/video/BVfestival?cid=123";
 
@@ -1823,7 +1825,7 @@ test("navigation controller suppresses autoplay when navigating through an unsta
 
     assert.equal(hydrateCalls, 1);
     assert.equal(pauseCalls, 1);
-    assert.equal(runtimeState.pendingRoomStateHydration, true);
+    assert.equal(awaitingPlayback(runtimeState.playbackPhase), true);
     assert.equal(runtimeState.intendedPlayState, "paused");
   } finally {
     windowHarness.restore();
@@ -1834,7 +1836,7 @@ test("navigation controller keeps autoplay suppression armed when switching to a
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BV1DbiMBwEry";
   runtimeState.activeSharedByMemberId = "member-1";
   runtimeState.localMemberId = "member-2";
@@ -1890,7 +1892,7 @@ test("navigation controller keeps autoplay suppression armed when switching to a
       runtimeState.nonSharerAutoplayHoldUrl,
       "https://www.bilibili.com/video/BV1Em421N7uU",
     );
-    assert.equal(runtimeState.pendingRoomStateHydration, false);
+    assert.equal(awaitingPlayback(runtimeState.playbackPhase), false);
   } finally {
     windowHarness.restore();
   }
@@ -1900,7 +1902,7 @@ test("navigation controller suppresses autoplay when shared url is an unstable s
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   // Room shares an unstable bangumi season url; the page may belong to it even
   // though it has already resolved to a concrete episode url.
   runtimeState.activeSharedUrl =
@@ -1950,7 +1952,7 @@ test("navigation controller suppresses autoplay when shared url is an unstable s
 
     assert.equal(hydrateCalls, 1);
     assert.equal(pauseCalls, 1);
-    assert.equal(runtimeState.pendingRoomStateHydration, true);
+    assert.equal(awaitingPlayback(runtimeState.playbackPhase), true);
     assert.equal(runtimeState.intendedPlayState, "paused");
   } finally {
     windowHarness.restore();
@@ -1961,7 +1963,7 @@ test("navigation controller suppresses autoplay when shared url is not yet known
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   // In a room but the initial room state has not populated the shared url yet
   // (e.g. just joined/switched room before hydration completes). The page may
   // still be the shared video, so an already-playing video must be paused.
@@ -2004,7 +2006,7 @@ test("navigation controller suppresses autoplay when shared url is not yet known
 
     assert.equal(hydrateCalls, 1);
     assert.equal(pauseCalls, 1);
-    assert.equal(runtimeState.pendingRoomStateHydration, true);
+    assert.equal(awaitingPlayback(runtimeState.playbackPhase), true);
     assert.equal(runtimeState.intendedPlayState, "paused");
   } finally {
     windowHarness.restore();
@@ -2015,7 +2017,7 @@ test("navigation controller anchors active shared url for post-navigation settle
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl =
     "https://www.bilibili.com/bangumi/play/ep1231523";
 
@@ -2072,7 +2074,7 @@ test("navigation controller clears any anchor when user navigates back to the sh
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl =
     "https://www.bilibili.com/bangumi/play/ep1231523";
   runtimeState.postNavigationAnchorSharedUrl =
@@ -2125,7 +2127,7 @@ test("navigation controller does not anchor when no shared video was active", ()
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl = null;
 
   let currentUrl = "https://www.bilibili.com/video/BV1DbiMBwEry";
@@ -2167,7 +2169,7 @@ test("navigation controller clears stale gesture state on in-room navigation", (
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
 
   runtimeState.lastUserGestureAt = 9999;
   runtimeState.lastExplicitPlaybackAction = {
@@ -2238,7 +2240,7 @@ function festivalNavigation(entry: string, shared: string | null) {
   state.activeSharedByMemberId = "member-1";
   state.localMemberId = "member-1";
   state.intendedPlayState = "playing";
-  state.pendingRoomStateHydration = false;
+  establishPlayback(state);
   const events: string[] = [];
   let address = entry;
   let resolved: string | null = null;
@@ -2294,7 +2296,7 @@ test("a festival link containing only the BVID gains its CID without losing the 
   observe(null);
   observe(entry + "&cid=1");
   assert.deepEqual(events, []);
-  assert.equal(state.pendingRoomStateHydration, false);
+  assert.equal(state.playbackPhase, "ready");
   assert.equal(state.intendedPlayState, "playing");
 
   // After adoption the same BVID with a different CID is a real part change.
@@ -2330,7 +2332,7 @@ test("navigation controller schedules auto-share when a festival page autoplays 
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   // The room shares the resolved `/video/...` form of the festival video.
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVa?cid=1";
   runtimeState.activeSharedByMemberId = "member-1";
@@ -2402,7 +2404,7 @@ test("navigation controller schedules auto-share when the first festival resolut
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVa?cid=1";
   runtimeState.activeSharedByMemberId = "member-1";
   runtimeState.localMemberId = "member-1";
@@ -2473,7 +2475,7 @@ test("navigation controller pauses when the first festival resolution is a diffe
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVa?cid=1";
   // A different member owns the share; this client is a follower.
   runtimeState.activeSharedByMemberId = "member-1";
@@ -2529,7 +2531,7 @@ test("navigation controller suppresses a first festival resolution while a joine
   const runtimeState = createContentRuntimeState();
   // Joined a room, but the initial room:state has not arrived yet.
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl = null;
 
   let resolved: string | null = null;
@@ -2572,7 +2574,7 @@ test("navigation controller suppresses a first festival resolution while a joine
     // of letting the local festival video keep playing.
     assert.equal(pauseCalls, 1);
     assert.equal(hydrateCalls, 1);
-    assert.equal(runtimeState.pendingRoomStateHydration, true);
+    assert.equal(awaitingPlayback(runtimeState.playbackPhase), true);
     assert.equal(runtimeState.intendedPlayState, "paused");
   } finally {
     windowHarness.restore();
@@ -2583,7 +2585,7 @@ test("navigation controller adopts a first festival resolution without pausing t
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVa?cid=1";
   runtimeState.activeSharedByMemberId = "member-1";
   runtimeState.localMemberId = "member-1";
@@ -2628,7 +2630,7 @@ test("navigation controller adopts a first festival resolution without pausing t
     // flipped into a pending-hydration/paused state.
     assert.equal(pauseCalls, 0);
     assert.equal(hydrateCalls, 0);
-    assert.equal(runtimeState.pendingRoomStateHydration, false);
+    assert.equal(awaitingPlayback(runtimeState.playbackPhase), false);
     assert.equal(runtimeState.intendedPlayState, "playing");
 
     // A redundant re-resolution of the same video is a no-op (identity adopted).
@@ -2644,7 +2646,7 @@ test("navigation controller does not flip-flop when a festival snapshot is brief
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVa?cid=1";
   runtimeState.activeSharedByMemberId = "member-1";
   runtimeState.localMemberId = "member-1";
@@ -2698,7 +2700,7 @@ test("navigation controller does not flip-flop when a festival snapshot is brief
     assert.equal(pauseCalls, 0);
     assert.equal(hydrateCalls, 0);
     assert.deepEqual(autoShareRequests, []);
-    assert.equal(runtimeState.pendingRoomStateHydration, false);
+    assert.equal(awaitingPlayback(runtimeState.playbackPhase), false);
   } finally {
     windowHarness.restore();
   }
@@ -2708,7 +2710,7 @@ test("navigation controller adopts a first festival resolution when the room sha
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   // A manual share whose page bridge failed fell back to the bare festival route,
   // so the room's shared url is unstable rather than a `/video/...` form.
   runtimeState.activeSharedUrl = FESTIVAL_ROUTE;
@@ -2756,7 +2758,7 @@ test("navigation controller adopts a first festival resolution when the room sha
 
     assert.equal(pauseCalls, 0);
     assert.equal(hydrateCalls, 0);
-    assert.equal(runtimeState.pendingRoomStateHydration, false);
+    assert.equal(awaitingPlayback(runtimeState.playbackPhase), false);
     assert.equal(runtimeState.intendedPlayState, "playing");
   } finally {
     windowHarness.restore();
@@ -2767,7 +2769,7 @@ test("navigation controller defers, not cancels, when a festival address bar kee
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVa?cid=1";
   runtimeState.activeSharedByMemberId = "member-1";
   runtimeState.localMemberId = "member-1";
@@ -2845,7 +2847,7 @@ test("navigation controller auto-shares a same-page autoplay off a bare-route fe
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   // The room shares this festival page by its bare route (the page bridge failed
   // to resolve a bvid/cid when it was shared), so `activeSharedUrl` is unstable.
   runtimeState.activeSharedUrl = FESTIVAL_ROUTE;
@@ -2921,7 +2923,7 @@ test("navigation controller anchors a bare-route festival share even when the ad
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   // The room shares this festival page by its bare route, so `activeSharedUrl` is
   // unstable — but this tab opened the page from a share link whose address bar
   // keeps a frozen `?bvid=BVa&cid=1`, so the baseline normalizes to a *stable*
@@ -3004,7 +3006,7 @@ test("navigation controller anchors a bare-route festival share when the resolve
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl = FESTIVAL_ROUTE;
   runtimeState.activeSharedByMemberId = "member-1";
   runtimeState.localMemberId = "member-1";
@@ -3080,7 +3082,7 @@ test("navigation controller does not auto-share a first festival resolution to a
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVa?cid=1";
   runtimeState.activeSharedByMemberId = "member-1";
   runtimeState.localMemberId = "member-1";
@@ -3143,7 +3145,7 @@ test("navigation controller does not pause a non-sharer on a first festival reso
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVa?cid=1";
   runtimeState.activeSharedByMemberId = "member-1";
   runtimeState.localMemberId = "member-2";
@@ -3195,7 +3197,7 @@ test("navigation controller does not auto-share a gesture-driven first festival 
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVa?cid=1";
   runtimeState.activeSharedByMemberId = "member-1";
   runtimeState.localMemberId = "member-1";
@@ -3254,7 +3256,7 @@ test("navigation controller resumes the sharer's autoplay-next after the binding
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVa?cid=1";
   runtimeState.activeSharedByMemberId = "member-1";
   runtimeState.localMemberId = "member-1";
@@ -3331,7 +3333,7 @@ test("navigation controller leaves a paused autoplay-next alone when no load-pau
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVa?cid=1";
   runtimeState.activeSharedByMemberId = "member-1";
   runtimeState.localMemberId = "member-1";
@@ -3394,7 +3396,7 @@ test("navigation controller resumes the sharer's autoplay-next before the bindin
   const windowHarness = installWindowStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM01";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVa?cid=1";
   runtimeState.activeSharedByMemberId = "member-1";
   runtimeState.localMemberId = "member-1";
