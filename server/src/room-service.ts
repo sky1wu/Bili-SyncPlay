@@ -211,6 +211,7 @@ export type ExpiredRoomSweepCounts = {
 type JoinedRoomAccess = {
   session: Session;
   persistedRoom: PersistedRoom;
+  deliveryId: string;
   memberId: string;
   memberToken: string;
 };
@@ -1246,7 +1247,22 @@ export function createRoomService(options: {
       );
     }
 
-    const persistedRoom = await resolveRoom(session.roomCode);
+    // A delayed lookup belongs to the original membership. In particular,
+    // its absence must not clear a new membership on this same socket.
+    const { roomCode, deliveryId, memberId, memberToken: boundToken } = session;
+    const persistedRoom = await resolveRoom(roomCode);
+    if (
+      session.roomCode !== roomCode ||
+      session.deliveryId !== deliveryId ||
+      session.memberId !== memberId ||
+      session.memberToken !== boundToken
+    ) {
+      throw new RoomServiceError(
+        "member_token_invalid",
+        MEMBER_TOKEN_INVALID_MESSAGE,
+        "member_token_invalid",
+      );
+    }
     if (!persistedRoom) {
       clearSessionRoom(session);
       logEvent("auth_failed", {
@@ -1289,7 +1305,23 @@ export function createRoomService(options: {
     }
 
     requireMemberToken(activeRoom, session, memberToken, messageType);
-    return { session, persistedRoom, memberId: session.memberId, memberToken };
+    // A remote node can reuse the code while our local mirror still holds
+    // the old seat. Never adopt the first room read as proof of identity.
+    // Leave the old seat attached so close/leave can clean it up.
+    if (deliveryId !== roomDeliveryId(persistedRoom.joinToken)) {
+      throw new RoomServiceError(
+        "room_not_found",
+        ROOM_NOT_FOUND_MESSAGE,
+        "room_not_found",
+      );
+    }
+    return {
+      session,
+      persistedRoom,
+      deliveryId,
+      memberId: session.memberId,
+      memberToken,
+    };
   }
 
   // A second socket can take the same id and token without changing the
@@ -1300,6 +1332,7 @@ export function createRoomService(options: {
     const active = runtimeStore.getRoom(persistedRoom.code);
     return (
       session.roomCode === persistedRoom.code &&
+      session.deliveryId === access.deliveryId &&
       session.memberId === memberId &&
       session.memberToken === memberToken &&
       active?.members.get(memberId) === session &&
@@ -1626,7 +1659,10 @@ export function createRoomService(options: {
         if (!latestRoom) {
           return null;
         }
-        if (latestRoom.version !== room.version) {
+        if (
+          latestRoom.joinToken !== args.joinToken ||
+          latestRoom.version !== room.version
+        ) {
           return null;
         }
         return { room: latestRoom, joinTargetState };
@@ -1635,10 +1671,14 @@ export function createRoomService(options: {
       const revives = room.expiresAt !== null;
       let result: RoomUpdateResult;
       try {
-        result = await roomStore.updateRoom(args.roomCode, room.version, {
-          ...(revives ? { expiresAt: null } : {}),
-          lastActiveAt: currentTime,
-        });
+        result = await roomStore.updateRoom(
+          args.roomCode,
+          { joinToken: args.joinToken, version: room.version },
+          {
+            ...(revives ? { expiresAt: null } : {}),
+            lastActiveAt: currentTime,
+          },
+        );
       } catch (error) {
         // The write is capped like any other request command, so it can answer
         // this join while still landing later. When it was REVIVING a room —
@@ -1825,7 +1865,10 @@ export function createRoomService(options: {
       clearSessionRoom(session);
 
       const persistedRoom = await resolveRoom(roomCode);
-      if (!persistedRoom) {
+      if (
+        !persistedRoom ||
+        sessionSnapshot?.deliveryId !== roomDeliveryId(persistedRoom.joinToken)
+      ) {
         return { room: null };
       }
 
@@ -2119,7 +2162,10 @@ export function createRoomService(options: {
         } else {
           let roomStillExists: boolean;
           try {
-            roomStillExists = (await roomStore.getRoom(roomCode)) !== null;
+            const current = await roomStore.getRoom(roomCode);
+            roomStillExists =
+              current !== null &&
+              sessionSnapshot?.deliveryId === roomDeliveryId(current.joinToken);
           } catch {
             // Cannot determine room status — err on the side of restoring to
             // avoid leaving runtime and persistence out of sync.

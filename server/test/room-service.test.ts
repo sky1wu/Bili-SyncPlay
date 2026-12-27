@@ -21,7 +21,12 @@ import {
   type RuntimeReadCaller,
   type RuntimeStore,
 } from "../src/runtime-store.js";
-import type { ActiveRoom, LogEvent, Session } from "../src/types.js";
+import type {
+  ActiveRoom,
+  LogEvent,
+  PersistedRoom,
+  Session,
+} from "../src/types.js";
 
 function createSession(id: string): Session {
   const config = getDefaultSecurityConfig();
@@ -1342,6 +1347,166 @@ function createIdentityService(
     logEvent: (() => undefined) satisfies LogEvent,
     now,
     createRoomCode: () => roomCode,
+  });
+}
+
+async function replaceRoom(store: RoomStore, room: PersistedRoom) {
+  await store.deleteRoom(room);
+  return store.createRoom({
+    code: room.code,
+    joinToken: "replacement-token",
+    createdAt: room.createdAt + 1,
+  });
+}
+
+for (const mode of ["join", "reconnect"] as const) {
+  test(`room identity: a ${mode} never follows an invite across code reuse at the same version`, async () => {
+    const store = createInMemoryRoomStore();
+    const service = createIdentityService(store, "REUSE1");
+    const owner = createSession("owner");
+    const { room, memberToken } = await service.createRoomForSession(
+      owner,
+      "Alice",
+    );
+    const guest = createSession("guest");
+    const read = store.getRoom;
+    store.getRoom = async (...args) => {
+      store.getRoom = read;
+      // The invite matches this snapshot. The CAS or fast reconnect read
+      // will see a different room with the very same code and version.
+      const first = await read(...args);
+      await replaceRoom(store, room);
+      return first;
+    };
+    await assert.rejects(
+      service.joinRoomForSession(
+        guest,
+        room.code,
+        room.joinToken,
+        "Guest",
+        mode === "reconnect" ? memberToken : undefined,
+      ),
+      { code: "join_token_invalid" },
+    );
+    assert.equal(guest.roomCode, null);
+    assert.equal(
+      service.getActiveRoom(room.code)?.members.get(owner.id),
+      owner,
+    );
+    assert.equal((await store.getRoom(room.code))?.version, 0);
+  });
+}
+
+for (const operation of [
+  "sync:request",
+  "video:share",
+  "profile:update",
+  "playback:update",
+] as const) {
+  test(`room identity: ${operation} cannot authenticate against the next occupant of a room code`, async () => {
+    const store = createInMemoryRoomStore();
+    const service = createIdentityService(store, "REUSE2");
+    const owner = createSession("owner");
+    const { room, memberToken } = await service.createRoomForSession(
+      owner,
+      "Alice",
+    );
+    const replacement = await replaceRoom(store, room);
+    await assert.rejects(
+      async () => {
+        switch (operation) {
+          case "sync:request":
+            return service.getRoomStateForSession(
+              owner,
+              memberToken,
+              operation,
+            );
+          case "video:share":
+            return service.shareVideoForSession(
+              owner,
+              memberToken,
+              createSharedVideo(),
+            );
+          case "profile:update":
+            return service.updateProfileForSession(
+              owner,
+              memberToken,
+              "Renamed",
+            );
+          case "playback:update":
+            return service.updatePlaybackForSession(
+              owner,
+              memberToken,
+              createPlayback(owner.id),
+            );
+        }
+      },
+      { code: "room_not_found" },
+    );
+    assert.equal(owner.displayName, "Alice");
+    assert.deepEqual(await store.getRoom(room.code), replacement);
+  });
+}
+
+test("room identity: an old authentication result cannot clear a new membership", async () => {
+  const store = createInMemoryRoomStore();
+  const service = createIdentityService(store, "REUSE3");
+  const owner = createSession("owner");
+  const { memberToken } = await service.createRoomForSession(owner, "Alice");
+  const next = await store.createRoom({
+    code: "REUSE4",
+    joinToken: "another-token",
+    createdAt: 1_000,
+  });
+  const read = store.getRoom;
+  store.getRoom = async () => {
+    store.getRoom = read;
+    await service.joinRoomForSession(owner, next.code, next.joinToken, "Alice");
+    return null;
+  };
+  await assert.rejects(
+    service.getRoomStateForSession(owner, memberToken, "sync:request"),
+    { code: "member_token_invalid" },
+  );
+  assert.equal(owner.roomCode, next.code);
+  assert.ok(owner.memberToken);
+  assert.equal(
+    (
+      await service.getRoomStateForSession(
+        owner,
+        owner.memberToken,
+        "sync:request",
+      )
+    ).roomCode,
+    next.code,
+  );
+});
+
+for (const failRead of [false, true]) {
+  test(`room identity: old leave cannot ${failRead ? "restore a member in" : "expire"} a replacement room`, async () => {
+    const store = createInMemoryRoomStore();
+    const service = createIdentityService(store, "REUSE5");
+    const owner = createSession("owner");
+    const { room } = await service.createRoomForSession(owner, "Alice");
+    const replacement = await replaceRoom(store, room);
+    if (failRead) {
+      const read = store.getRoom;
+      store.getRoom = async () => {
+        store.getRoom = read;
+        throw new Error("read failed");
+      };
+      await assert.rejects(service.leaveRoomForSession(owner), {
+        code: "internal_error",
+      });
+    } else {
+      assert.equal((await service.leaveRoomForSession(owner)).room, null);
+    }
+    assert.equal(owner.roomCode, null);
+    assert.equal(
+      service.getActiveRoom(room.code)?.members.has(owner.id) ?? false,
+      false,
+    );
+    assert.deepEqual(await store.getRoom(room.code), replacement);
   });
 }
 
