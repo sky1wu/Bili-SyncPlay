@@ -28,6 +28,9 @@ jobs:
       - name: Run audit gate tests
         run: npm run test:audit-gate
 
+      - name: Run release delivery tests
+        run: python3 -B -m unittest discover -s scripts/delivery -p 'test_*.py'
+
       - name: Run lint
         run: npm run lint
 

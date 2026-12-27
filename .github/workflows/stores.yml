@@ -1,0 +1,87 @@
+name: Submit browser stores
+
+on:
+  # A release created with GITHUB_TOKEN doesn't trigger release.published.
+  workflow_run:
+    workflows: ["Release Extension"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Latest stable release tag, e.g. v1.4.0
+        required: true
+        type: string
+      store:
+        description: Target store
+        required: true
+        type: choice
+        options: [all, chrome, edge, firefox]
+      mode:
+        description: Verify only, submit, or retry a single store after checking its dashboard
+        required: true
+        default: verify
+        type: choice
+        options: [verify, submit, retry]
+
+permissions: {}
+
+jobs:
+  plan:
+    if: >-
+      github.repository == 'sky1wu/Bili-SyncPlay' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        startsWith(github.event.workflow_run.head_branch, 'v')))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      sha: ${{ steps.plan.outputs.sha }}
+      mode: ${{ steps.plan.outputs.mode }}
+      stores: ${{ steps.plan.outputs.stores }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_STORE: ${{ inputs.store }}
+        run: python3 -B scripts/delivery/stores.py plan
+
+  publish:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        store: ${{ fromJSON(needs.plan.outputs.stores) }}
+    concurrency:
+      group: publish-${{ matrix.store }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    environment:
+      name: ${{ needs.plan.outputs.mode == 'verify' && 'store-verification' || format('store-{0}', matrix.store) }}
+      deployment: false
+    permissions:
+      contents: read
+      deployments: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify package and submit configured store
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STORE: ${{ matrix.store }}
+          MODE: ${{ needs.plan.outputs.mode }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          RELEASE_SHA: ${{ needs.plan.outputs.sha }}
+          STORE_AUTH: ${{ needs.plan.outputs.mode != 'verify' && secrets.STORE_AUTH || '' }}
+        run: python3 -B scripts/delivery/stores.py submit
