@@ -669,10 +669,10 @@ Chrome-side debugging tips:
 
 On a release branch, choose a three-part version `X.Y.Z` valid for npm and both browser targets. Each component is an integer from 0 to 65535, with no leading zeros. The version cannot be `0.0.0` or include a suffix such as `-rc.1`. Invalid input stops before any files change. Packaging also checks that the root package, extension package and built manifest agree before replacing any archive.
 
-Update the workspace version first:
+Substitute the chosen version for `X.Y.Z` and update the workspace.
 
 ```bash
-npm run release:version -- 1.3.0
+npm run release:version -- X.Y.Z
 ```
 
 This command updates:
@@ -682,9 +682,10 @@ This command updates:
 - `packages/admin-ui/package.json`
 - `server/package.json`
 - `extension/package.json`
+- `extension/public/manifest.json`
 - `package-lock.json`
 
-The script runs Prettier on every file it rewrites, so the version bump is already formatted — the usual pre-commit sequence still applies, but no extra formatting step is needed.
+The script formats the package manifests and extension manifest with Prettier. npm updates the lockfile. Run the usual pre-commit checks.
 
 Build the extension release packages:
 
@@ -702,7 +703,9 @@ release/bili-syncplay-extension-v<version>-firefox.zip
 release/bili-syncplay-extension-v<version>-firefox.xpi
 ```
 
-The `.xpi` is a byte-for-byte copy of the Firefox zip so Firefox users can install it by drag-and-drop.
+The Firefox `.xpi` and ZIP contain identical, unsigned bytes. The GitHub Release workflow does not sign them. For [temporary testing](https://extensionworkshop.com/documentation/develop/temporary-installation-in-firefox/), open `about:debugging#/runtime/this-firefox` and load `extension/dist-firefox/manifest.json`. Firefox removes the temporary extension on restart.
+
+For persistent installation in Firefox Release or Beta, [obtain Mozilla's signature](https://extensionworkshop.com/documentation/publish/signing-and-distribution-overview/) through addons.mozilla.org and distribute the signed build. This also applies to self-distribution.
 
 ## Automated GitHub Release
 
@@ -711,11 +714,11 @@ Two GitHub Actions workflows trigger on `v*` tags:
 - `release.yml` builds both browser targets and creates a GitHub Release with the Chrome/Edge zip and the Firefox zip + xpi attached
 - `docker-release.yml` builds the server container image and pushes it to GHCR (`ghcr.io/sky1wu/bili-syncplay-server`); it also pushes to Docker Hub when the `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` repository secrets are configured, and skips that push otherwise without failing the release
 
-Example:
+Merge the version change through a pull request and wait for CI on the merged commit. Replace `MERGED_SHA` with that commit and `X.Y.Z` with its verified package version. Push only the matching tag.
 
 ```bash
-npm run release:version -- 1.3.0
-git push origin main
-git tag v1.3.0
-git push origin v1.3.0
+git fetch origin main
+git show MERGED_SHA:package.json
+git tag vX.Y.Z MERGED_SHA
+git push origin refs/tags/vX.Y.Z
 ```

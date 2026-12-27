@@ -32,7 +32,7 @@ if (packageVersion !== version || manifestVersion !== version) {
 
 const zipName = `bili-syncplay-extension-v${version}-${targetBrowser}.zip`;
 const zipPath = path.join(releaseDir, zipName);
-// Firefox 用户可直接拖入 .xpi 安装；与 zip 同字节流，复制即可。
+// This copy is an unsigned XPI. Mozilla signing is a separate distribution step.
 const xpiPath =
   targetBrowser === "firefox"
     ? path.join(releaseDir, `bili-syncplay-extension-v${version}-firefox.xpi`)
