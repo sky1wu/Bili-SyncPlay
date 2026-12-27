@@ -18,6 +18,8 @@ function createEmptyRoomState(roomCode = "ROOM01"): RoomState {
 function createStubVideo(paused: boolean) {
   return {
     paused,
+    readyState: 4,
+    duration: 120,
     currentTime: 10,
     playbackRate: 1,
     pause() {
@@ -1435,8 +1437,9 @@ test("older non-userInitiated remote paused does not overwrite the newer in-flig
     const newerDeferredRef = harness.runtimeState.deferredRemotePausedState;
     assert.equal(win.scheduled.length, 1);
 
-    // Older paused without userInitiated must also be dropped, not be
-    // allowed to silently replace the newer deferred snapshot.
+    // Stopping locally after the first frame must not let an older pause
+    // bypass the pending frame's ordering check.
+    Object.assign(video, { paused: true });
     await harness.controller.applyRoomState(
       createRoomStateWithPlayback({
         url: "https://www.bilibili.com/video/BV1xx411c7mD?p=1",

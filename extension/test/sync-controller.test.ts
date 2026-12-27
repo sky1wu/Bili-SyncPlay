@@ -3368,6 +3368,54 @@ test("an online pause is protected while the worker reply is in flight", async (
   assert.equal(video.paused, true);
 });
 
+for (const readyState of [0, 1, 4]) {
+  test(
+    "a paused player publishes no old position on canplay from readyState " +
+      readyState,
+    async (t) => {
+      const { harness, state, video, timers, sent, flush } = createScrubHarness(
+        false,
+        250,
+      );
+      t.after(timers.restore);
+      video.currentTime = 0;
+      video.readyState = readyState;
+      state.hasReceivedInitialRoomState = true;
+      const pause = (seq: number, position: number) =>
+        harness.controller.applyRoomState(
+          createRoomState({
+            playState: "paused",
+            currentTime: position,
+            seq,
+            serverTime: 1000 + seq,
+            syncIntent: "explicit-seek",
+          }),
+        );
+      await pause(1, 0);
+      await flush();
+      // The initial echo guard has expired. Metadata/canplay can arrive in
+      // between the second remote seek and a transient pause's debounce.
+      harness.setNow(22_000);
+      await pause(2, 5);
+      harness.setNow(22_100);
+      await pause(3, 10);
+      video.readyState = 4;
+      harness.setNow(22_130);
+      harness.controller.applyPendingPlaybackApplication(video);
+      await harness.controller.broadcastPlayback(video, "canplay");
+      harness.setNow(22_250);
+      await harness.controller.broadcastPlayback(video, "canplay");
+      assert.deepEqual(
+        sent.map((p) => p.currentTime),
+        [],
+      );
+      assert.equal(video.currentTime, 10);
+      await flush();
+      assert.equal(video.currentTime, 10);
+    },
+  );
+}
+
 test("the first play after a reconnect can follow a paused baseline immediately", async (t) => {
   const { harness, state, video, sent, timers, flush } = createScrubHarness(
     false,

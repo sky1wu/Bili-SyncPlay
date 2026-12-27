@@ -538,31 +538,29 @@ export function createRoomStateApplyController(args: {
       }
     }
 
-    // Debounce a possible transient pause in the current stream. An explicit
-    // pause and the baseline of a restored membership are authoritative now.
-    // Delaying that baseline would keep the initial autoplay guard armed and
-    // reject the user's first play even though the room has already returned.
-    //
-    // The short-circuit is gated on the deferred slot already being clear —
-    // the upstream version-comparison block above clears it when the incoming
-    // state genuinely supersedes the deferred snapshot. If a deferred is
-    // still present here, the incoming state did NOT supersede it (older
-    // serverTime/seq, not a matching flicker), so taking the short-circuit
-    // would invert the version ordering. Yield to the normal path instead.
-    const immediatePause =
-      args.runtimeState.deferredRemotePausedState === null &&
-      (state.playback?.userInitiated === true ||
-        isRestoringPlayback(args.runtimeState));
+    // Only a playing stream can flicker. While paused or loading, keep the
+    // latest target available to loadedmetadata/canplay immediately, before
+    // those events sample the local playhead and publish it back to the room.
+    const video = args.getVideoElement();
+    const canInterruptPlayback =
+      video && !video.paused && canApplyPlaybackImmediately(video);
+    const filterTransientPause =
+      canInterruptPlayback &&
+      !isRestoringPlayback(args.runtimeState) &&
+      state.playback?.userInitiated !== true;
 
+    // An existing deferred pause survived the ordering check above, so an
+    // older frame must still go through the same comparison even if playback
+    // has stopped or the older pause was explicitly requested.
     if (
       !fromDebounce &&
-      !immediatePause &&
       remotePauseDebounceMs > 0 &&
-      state.playback &&
-      state.playback.playState === "paused" &&
+      state.playback?.playState === "paused" &&
       decision.kind === "apply" &&
       args.runtimeState.localMemberId !== null &&
-      state.playback.actorId !== args.runtimeState.localMemberId
+      state.playback.actorId !== args.runtimeState.localMemberId &&
+      (filterTransientPause ||
+        args.runtimeState.deferredRemotePausedState !== null)
     ) {
       // Mirror the upstream version-comparison block: if a deferred snapshot
       // is still present after that block ran, the incoming state was deemed
@@ -660,7 +658,7 @@ export function createRoomStateApplyController(args: {
     }
 
     if (decision.kind === "empty-room") {
-      args.cancelActiveSoftApply(args.getVideoElement(), "room-empty");
+      args.cancelActiveSoftApply(video, "room-empty");
       args.runtimeState.activeSharedUrl = null;
       args.runtimeState.activeSharedByMemberId = null;
       args.runtimeState.pendingAutoShareTargetUrl = null;
@@ -678,7 +676,7 @@ export function createRoomStateApplyController(args: {
     }
 
     if (decision.kind === "no-current-video") {
-      args.cancelActiveSoftApply(args.getVideoElement(), "no-current-video");
+      args.cancelActiveSoftApply(video, "no-current-video");
       // Keep the cached shared-video identity (URL *and* sharer) in sync with the
       // room even when the page bridge briefly returns no current video (this
       // branch otherwise returns without touching it). If the room switches from
@@ -726,9 +724,8 @@ export function createRoomStateApplyController(args: {
     );
 
     if (decision.kind === "ignore-non-shared") {
-      args.cancelActiveSoftApply(args.getVideoElement(), "non-shared-page");
+      args.cancelActiveSoftApply(video, "non-shared-page");
       if (decision.shouldPauseNonSharedVideo && state.playback) {
-        const video = args.getVideoElement();
         args.runtimeState.intendedPlayState = state.playback.playState;
         args.activatePauseHold(args.initialRoomStatePauseHoldMs);
         if (video && !video.paused) {
@@ -758,7 +755,6 @@ export function createRoomStateApplyController(args: {
       return;
     }
 
-    const video = args.getVideoElement();
     if (!video) {
       args.runtimeState.pendingPlaybackDrift = null;
       args.debugLog(
