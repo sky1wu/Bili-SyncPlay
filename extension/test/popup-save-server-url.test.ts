@@ -307,3 +307,84 @@ test("page share button setting sends the updated enabled value", async () => {
     { type: "popup:set-page-share-button-enabled", enabled: false },
   ]);
 });
+
+function shareBindings(share: () => Promise<unknown>) {
+  const state = createState({
+    roomCode: "ROOM01",
+    memberId: "member",
+    roomState: {
+      roomCode: "ROOM01",
+      members: [],
+      playback: null,
+      sharedVideo: null,
+    },
+  });
+  const bindings = buildBindings({ getPopupState: () => state });
+  Object.assign(globalThis, {
+    chrome: {
+      runtime: {
+        async sendMessage({ type }: { type: string }) {
+          if (type === "popup:get-active-video")
+            return {
+              ok: true,
+              tabId: 1,
+              payload: {
+                video: {
+                  videoId: "BV1xx411c7mD",
+                  url: "https://www.bilibili.com/video/BV1xx411c7mD",
+                  title: "Video",
+                },
+                playback: null,
+              },
+            };
+          assert.equal(type, "popup:share-current-video");
+          return share();
+        },
+      },
+    },
+  });
+  bindPopupActions(bindings);
+  return {
+    state,
+    click: async () => {
+      bindings.refs.shareCurrentVideoButton.dispatchEvent(new Event("click"));
+      await flushMicrotasks();
+    },
+    message: () => bindings.uiStateStore.getState().localStatusMessage,
+  };
+}
+
+test("the popup keeps its own share rejection across an unrelated room refresh and clears it on retry", async () => {
+  let ok = false;
+  const h = shareBindings(async () =>
+    ok
+      ? { ok: true, outcome: "confirmed" }
+      : { ok: false, error: "Share rate limited" },
+  );
+  await h.click();
+  h.state.error = null;
+  assert.equal(h.message(), "Share rate limited");
+  ok = true;
+  await h.click();
+  assert.equal(h.message(), null);
+});
+
+test("a late popup share rejection cannot replace a newer result or cross rooms", async () => {
+  for (const leave of [false, true]) {
+    let resolve!: (result: unknown) => void;
+    const pending = new Promise((r) => {
+      resolve = r;
+    });
+    let first = true;
+    const h = shareBindings(async () =>
+      first ? pending : { ok: false, error: "current" },
+    );
+    await h.click();
+    first = false;
+    if (leave) h.state.roomCode = null;
+    else await h.click();
+    resolve({ ok: false, error: "old" });
+    await flushMicrotasks();
+    assert.equal(h.message(), leave ? null : "current");
+  }
+});

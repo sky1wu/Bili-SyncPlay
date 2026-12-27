@@ -1,4 +1,7 @@
-import type { BackgroundPopupState } from "../shared/messages";
+import {
+  isShareCurrentVideoResponse,
+  type BackgroundPopupState,
+} from "../shared/messages";
 import { getUiLanguage, t } from "../shared/i18n";
 import { areSharedVideoUrlsEqual } from "../shared/url";
 import { parseInviteValue } from "./helpers";
@@ -244,8 +247,21 @@ export function bindPopupActions(args: {
     await saveServerUrl();
   });
 
+  let shareAttempt = 0;
   async function handleShareCurrentVideo(): Promise<void> {
+    const attempt = ++shareAttempt;
+    patchUiState({ localStatusMessage: null });
     const state = args.getPopupState() ?? (await args.queryState());
+    const { roomCode, serverUrl } = state;
+    const stillCurrent = () => {
+      const current = args.getPopupState() ?? state;
+      return (
+        attempt === shareAttempt &&
+        !args.uiStateStore.getState().roomActionPending &&
+        current.serverUrl === serverUrl &&
+        (!roomCode || current.roomCode === roomCode)
+      );
+    };
     let activeVideo;
     try {
       activeVideo = await sendPopupActiveVideoQuery();
@@ -253,15 +269,18 @@ export function bindPopupActions(args: {
       void args.sendPopupLog(
         `popup:get-active-video response guard rejected: ${error instanceof Error ? error.message : String(error)}`,
       );
-      if (args.getPopupState()) {
-        args.render();
-      }
+      if (stillCurrent())
+        patchUiState({
+          localStatusMessage: t("popupErrorCannotReadCurrentVideo"),
+        });
       return;
     }
+    if (!stillCurrent()) return;
     if (!activeVideo.ok || !activeVideo.payload) {
-      if (args.getPopupState()) {
-        args.render();
-      }
+      patchUiState({
+        localStatusMessage:
+          activeVideo.error ?? t("popupErrorCannotReadCurrentVideo"),
+      });
       return;
     }
 
@@ -291,9 +310,18 @@ export function bindPopupActions(args: {
       }
     }
 
-    await chrome.runtime.sendMessage({ type: "popup:share-current-video" });
-    if (args.getPopupState()) {
-      args.render();
+    // Room snapshots clear the background's connection error. This button
+    // has its own reply, so a delayed refresh cannot erase a rejected share.
+    const result: unknown = await chrome.runtime
+      .sendMessage({ type: "popup:share-current-video" })
+      .catch(() => undefined);
+    if (!stillCurrent()) return;
+    if (!isShareCurrentVideoResponse(result)) {
+      patchUiState({ localStatusMessage: t("pageShareInterrupted") });
+    } else if (!result.ok) {
+      patchUiState({
+        localStatusMessage: result.error ?? t("pageShareInterrupted"),
+      });
     }
   }
 

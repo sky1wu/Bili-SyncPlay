@@ -5,6 +5,7 @@ import {
   createPopupStateSyncState,
   getNextPopupRoomTrackingState,
 } from "../src/popup/state-sync";
+import { createPopupUiState } from "../src/popup/popup-store";
 import type { BackgroundPopupState } from "../src/shared/messages";
 
 function createPopupState(
@@ -131,4 +132,19 @@ test("room tracking keeps local create intent until the created room arrives", (
   assert.equal(enteredState.localRoomEntryPending, false);
   assert.equal(enteredState.lastKnownRoomCode, "ROOM01");
   assert.equal(enteredState.lastRoomEnteredAt, 2000);
+});
+
+test("a room refresh preserves local feedback but leaving the room clears it", () => {
+  const ui = {
+    ...createPopupUiState(),
+    lastKnownRoomCode: "ROOM01",
+    localStatusMessage: "share failed",
+  };
+  const update = (roomCode: string | null) => ({
+    ...ui,
+    ...getNextPopupRoomTrackingState(ui, createPopupState(roomCode)),
+  });
+  assert.equal(update("ROOM01").localStatusMessage, "share failed");
+  assert.equal(update(null).localStatusMessage, null);
+  assert.equal(update("ROOM02").localStatusMessage, null);
 });

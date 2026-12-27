@@ -1,3 +1,5 @@
+import type { TestContext } from "node:test";
+
 /**
  * Test doubles for the two clocks the background reads.
  *
@@ -84,5 +86,20 @@ export function installFakeSelfTimers(): {
     restore() {
       Object.assign(globalThis, { self: originalSelf });
     },
+  };
+}
+
+/** Advance timeout callbacks and their local monotonic deadlines together. */
+export function installMonotonicTimers(t: TestContext) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { clocks, restore } = installClockStubs({
+    wall: 1_000_000,
+    monotonic: 0,
+  });
+  t.after(restore);
+  return (elapsedMs: number, wallMs = elapsedMs) => {
+    clocks.monotonic += elapsedMs;
+    clocks.wall += wallMs;
+    t.mock.timers.tick(elapsedMs);
   };
 }

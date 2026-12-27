@@ -43,6 +43,7 @@ flowchart LR
 | ---------------------------- | ----------------------------------------- |
 | `socket-controller.ts`       | WebSocket 连接、重连、健康检查            |
 | `room-session-controller.ts` | 房间创建 / 加入 / 离开 / 状态             |
+| `room-refresh-controller.ts` | 按 WebSocket 连接合并房间状态请求并重试   |
 | `share-controller.ts`        | 共享视频与待处理的本地分享                |
 | `clock-controller.ts`        | NTP 式时钟偏移，用于播放同步              |
 | `tab-controller.ts`          | Bilibili 标签页跟踪、共享页与本地页切换   |

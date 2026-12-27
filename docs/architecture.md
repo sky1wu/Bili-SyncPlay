@@ -43,6 +43,7 @@ State lives in `state-store.ts`. Key controllers:
 | ---------------------------- | ------------------------------------------------------ |
 | `socket-controller.ts`       | WebSocket connection, reconnection, health checks      |
 | `room-session-controller.ts` | Room create / join / leave / state                     |
+| `room-refresh-controller.ts` | Coalesces state refreshes and retries per WebSocket    |
 | `share-controller.ts`        | Shared video and pending local shares                  |
 | `clock-controller.ts`        | NTP-style clock offset for playback sync               |
 | `tab-controller.ts`          | Bilibili tab tracking, shared vs. local page switching |
