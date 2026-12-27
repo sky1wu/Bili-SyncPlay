@@ -21,7 +21,12 @@ import {
   type RuntimeReadCaller,
   type RuntimeStore,
 } from "../src/runtime-store.js";
-import type { ActiveRoom, LogEvent, Session } from "../src/types.js";
+import type {
+  ActiveRoom,
+  LogEvent,
+  PersistedRoom,
+  Session,
+} from "../src/types.js";
 
 function createSession(id: string): Session {
   const config = getDefaultSecurityConfig();
@@ -1328,12 +1333,13 @@ function createIdentityService(
   roomStore: RoomStore,
   roomCode: string,
   now = () => 1_000,
+  activeRooms = createActiveRoomRegistry(now),
 ) {
   return createRoomService({
     config: getDefaultSecurityConfig(),
     persistence: getDefaultPersistenceConfig(),
     roomStore,
-    activeRooms: createActiveRoomRegistry(now),
+    activeRooms,
     generateToken: (() => {
       let id = 0;
       return () => `token-${++id}`.padEnd(16, "x");
@@ -1341,6 +1347,166 @@ function createIdentityService(
     logEvent: (() => undefined) satisfies LogEvent,
     now,
     createRoomCode: () => roomCode,
+  });
+}
+
+async function replaceRoom(store: RoomStore, room: PersistedRoom) {
+  await store.deleteRoom(room);
+  return store.createRoom({
+    code: room.code,
+    joinToken: "replacement-token",
+    createdAt: room.createdAt + 1,
+  });
+}
+
+for (const mode of ["join", "reconnect"] as const) {
+  test(`room identity: a ${mode} never follows an invite across code reuse at the same version`, async () => {
+    const store = createInMemoryRoomStore();
+    const service = createIdentityService(store, "REUSE1");
+    const owner = createSession("owner");
+    const { room, memberToken } = await service.createRoomForSession(
+      owner,
+      "Alice",
+    );
+    const guest = createSession("guest");
+    const read = store.getRoom;
+    store.getRoom = async (...args) => {
+      store.getRoom = read;
+      // The invite matches this snapshot. The CAS or fast reconnect read
+      // will see a different room with the very same code and version.
+      const first = await read(...args);
+      await replaceRoom(store, room);
+      return first;
+    };
+    await assert.rejects(
+      service.joinRoomForSession(
+        guest,
+        room.code,
+        room.joinToken,
+        "Guest",
+        mode === "reconnect" ? memberToken : undefined,
+      ),
+      { code: "join_token_invalid" },
+    );
+    assert.equal(guest.roomCode, null);
+    assert.equal(
+      service.getActiveRoom(room.code)?.members.get(owner.id),
+      owner,
+    );
+    assert.equal((await store.getRoom(room.code))?.version, 0);
+  });
+}
+
+for (const operation of [
+  "sync:request",
+  "video:share",
+  "profile:update",
+  "playback:update",
+] as const) {
+  test(`room identity: ${operation} cannot authenticate against the next occupant of a room code`, async () => {
+    const store = createInMemoryRoomStore();
+    const service = createIdentityService(store, "REUSE2");
+    const owner = createSession("owner");
+    const { room, memberToken } = await service.createRoomForSession(
+      owner,
+      "Alice",
+    );
+    const replacement = await replaceRoom(store, room);
+    await assert.rejects(
+      async () => {
+        switch (operation) {
+          case "sync:request":
+            return service.getRoomStateForSession(
+              owner,
+              memberToken,
+              operation,
+            );
+          case "video:share":
+            return service.shareVideoForSession(
+              owner,
+              memberToken,
+              createSharedVideo(),
+            );
+          case "profile:update":
+            return service.updateProfileForSession(
+              owner,
+              memberToken,
+              "Renamed",
+            );
+          case "playback:update":
+            return service.updatePlaybackForSession(
+              owner,
+              memberToken,
+              createPlayback(owner.id),
+            );
+        }
+      },
+      { code: "room_not_found" },
+    );
+    assert.equal(owner.displayName, "Alice");
+    assert.deepEqual(await store.getRoom(room.code), replacement);
+  });
+}
+
+test("room identity: an old authentication result cannot clear a new membership", async () => {
+  const store = createInMemoryRoomStore();
+  const service = createIdentityService(store, "REUSE3");
+  const owner = createSession("owner");
+  const { memberToken } = await service.createRoomForSession(owner, "Alice");
+  const next = await store.createRoom({
+    code: "REUSE4",
+    joinToken: "another-token",
+    createdAt: 1_000,
+  });
+  const read = store.getRoom;
+  store.getRoom = async () => {
+    store.getRoom = read;
+    await service.joinRoomForSession(owner, next.code, next.joinToken, "Alice");
+    return null;
+  };
+  await assert.rejects(
+    service.getRoomStateForSession(owner, memberToken, "sync:request"),
+    { code: "member_token_invalid" },
+  );
+  assert.equal(owner.roomCode, next.code);
+  assert.ok(owner.memberToken);
+  assert.equal(
+    (
+      await service.getRoomStateForSession(
+        owner,
+        owner.memberToken,
+        "sync:request",
+      )
+    ).roomCode,
+    next.code,
+  );
+});
+
+for (const failRead of [false, true]) {
+  test(`room identity: old leave cannot ${failRead ? "restore a member in" : "expire"} a replacement room`, async () => {
+    const store = createInMemoryRoomStore();
+    const service = createIdentityService(store, "REUSE5");
+    const owner = createSession("owner");
+    const { room } = await service.createRoomForSession(owner, "Alice");
+    const replacement = await replaceRoom(store, room);
+    if (failRead) {
+      const read = store.getRoom;
+      store.getRoom = async () => {
+        store.getRoom = read;
+        throw new Error("read failed");
+      };
+      await assert.rejects(service.leaveRoomForSession(owner), {
+        code: "internal_error",
+      });
+    } else {
+      assert.equal((await service.leaveRoomForSession(owner)).room, null);
+    }
+    assert.equal(owner.roomCode, null);
+    assert.equal(
+      service.getActiveRoom(room.code)?.members.has(owner.id) ?? false,
+      false,
+    );
+    assert.deepEqual(await store.getRoom(room.code), replacement);
   });
 }
 
@@ -3187,8 +3353,7 @@ test("cross-node concurrent joins respect capacity via shared admission lock", a
       flush: async () => {
         await Promise.allSettled(pendingSharedWrites.splice(0));
       },
-      tryClaimMessageSlot: (roomCode, key, token, expiresAt) =>
-        shared.tryClaimMessageSlot(roomCode, key, token, expiresAt),
+      tryClaimMessageSlot: shared.tryClaimMessageSlot,
       releaseMessageSlot: (roomCode, key, token) =>
         shared.releaseMessageSlot(roomCode, key, token),
       acquireRoomLock: (roomCode, key, token, expiresAt) =>
@@ -3776,6 +3941,7 @@ test("join admission does not fail after successful action when lock expires bef
 async function playbackRace() {
   let time = 1_000;
   const store = createInMemoryRoomStore({ now: () => time });
+  const activeRooms = createActiveRoomRegistry(() => time);
   let beforeWrite: (() => Promise<void>) | undefined;
   const service = createIdentityService(
     {
@@ -3791,6 +3957,7 @@ async function playbackRace() {
     },
     "RACE01",
     () => time,
+    activeRooms,
   );
   const owner = createSession("owner");
   const guest = createSession("guest");
@@ -3818,6 +3985,7 @@ async function playbackRace() {
   const tick = { ...playing, seq: 2, currentTime: 12.2 };
   return {
     store,
+    activeRooms,
     room: shared.room,
     service,
     guest,
@@ -3875,14 +4043,64 @@ for (const [kind, control] of [
   });
 }
 
-test("playback conflict: ordinary ticks do not retry", async () => {
+for (const [name, frame] of [
+  ["ordinary tick", {}],
+  ["passive pause", { playState: "paused" }],
+  ["buffering", { playState: "buffering", userInitiated: true }],
+  ["natural end", { ...userPause, naturalEnd: true }],
+  ["user play", { userInitiated: true }],
+] as const) {
+  test(`playback conflict: ${name} cannot retry or reuse the ignored sequence`, async () => {
+    const race = await playbackRace();
+    race.interleave(race.advance);
+    assert.equal((await race.submit(frame)).ignored, true);
+    // Retagging the same sequence as a control cannot reclaim a lost race.
+    assert.equal((await race.submit(userPause)).ignored, true);
+    const winner = await race.store.getRoom(race.room.code);
+    assert.equal(winner?.version, race.room.version + 1);
+    assert.equal(winner?.progressVersion, winner?.version);
+    assert.equal(race.service.getPlaybackAuthority(race.room.code), null);
+  });
+}
+
+test("playback releases a rejected URL's sequence but consumes an ignored frame", async () => {
   const race = await playbackRace();
-  race.interleave(race.advance);
-  assert.equal((await race.submit({})).ignored, true);
-  assert.equal(
-    (await race.store.getRoom(race.room.code))?.version,
-    race.room.version + 1,
+  await assert.rejects(
+    race.submit({ url: "https://www.bilibili.com/video/BV1xx411c7mD?p=2" }),
+    { code: "invalid_message" },
   );
+  // The corrected frame reaches arbitration. A duplicate stops before it.
+  const stale = await race.submit({ currentTime: 9 });
+  assert.equal(stale.ignored, true);
+  assert.equal(stale.room?.version, race.room.version);
+  assert.deepEqual(await race.submit(userPause), { room: null, ignored: true });
+  assert.equal((await race.submit({ ...userPause, seq: 3 })).ignored, false);
+});
+
+test("playback conflict: a quiet observation is not proof of ordinary progress", async () => {
+  const race = await playbackRace();
+  await race.advance();
+  race.interleave(() => race.advance({ seq: 3, playbackRate: 1.005 }));
+  assert.equal((await race.submit(userPause)).ignored, true);
+  const winner = await race.store.getRoom(race.room.code);
+  assert.equal(winner?.version, race.room.version + 2);
+  assert.equal(winner?.progressVersion, race.room.version + 1);
+  assert.equal(winner?.playback?.playbackRate, 1.005);
+});
+
+test("playback conflict: the third lost CAS exhausts a control's budget", async () => {
+  const race = await playbackRace();
+  race.interleave(async () => {
+    await race.advance();
+    race.interleave(async () => {
+      await race.advance({ seq: 3 });
+      race.interleave(() => race.advance({ seq: 4 }));
+    });
+  });
+  assert.equal((await race.submit(userPause)).ignored, true);
+  const winner = await race.store.getRoom(race.room.code);
+  assert.equal(winner?.version, race.room.version + 3);
+  assert.equal(winner?.playback?.playState, "playing");
 });
 
 for (const winner of [
@@ -3945,6 +4163,132 @@ test("playback conflict: a failed retry releases the original sequence", async (
   await assert.rejects(race.submit(userPause), /retry failed/);
   assert.equal((await race.submit(userPause)).ignored, false);
 });
+
+for (const interruption of ["reconnect", "kick"] as const) {
+  test(`playback ignores a sender after a ${interruption} during its sequence claim`, async () => {
+    const race = await playbackRace();
+    const { memberId, memberToken } = race.guest;
+    assert.ok(memberId && memberToken);
+    const replacement = createSession("reconnected");
+    const claim = race.activeRooms.tryClaimMessageSlot;
+    race.activeRooms.tryClaimMessageSlot = async (...args) => {
+      const claimed = await claim(...args);
+      race.activeRooms.tryClaimMessageSlot = claim;
+      if (interruption === "kick") {
+        await race.activeRooms.evictMemberToken(
+          race.room.code,
+          memberId,
+          memberToken,
+          race.now() + 60_000,
+        );
+      } else {
+        // Another socket can reclaim the seat without advancing the version.
+        await race.service.joinRoomForSession(
+          replacement,
+          race.room.code,
+          race.room.joinToken,
+          "Bob",
+          memberToken,
+        );
+        assert.equal(replacement.memberId, memberId);
+        assert.equal(replacement.memberToken, memberToken);
+      }
+      return claimed;
+    };
+
+    const result = await race.submit(userPause);
+    assert.equal(result.ignored, true);
+    assert.deepEqual(await race.store.getRoom(race.room.code), race.room);
+    assert.equal(race.service.getPlaybackAuthority(race.room.code), null);
+
+    if (interruption === "reconnect") {
+      // The new socket owns the same member id and a separate sequence space.
+      const fresh = await race.service.updatePlaybackForSession(
+        replacement,
+        memberToken,
+        createPlayback(memberId, { ...userPause, seq: 2 }),
+      );
+      assert.equal(fresh.ignored, false);
+    }
+  });
+}
+
+for (const operation of ["video:share", "profile:update"] as const) {
+  test(`${operation} rechecks the sender after reading the write version`, async () => {
+    const now = () => 1_000;
+    const store = createInMemoryRoomStore({ now });
+    const service = createIdentityService(store, "RACE02", now);
+    const owner = createSession("owner");
+    const replacement = createSession("reconnected");
+    const { room, memberToken } = await service.createRoomForSession(
+      owner,
+      "Alice",
+    );
+    const getRoom = store.getRoom;
+    let reads = 0;
+    store.getRoom = async (...args) => {
+      const snapshot = await getRoom(...args);
+      // First read authenticates. A reconnect wins while the CAS base is read.
+      if (++reads === 2) {
+        await service.joinRoomForSession(
+          replacement,
+          room.code,
+          room.joinToken,
+          "Alice",
+          memberToken,
+        );
+      }
+      return snapshot;
+    };
+
+    const submit = (session: Session) =>
+      operation === "video:share"
+        ? service.shareVideoForSession(
+            session,
+            memberToken,
+            createSharedVideo(),
+          )
+        : service.updateProfileForSession(session, memberToken, "Renamed");
+    await assert.rejects(submit(owner), { code: "member_token_invalid" });
+    assert.equal(replacement.memberId, owner.memberId);
+    assert.deepEqual(await store.getRoom(room.code), room);
+    // A failed share must release the member-scoped claim for the new socket.
+    const fresh = await submit(replacement);
+    assert.equal(fresh.room.version, room.version + 1);
+  });
+
+  test(`${operation} cannot follow a recycled room code across a write retry`, async () => {
+    const now = () => 1_000;
+    const store = createInMemoryRoomStore({ now });
+    const service = createIdentityService(store, "RACE03", now);
+    const owner = createSession("owner");
+    const { room, memberToken } = await service.createRoomForSession(
+      owner,
+      "Alice",
+    );
+    const updateRoom = store.updateRoom;
+    store.updateRoom = async (...args) => {
+      store.updateRoom = updateRoom;
+      // Replace the room after the service read it, before the store CAS.
+      await store.deleteRoom(room);
+      await store.createRoom({
+        code: room.code,
+        joinToken: "replacement-token",
+        createdAt: now(),
+      });
+      return updateRoom(...args);
+    };
+
+    await assert.rejects(
+      operation === "video:share"
+        ? service.shareVideoForSession(owner, memberToken, createSharedVideo())
+        : service.updateProfileForSession(owner, memberToken, "Renamed"),
+      { code: "room_not_found" },
+    );
+    assert.equal((await store.getRoom(room.code))?.version, 0);
+    assert.equal(service.getPlaybackAuthority(room.code), null);
+  });
+}
 
 test("playback conflict: the sender left before the retry", async () => {
   const race = await playbackRace();
@@ -6409,6 +6753,7 @@ test("leave does not schedule expiry when the shared room still has members", as
 
   assert.equal(local.getRoom(created.room.code)?.members.size, 0);
   assert.equal(shared.getRoom(created.room.code)?.members.size, 1);
+  assert.equal(result.memberRemoved, false);
   // Trusting this node's local emptiness wrote an `expiresAt` over the one the
   // reconnect had just cleared, so the reaper deleted a room with members in it.
   assert.equal(result.room?.expiresAt, null);
@@ -6644,6 +6989,7 @@ test("an unreadable shared member view still asks for a resync", async () => {
   sharedViewFails = true;
   const leave = await service.leaveRoomForSession(guest, "client-request");
 
+  assert.equal(leave.memberRemoved, false);
   assert.equal(leave.needsRoomStateResync, true);
 });
 

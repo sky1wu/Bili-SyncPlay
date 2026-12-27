@@ -82,6 +82,38 @@ Cross-area helpers: normalized video URL handling (`url.ts`, wrapping the protoc
 
 Every store and bus has a `memory` and a `redis` provider behind the same interface; the [multi-node guide](./operations/multi-node.md) describes which providers must be enabled for a multi-node topology.
 
+### Member writes
+
+Joining pins the invitation to a room instance through the admission write or reconnect read. Each subsequent request compares the room with the connection's original `deliveryId`. Both stores check the member's local session and token at the last synchronous step before writing. A stale member receives the existing `member_token_invalid` error at the storage boundary. Only a version conflict can trigger a write retry.
+
+When the runtime uses Redis, the existing message-slot script checks the member-to-session binding and token before reserving a share or playback sequence. Profiles check the same binding inside the queued session write. An owner rename checks membership before changing the room and only updates the session after the room write returns.
+
+| Room and member storage                 | Commit guarantee                                                                                                                                                         |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Both in memory                          | The local membership check and room update run synchronously.                                                                                                            |
+| Both on the same Redis URL              | The room compare-and-set script checks both member hashes in the runtime's namespace before writing, even if the request has timed out.                                  |
+| Mixed providers or different Redis URLs | Each store checks its own state. There is no atomic check spanning them. A change in membership after the final check in one store cannot cancel a command in the other. |
+
+A departing socket only produces a member-left delta if the shared view confirms the seat has no successor. A room switch preserves that verdict even if the new join fails. An uncertain departure requests a full state once the session index is clean. Full-state delivery pins the local socket, room instance and membership before the read and checks them again at send time, including the v1 member-event fallback.
+
+### Playback updates
+
+`message-handler.ts` applies one token bucket to all `playback:update` messages and broadcasts only committed updates. `room-service.ts` authenticates the member, claims the member/session/sequence tuple in that room for 10 seconds and validates the shared URL. A retry keeps the same claim. A commit or deliberate ignore consumes it. Validation and storage errors release it on a best-effort basis.
+
+`playback-authority.ts` decides each write attempt from the server-stamped frame, current playback and local authority. The first matching row applies.
+
+| Input                                                              | Decision if admitted | Cross-actor checks | Retry over progress | Authority after a change |
+| ------------------------------------------------------------------ | -------------------- | ------------------ | ------------------- | ------------------------ |
+| Explicit seek or rate change                                       | `control`            | Bypass             | Yes                 | From the resulting state |
+| User-initiated pause without `naturalEnd`                          | `control`            | Apply              | Yes                 | Pause                    |
+| Other pauses, natural end or buffering                             | `observation`        | Apply              | No                  | Pause                    |
+| Steady playing, unchanged rate, no regression or gesture/end hints | `progress`           | Apply              | No                  | None                     |
+| Other playing frames, including a user start                       | `observation`        | Apply              | No                  | From the resulting state |
+
+The cross-actor checks reject follow-up frames during the 1.2 s authority window and playing frames more than 0.6 s behind. A steady frame neither renews authority nor generates an applied-event log. On a change, the first frame establishes play. Later frames give priority to pause/buffering, then an actual rate change, a seek and finally a resume. Some changes only generate a log.
+
+Only `progress` stamps `progressVersion` atomically with the new room version. A control gets at most three write attempts. Each retry must see exactly one newer version, marked as progress by another member on the same video and room instance. Before each write, the service checks the local session binding, stamps a fresh server time and repeats arbitration. A share, even of the same URL, uses its own five-second member/URL/sequence claim and never stamps progress.
+
 ## Identity and State Lifetimes
 
 - A room is identified by `roomCode`; joining requires the `joinToken` from the invite (`roomCode:joinToken`), and every subsequent room message requires the session-bound `memberToken` returned by join. A rejoin that presents a still-valid previous `memberToken` keeps its member identity and reuses that token; otherwise the server issues a new one. The extension presents its cached `memberToken` on automatic rejoin.

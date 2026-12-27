@@ -1,10 +1,12 @@
 import {
   hasAttachedSocket,
   type AttachedSession,
+  type RoomStoreRoomState,
   type SendMessage,
   type Session,
 } from "./types.js";
 import type { RoomEventBus, RoomEventBusMessage } from "./room-event-bus.js";
+import { captureRoomRecipient, type RoomRecipient } from "./room-recipient.js";
 import type { ServerMessage } from "@bili-syncplay/protocol";
 import {
   PLAYBACK_DELTA_PROTOCOL_VERSION,
@@ -70,9 +72,7 @@ function isMemberDeltaRecipient(
 
 export async function createRoomEventConsumer(options: {
   roomEventBus: RoomEventBus;
-  getRoomStateByCode: (
-    roomCode: string,
-  ) => Promise<import("./types.js").RoomStoreRoomState | null>;
+  getRoomStateByCode: (roomCode: string) => Promise<RoomStoreRoomState | null>;
   listLocalSessionsByRoom: (roomCode: string) => Session[];
   send: SendMessage;
   instanceId?: string;
@@ -80,6 +80,20 @@ export async function createRoomEventConsumer(options: {
   now?: () => number;
 }): Promise<{ close: () => Promise<void> }> {
   const now = options.now ?? Date.now;
+  function sendFullState(
+    recipients: RoomRecipient[],
+    state: RoomStoreRoomState | null,
+  ): void {
+    if (!state) return;
+    for (const { session, isCurrent } of recipients) {
+      if (!isCurrent() || session.roomCode !== state.roomCode) continue;
+      options.send(session.socket, {
+        type: "room:state",
+        payload: withPlaybackAge(state, now(), session),
+      });
+    }
+  }
+
   const unsubscribe = await options.roomEventBus.subscribe(async (message) => {
     try {
       const localSessions = options.listLocalSessionsByRoom(message.roomCode);
@@ -91,39 +105,22 @@ export async function createRoomEventConsumer(options: {
         if (!memberMessage) {
           return;
         }
-        let legacyRoomState:
-          Awaited<ReturnType<typeof options.getRoomStateByCode>> | undefined;
-        let legacyRoomStateLoaded = false;
-        async function getLegacyRoomState() {
-          if (!legacyRoomStateLoaded) {
-            legacyRoomState = await options.getRoomStateByCode(
-              message.roomCode,
-            );
-            legacyRoomStateLoaded = true;
-          }
-          return legacyRoomState;
-        }
-
+        // Pin every recipient before the first await. A later legacy peer
+        // can also change rooms during the first peer's shared lookup.
+        const legacy: RoomRecipient[] = [];
         for (const session of localSessions) {
-          if (!isMemberDeltaRecipient(session, message)) {
-            continue;
-          }
+          if (!isMemberDeltaRecipient(session, message)) continue;
           if (supportsIncrementalMemberEvents(session)) {
             options.send(session.socket, memberMessage);
-            continue;
+          } else {
+            legacy.push(captureRoomRecipient(session));
           }
-
-          const roomState = await getLegacyRoomState();
-          if (!roomState || !isMemberDeltaRecipient(session, message)) {
-            continue;
-          }
-          // A legacy client gets a member delta as a full room state, which
-          // carries the playback snapshot the room has been holding since well
-          // before this join/leave — exactly the case the age exists for.
-          options.send(session.socket, {
-            type: "room:state",
-            payload: withPlaybackAge(roomState, now(), session),
-          });
+        }
+        if (legacy.length) {
+          sendFullState(
+            legacy,
+            await options.getRoomStateByCode(message.roomCode),
+          );
         }
 
         options.logEvent?.(
@@ -151,14 +148,14 @@ export async function createRoomEventConsumer(options: {
       // A slow/failed legacy lookup must not stall v7 recipients.
       const snapshot =
         message.type === "room_state_updated" ? message.snapshot : undefined;
-      const recipients: AttachedSession[] = [];
+      const recipients: RoomRecipient[] = [];
       for (const session of localSessions) {
         if (!isRoomEventRecipient(session, message.roomCode)) continue;
         if (
           !snapshot ||
           (session.protocolVersion ?? 1) < PLAYBACK_DELTA_PROTOCOL_VERSION
         ) {
-          recipients.push(session);
+          recipients.push(captureRoomRecipient(session));
           continue;
         }
         if (session.deliveryId !== snapshot.deliveryId) continue;
@@ -190,17 +187,7 @@ export async function createRoomEventConsumer(options: {
           return;
         }
 
-        for (const session of recipients) {
-          // Re-check after the await: a session can leave the room while the
-          // state loads, and it must not receive another room's state.
-          if (!isRoomEventRecipient(session, message.roomCode)) {
-            continue;
-          }
-          options.send(session.socket, {
-            type: "room:state",
-            payload: withPlaybackAge(state, now(), session),
-          });
-        }
+        sendFullState(recipients, state);
       }
 
       options.logEvent?.(

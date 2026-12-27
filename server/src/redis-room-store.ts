@@ -23,6 +23,7 @@ import {
   type RoomUpdateResult,
 } from "./room-store.js";
 import type { PersistedRoom } from "./types.js";
+import { MEMBER_BOUND_LUA, memberBindingArgs } from "./redis-member-binding.js";
 import type { RedisConnectionReporting } from "./redis-connection-error.js";
 
 /**
@@ -292,6 +293,7 @@ return "ok"
 // 0 again. Comparing versions alone would let an update prepared against the
 // old room overwrite the new one — joinToken and owner included.
 const UPDATE_ROOM_CAS_LUA = `
+${MEMBER_BOUND_LUA}
 local raw = redis.call("GET", KEYS[1])
 if not raw then
   return "not_found"
@@ -299,6 +301,9 @@ end
 
 if raw ~= ARGV[1] then
   return "version_conflict"
+end
+if KEYS[3] and not memberBound(KEYS[3], KEYS[4], ARGV[5], ARGV[6], ARGV[7]) then
+  return "member_changed"
 end
 
 redis.call("SET", KEYS[1], ARGV[2])
@@ -1482,32 +1487,29 @@ export async function createRedisRoomStore(
       // clear audits an unconfirmed outcome. What is left discards its result
       // safely, because the next share, playback or profile write supersedes it
       // (#277).
-      const result = await (options?.boundedBy === undefined
-        ? boundCommand("update_room_cas", () =>
-            redis.eval(
-              UPDATE_ROOM_CAS_LUA,
-              2,
-              key,
-              roomsByExpiryKey,
-              rawRoom,
-              serializeRoom(nextRoom),
-              expiryScore(nextRoom),
-              code,
-            ),
-          )
-        : admitCommand("update_room_cas", () =>
-            redis.eval(
-              UPDATE_ROOM_CAS_LUA,
-              2,
-              key,
-              roomsByExpiryKey,
-              rawRoom,
-              serializeRoom(nextRoom),
-              expiryScore(nextRoom),
-              code,
-            ),
-          ));
-
+      // A seat may change while GET is in flight. Recheck the local binding
+      // before dispatch and, when both stores share Redis, also inside CAS.
+      const member = typeof expected === "number" ? undefined : expected.member;
+      if (member && !member.isCurrent()) {
+        return { ok: false, reason: "member_changed" };
+      }
+      const memberKeys = member?.redisKeys?.(redisUrl, code);
+      const keys = [key, roomsByExpiryKey, ...(memberKeys ?? [])];
+      const result = await bound("update_room_cas", () =>
+        redis.eval(
+          UPDATE_ROOM_CAS_LUA,
+          keys.length,
+          ...keys,
+          rawRoom,
+          serializeRoom(nextRoom),
+          expiryScore(nextRoom),
+          code,
+          ...(member && memberKeys ? memberBindingArgs(member.binding) : []),
+        ),
+      );
+      if (result === "member_changed") {
+        return { ok: false, reason: "member_changed" };
+      }
       if (result === "not_found") {
         return { ok: false, reason: "not_found" };
       }
@@ -1516,8 +1518,11 @@ export async function createRedisRoomStore(
           `Room ${code} could not be indexed; the update was rolled back.`,
         );
       }
-      if (result !== "ok") {
+      if (result === "version_conflict") {
         return { ok: false, reason: "version_conflict" };
+      }
+      if (result !== "ok") {
+        throw new Error("Unexpected Redis room update result.");
       }
       return { ok: true, room: nextRoom };
     },

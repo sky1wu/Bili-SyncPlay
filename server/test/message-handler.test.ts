@@ -6,7 +6,10 @@ import {
   CURRENT_PROTOCOL_VERSION,
   MIN_PROTOCOL_VERSION,
 } from "../src/messages.js";
-import { RoomServiceError } from "../src/room-service.js";
+import {
+  RoomServiceError,
+  type PreviousRoomNotice,
+} from "../src/room-service.js";
 import { createSessionRateLimitState } from "../src/rate-limit.js";
 import type { AttachedSession, SecurityConfig, Session } from "../src/types.js";
 
@@ -1019,10 +1022,10 @@ test("message handler accepts room:create without protocolVersion (legacy client
       },
       async getRoomStateForSession() {
         return {
-          roomCode: "ROOM-M1",
+          roomCode: "ROOM-L1",
           sharedVideo: null,
           playback: null,
-          members: [{ id: "member-m1", name: "Alice" }],
+          members: [{ id: "member-l1", name: "Alice" }],
         };
       },
     },
@@ -2054,7 +2057,14 @@ test("room:state is aged at the send, not at the room-store read", async () => {
  */
 function createSharedOwnerHandler(options: {
   published: string[];
-  leaveResult?: { memberRemoved?: boolean; needsRoomStateResync?: boolean };
+  previousNotice?: PreviousRoomNotice;
+  onStateRead?: () => void;
+  sent?: string[];
+  leaveResult?: {
+    memberRemoved?: boolean;
+    needsRoomStateResync?: boolean;
+    notifyRoom?: boolean;
+  };
   bootstrapSharedByMemberId?: string;
   bootstrapFails?: boolean;
   joinedRoomCode?: string;
@@ -2067,7 +2077,8 @@ function createSharedOwnerHandler(options: {
   return createMessageHandler({
     config: CONFIG,
     roomService: {
-      async createRoomForSession(currentSession) {
+      async createRoomForSession(currentSession, _name, report) {
+        report?.(options.previousNotice ?? "member-left");
         if (options.enterRoomFails) {
           // Mirrors the service: the old room is left before the failure.
           currentSession.roomCode = null;
@@ -2088,7 +2099,15 @@ function createSharedOwnerHandler(options: {
           memberToken: "member-token-1",
         };
       },
-      async joinRoomForSession(currentSession) {
+      async joinRoomForSession(
+        currentSession,
+        _room,
+        _invite,
+        _name,
+        _token,
+        report,
+      ) {
+        report?.(options.previousNotice ?? "member-left");
         if (options.enterRoomFails) {
           currentSession.roomCode = null;
           throw new RoomServiceError("room_full", "room full", "room_full");
@@ -2104,7 +2123,7 @@ function createSharedOwnerHandler(options: {
       async leaveRoomForSession(currentSession) {
         currentSession.roomCode = null;
         return {
-          room: { code: "ROOM01" },
+          room: options.leaveResult?.notifyRoom ? null : { code: "ROOM01" },
           memberRemoved: true,
           ...options.leaveResult,
         };
@@ -2119,6 +2138,7 @@ function createSharedOwnerHandler(options: {
         throw new Error("unreachable");
       },
       async getRoomStateForSession() {
+        options.onStateRead?.();
         if (options.bootstrapFails) {
           throw new Error("transient room state read failure");
         }
@@ -2140,7 +2160,9 @@ function createSharedOwnerHandler(options: {
       },
     },
     logEvent() {},
-    send() {},
+    send(_socket, message) {
+      options.sent?.push(message.type);
+    },
     sendError() {},
     async publishRoomEvent(message) {
       options.published.push(message.type);
@@ -2161,6 +2183,42 @@ function createSharedOwnerHandler(options: {
         throw new Error("runtime index unavailable");
       }
     },
+  });
+}
+
+for (const operation of ["join", "sync"] as const) {
+  test(`a stale ${operation} read cannot deliver into a replacement room with the same code`, async () => {
+    const session = createSession("member-1", {
+      deliveryId: "original",
+      ...(operation === "sync"
+        ? {
+            roomCode: "ROOM01",
+            memberId: "member-1",
+            memberToken: "member-token-1",
+          }
+        : {}),
+    });
+    const published: string[] = [];
+    const sent: string[] = [];
+    const handler = createSharedOwnerHandler({
+      published,
+      sent,
+      onStateRead() {
+        session.deliveryId = "replacement";
+      },
+    });
+    await handler.handleClientMessage(
+      session,
+      operation === "sync"
+        ? { type: "sync:request", payload: { memberToken: "member-token-1" } }
+        : {
+            type: "room:join",
+            payload: { roomCode: "ROOM01", joinToken: "join-token-1" },
+          },
+    );
+    await handler.flushPendingPublishes();
+    assert.deepEqual(sent, operation === "sync" ? [] : ["room:joined"]);
+    assert.deepEqual(published, []);
   });
 }
 
@@ -2605,10 +2663,8 @@ test("a create that fails before leaving releases nothing", async () => {
 });
 
 test("a resync survives a leave that publishes no member delta", async () => {
-  // `memberRemoved` is THIS node's local removal result; `needsRoomStateResync`
-  // came out of the shared view. A session replaced on another node clears no
-  // local seat yet still changes who the election picks, so folding the resync
-  // into the delta's early return dropped exactly that case (#235 review).
+  // A replacement may change the share election even when nobody has
+  // left the roster. The full state therefore has its own gate (#235).
   const published: string[] = [];
   const session = createSession("member-1", {
     roomCode: "ROOM01",
@@ -2627,6 +2683,67 @@ test("a resync survives a leave that publishes no member delta", async () => {
   await handler.flushPendingPublishes();
 
   assert.deepEqual(published, ["room_state_updated"]);
+});
+
+test("an uncertain departure only resyncs after a successful index cleanup", async () => {
+  for (const roomLeftHookFails of [false, true]) {
+    const published: string[] = [];
+    const session = createSession("member-1", {
+      roomCode: "ROOM01",
+      memberId: "member-1",
+      memberToken: "member-token-1",
+    });
+    const handler = createSharedOwnerHandler({
+      published,
+      roomLeftHookFails,
+      leaveResult: {
+        notifyRoom: true,
+        memberRemoved: false,
+        needsRoomStateResync: true,
+      },
+    });
+    await handler.leaveRoom(session, "disconnect");
+    await handler.flushPendingPublishes();
+    assert.deepEqual(
+      published,
+      roomLeftHookFails ? [] : ["room_state_updated"],
+    );
+  }
+});
+
+test("a room switch uses the original leave verdict even after a failed join", async () => {
+  for (const [previousNotice, enterRoomFails, roomLeftHookFails, expected] of [
+    ["gone", false, false, []],
+    ["gone", true, false, []],
+    ["resync-only", false, true, ["room_state_updated"]],
+    ["resync-only", true, false, ["room_state_updated"]],
+    ["resync-only", true, true, []],
+  ] as const) {
+    const published: string[] = [];
+    const publishedRooms: string[] = [];
+    const handler = createSharedOwnerHandler({
+      published,
+      publishedRooms,
+      previousNotice,
+      enterRoomFails,
+      roomLeftHookFails,
+      joinedRoomCode: "ROOM02",
+    });
+    const session = createSession("member-1", {
+      roomCode: "ROOM01",
+      memberId: "member-1",
+      memberToken: "member-token-1",
+    });
+    await handler.handleClientMessage(session, {
+      type: "room:join",
+      payload: { roomCode: "ROOM02", joinToken: "join-token-1" },
+    });
+    await handler.flushPendingPublishes();
+    assert.deepEqual(
+      published.filter((_, i) => publishedRooms[i] === "ROOM01"),
+      expected,
+    );
+  }
 });
 
 test("switching rooms tells the old room even when the index cleanup fails", async () => {

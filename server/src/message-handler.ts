@@ -24,7 +24,13 @@ import {
   CURRENT_PROTOCOL_VERSION,
 } from "./messages.js";
 import { createPendingResyncQueue } from "./pending-resync-queue.js";
-import { RoomServiceError, type LeaveRoomReason } from "./room-service.js";
+import {
+  RoomServiceError,
+  type LeaveRoomReason,
+  type PreviousRoomNotice,
+  type ReportPreviousRoom,
+} from "./room-service.js";
+import { captureRoomRecipient, type RoomRecipient } from "./room-recipient.js";
 import { withPlaybackAge } from "./room-state-age.js";
 import { roomDeliveryId, type RoomEventBusMessage } from "./room-event-bus.js";
 import { hasAttachedSocket } from "./types.js";
@@ -33,6 +39,25 @@ import type { LogEvent, SendError, SendMessage, Session } from "./types.js";
 type RoomEventBusPublishInput<T> = T extends unknown
   ? Omit<T, "sourceInstanceId" | "emittedAt">
   : never;
+
+type PreviousRoom = {
+  roomCode: string;
+  memberId: string;
+  displayName: string;
+  notice: PreviousRoomNotice;
+};
+
+function capturePreviousRoom(session: Session): PreviousRoom | null {
+  if (!session.roomCode) return null;
+  // The service replaces these fields when the new join succeeds. Until
+  // the shared view confirms departure, a delta could erase a live member.
+  return {
+    roomCode: session.roomCode,
+    memberId: session.memberId ?? session.id,
+    displayName: session.displayName,
+    notice: "resync-only",
+  };
+}
 
 /** RFC 6455 "internal error": the server could not put the session back. */
 const CLOSE_CODE_JOIN_ROLLBACK_FAILED = 1011;
@@ -60,6 +85,7 @@ export function createMessageHandler(options: {
     createRoomForSession: (
       session: Session,
       displayName?: string,
+      reportPreviousRoom?: ReportPreviousRoom,
     ) => Promise<{
       room: { code: string; joinToken: string };
       memberToken: string;
@@ -70,6 +96,7 @@ export function createMessageHandler(options: {
       joinToken: string,
       displayName?: string,
       previousMemberToken?: string,
+      reportPreviousRoom?: ReportPreviousRoom,
     ) => Promise<{ room: { code: string }; memberToken: string }>;
     leaveRoomForSession: (
       session: Session,
@@ -376,11 +403,12 @@ export function createMessageHandler(options: {
     { known: true; sharedOwnerId: string | undefined } | { known: false };
 
   async function sendRoomStateToSession(
-    session: Session,
+    recipient: RoomRecipient,
     memberToken: string,
-    messageType: ClientMessage["type"],
+    messageType: "room:create" | "room:join" | "sync:request",
   ): Promise<RoomStateSendOutcome> {
-    if (!hasAttachedSocket(session)) {
+    const { session } = recipient;
+    if (!recipient.isCurrent()) {
       return { known: false };
     }
     try {
@@ -389,7 +417,7 @@ export function createMessageHandler(options: {
         memberToken,
         messageType,
       );
-      if (!hasAttachedSocket(session)) {
+      if (!recipient.isCurrent() || session.roomCode !== state.roomCode) {
         return { known: false };
       }
       // Aged at the send, not at the read: `getRoomStateForSession` awaits the
@@ -403,6 +431,7 @@ export function createMessageHandler(options: {
         sharedOwnerId: state.sharedVideo?.sharedByMemberId,
       };
     } catch (error) {
+      if (messageType === "sync:request") throw error;
       logEvent("room_state_bootstrap_failed", {
         sessionId: session.id,
         roomCode: session.roomCode,
@@ -613,13 +642,10 @@ export function createMessageHandler(options: {
       return false;
     }
     const roomIndexCleaned = await runRoomLeftHook(session, roomCode);
-    // Two independent questions, so two independent gates. `memberRemoved` is
-    // THIS node's local removal result, while `needsRoomStateResync` came out of
-    // the shared view — a session replaced on another node clears no local seat
-    // yet still changes who the election picks, and folding the resync into the
-    // delta's early return dropped exactly that case (#235 review).
+    // A retained seat or an unreadable member view rules out a leave
+    // delta. A clean index can still supply the authoritative state (#235).
     const publishResync = needsRoomStateResync === true && roomIndexCleaned;
-    if (!memberRemoved && !notifyRoom) {
+    if (!memberRemoved) {
       if (publishResync) {
         publishSharedOwnerResync(roomCode);
       }
@@ -641,7 +667,7 @@ export function createMessageHandler(options: {
       },
     );
 
-    // `room_member_left` goes out either way: it carries no state read, so an
+    // A confirmed departure goes out either way: it carries no state read, so an
     // uncleaned index cannot corrupt it, and it still drops the member from
     // every roster. The full state is the one that must not be built on an
     // index we failed to clean (#235 review).
@@ -720,15 +746,13 @@ export function createMessageHandler(options: {
    */
   async function enterRoom<T>(
     session: Session,
-    previous: {
-      roomCode: string;
-      memberId: string;
-      displayName: string;
-    } | null,
-    enter: () => Promise<T>,
+    previous: PreviousRoom | null,
+    enter: (reportPreviousRoom: ReportPreviousRoom) => Promise<T>,
   ): Promise<T> {
     try {
-      return await enter();
+      return await enter((notice) => {
+        if (previous) previous.notice = notice;
+      });
     } catch (error) {
       if (previous && session.roomCode !== previous.roomCode) {
         // Gated: the create/join FAILED, so no later write will re-stamp this
@@ -754,7 +778,7 @@ export function createMessageHandler(options: {
    * The identity is passed in because the caller captured it BEFORE the switch —
    * by now `session.memberId` names the new room's seat.
    *
-   * `room_member_left` goes out even when the index write failed — it carries no
+   * A confirmed `room_member_left` goes out even when the index write failed — it carries no
    * state read, so a dirty index cannot corrupt it, and withholding it lost the
    * announcement permanently since nothing afterwards carries the old room code
    * (#235 review).
@@ -769,9 +793,10 @@ export function createMessageHandler(options: {
    */
   async function releasePreviousRoom(
     session: Session,
-    previous: { roomCode: string; memberId: string; displayName: string },
+    previous: PreviousRoom,
   ): Promise<boolean> {
     const indexCleaned = await runRoomLeftHook(session, previous.roomCode);
+    if (previous.notice !== "member-left") return indexCleaned;
     await firePublishRoomEvent(
       {
         type: "room_member_left",
@@ -802,11 +827,15 @@ export function createMessageHandler(options: {
    * review).
    */
   function publishPreviousRoomResync(
-    previousRoom: { roomCode: string } | null,
+    previousRoom: PreviousRoom | null,
     joinedRoomCode: string,
     outcome: { seated: boolean; indexCleaned: boolean },
   ): void {
-    if (!previousRoom || previousRoom.roomCode === joinedRoomCode) {
+    if (
+      !previousRoom ||
+      previousRoom.notice === "gone" ||
+      previousRoom.roomCode === joinedRoomCode
+    ) {
       return;
     }
     if (outcome.seated || outcome.indexCleaned) {
@@ -913,16 +942,8 @@ export function createMessageHandler(options: {
     try {
       switch (message.type) {
         case "room:create": {
-          const previousRoomCode = session.roomCode;
-          // Captured before the service call: entering the new room overwrites
-          // `memberId`, and the old room's delta needs the seat that is leaving.
-          const previousRoom = previousRoomCode
-            ? {
-                roomCode: previousRoomCode,
-                memberId: session.memberId ?? session.id,
-                displayName: session.displayName,
-              }
-            : null;
+          const previousRoom = capturePreviousRoom(session);
+          const previousRoomCode = previousRoom?.roomCode ?? null;
           if (
             !consumeFixedWindow(
               session.rateLimitState.roomCreate,
@@ -948,10 +969,11 @@ export function createMessageHandler(options: {
           const { room, memberToken } = await enterRoom(
             session,
             previousRoom,
-            () =>
+            (reportPreviousRoom) =>
               roomService.createRoomForSession(
                 session,
                 message.payload?.displayName,
+                reportPreviousRoom,
               ),
           );
           let previousRoomIndexCleaned = false;
@@ -991,7 +1013,11 @@ export function createMessageHandler(options: {
             },
           });
           options.onRoomEntered?.(session);
-          await sendRoomStateToSession(session, memberToken, message.type);
+          await sendRoomStateToSession(
+            captureRoomRecipient(session),
+            memberToken,
+            message.type,
+          );
           logEvent("room_created", {
             sessionId: session.id,
             roomCode: room.code,
@@ -1004,16 +1030,8 @@ export function createMessageHandler(options: {
           return;
         }
         case "room:join": {
-          const previousRoomCode = session.roomCode;
-          // Captured before the service call: entering the new room overwrites
-          // `memberId`, and the old room's delta needs the seat that is leaving.
-          const previousRoom = previousRoomCode
-            ? {
-                roomCode: previousRoomCode,
-                memberId: session.memberId ?? session.id,
-                displayName: session.displayName,
-              }
-            : null;
+          const previousRoom = capturePreviousRoom(session);
+          const previousRoomCode = previousRoom?.roomCode ?? null;
           if (
             !consumeFixedWindow(
               session.rateLimitState.roomJoin,
@@ -1040,13 +1058,14 @@ export function createMessageHandler(options: {
             const { room, memberToken } = await enterRoom(
               session,
               previousRoom,
-              () =>
+              (reportPreviousRoom) =>
                 roomService.joinRoomForSession(
                   session,
                   message.payload.roomCode,
                   message.payload.joinToken,
                   message.payload.displayName,
                   message.payload.memberToken,
+                  reportPreviousRoom,
                 ),
             );
             let previousRoomIndexCleaned = false;
@@ -1086,12 +1105,14 @@ export function createMessageHandler(options: {
               },
             });
             options.onRoomEntered?.(session);
+            const joinedRecipient = captureRoomRecipient(session);
             const bootstrapState = await sendRoomStateToSession(
-              session,
+              joinedRecipient,
               memberToken,
               message.type,
             );
             if (
+              !joinedRecipient.isCurrent() ||
               session.roomCode !== joinedRoomCode ||
               session.memberId !== joinedMemberId
             ) {
@@ -1308,15 +1329,11 @@ export function createMessageHandler(options: {
           }
 
           await measureMessageHandling("sync:request", async () => {
-            const state = await roomService.getRoomStateForSession(
-              session,
+            await sendRoomStateToSession(
+              captureRoomRecipient(session),
               message.payload.memberToken,
               message.type,
             );
-            send(socket, {
-              type: "room:state",
-              payload: withPlaybackAge(state, now(), session),
-            });
           });
           return;
         }

@@ -1,4 +1,5 @@
 import type { PlaybackState, SharedVideo } from "@bili-syncplay/protocol";
+import type { MemberBinding, RedisMemberKeys } from "./redis-member-binding.js";
 import type { RoomListQuery } from "./admin/types.js";
 import type {
   AnnouncementSnapshot,
@@ -31,7 +32,7 @@ export type PersistedRoomPatch = {
 
 export type RoomUpdateResult =
   | { ok: true; room: PersistedRoom }
-  | { ok: false; reason: "not_found" | "version_conflict" };
+  | { ok: false; reason: "not_found" | "version_conflict" | "member_changed" };
 
 /**
  * What a guarded room delete found.
@@ -84,7 +85,18 @@ export type RoomStoreListQuery = Pick<
  * that changes underneath it declines — the guard is checked in that same read,
  * never check-then-act.
  */
-export type RoomUpdateGuard = number | { joinToken: string; version?: number };
+export type RoomUpdateGuard =
+  | number
+  | { joinToken: string; version?: number; member?: never }
+  | {
+      joinToken: string;
+      version: number;
+      member: {
+        binding: MemberBinding;
+        isCurrent: () => boolean;
+        redisKeys?: RedisMemberKeys;
+      };
+    };
 
 export type RoomUpdateOptions = {
   /**
@@ -333,6 +345,13 @@ export function createInMemoryRoomStore(
         version: currentRoom.version + 1,
         lastActiveAt: patch.lastActiveAt ?? now(),
       };
+      if (
+        typeof expected !== "number" &&
+        expected.member &&
+        !expected.member.isCurrent()
+      ) {
+        return { ok: false, reason: "member_changed" };
+      }
       rooms.set(code, nextRoom);
       return { ok: true, room: cloneRoom(nextRoom) };
     },
