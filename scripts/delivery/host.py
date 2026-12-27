@@ -13,7 +13,6 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from urllib.request import ProxyHandler, Request, build_opener
 
 # Installed beside two root-owned modules. -I ignores PYTHONPATH and user site.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -21,7 +20,6 @@ from release import (
     REPO,
     SHA,
     DeliveryError,
-    NoRedirect,
     Release,
     latest,
     numbers,
@@ -53,10 +51,11 @@ def parse(line):
     return operation, Release(tag, sha, [])
 
 
-def run(*args, timeout=20, cwd=None):
+def run(*args, timeout=20, cwd=None, program=None):
     return subprocess.run(
         args,
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL if program is None else None,
+        input=program,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         check=True,
@@ -105,26 +104,31 @@ class Host:
 
     def live(self):
         pid = self.pid()
-        # Keep the existing metrics credential inside the host. No argv, output,
-        # forwarded proxy, redirects, persistent copy or GitHub secret for it.
-        env = (Path("/proc", str(pid)) / "environ").read_bytes().split(b"\0")
-        token = next(
-            (x.split(b"=", 1)[1].decode() for x in env if x.startswith(b"METRICS_TOKEN=")), ""
+        proc = Path("/proc", str(pid))
+        uid = proc.stat().st_uid
+        require(uid != 0, "privileged service")
+        # Never load application code with deployment privileges. The probe
+        # uses the running server's config layer, user and working directory.
+        # Only the two metrics come back through the pipe.
+        samples = run(
+            "runuser",
+            "-u",
+            pwd.getpwuid(uid).pw_name,
+            "--",
+            "env",
+            "-i",
+            "PATH=/usr/bin:/bin",
+            "/usr/bin/node",
+            "--input-type=module",
+            "-",
+            str(proc),
+            str(self.port),
+            str(self.metrics),
+            program=Path(__file__).with_name("live.mjs").read_text(encoding="utf8"),
+            cwd="/",
         )
-        local = build_opener(ProxyHandler({}), NoRedirect())
-        for path, status in (("healthz", "healthy"), ("readyz", "ready")):
-            with local.open(f"http://127.0.0.1:{self.port}/{path}", timeout=4) as r:
-                body = json.load(r)
-                require(
-                    r.status == 200 and body["ok"] is True and body["data"]["status"] == status,
-                    "service unavailable",
-                )
-        headers = {"Authorization": "Bearer " + token} if token else {}
-        req = Request(f"http://127.0.0.1:{self.metrics}/metrics", headers=headers)
-        with local.open(req, timeout=4) as r:
-            text = r.read(4_000_001)
-        require(len(text) <= 4_000_000 and pid == self.pid(), "unstable service")
-        return read_metrics(text.decode(), pid)
+        require(pid == self.pid(), "unstable service")
+        return read_metrics(samples, pid)
 
     def ensure_unblocked(self):
         require(not self.block.exists(), "previous switch requires inspection")

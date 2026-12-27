@@ -49,7 +49,7 @@ trap 'rm -f -- "$tmp/sudoers" "$tmp/authorized_keys"; rmdir -- "$tmp"' EXIT
 printf '%s\n' 'bsp-trigger ALL=(root) NOPASSWD: /usr/local/libexec/bsp-delivery/host.py ""' > "$tmp/sudoers"
 visudo -c -f "$tmp/sudoers"
 printf 'restrict,command="/usr/bin/sudo -n /usr/local/libexec/bsp-delivery/host.py" %s %s\n' "$kind" "$key" > "$tmp/authorized_keys"
-install -o root -g root -m 0644 "$repo/rollout.py" "$repo/release.py" "$lib/"
+install -o root -g root -m 0644 "$repo/rollout.py" "$repo/release.py" "$repo/live.mjs" "$lib/"
 install -o root -g root -m 0755 "$repo/host.py" "$lib/"
 install -o root -g root -m 0600 "$1" /etc/bsp-delivery.json
 install -o root -g root -m 0440 "$tmp/sudoers" "$sudoers"
