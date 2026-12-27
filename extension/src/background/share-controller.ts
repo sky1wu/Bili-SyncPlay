@@ -55,7 +55,10 @@ export interface ShareController {
     reason: string,
   ): void;
   expirePendingLocalShareIfNeeded(): void;
-  requestManualShare(readVideo: ReadVideo): Promise<ShareVideoResult>;
+  requestManualShare(
+    readVideo: ReadVideo,
+    validate: (video: SharedVideo) => string | null,
+  ): Promise<ShareVideoResult>;
   onRoomEstablished(serverProtocolVersion?: number): void;
   handleShareReply(message: ShareReply): boolean;
   confirmShareSnapshot(): void;
@@ -186,7 +189,10 @@ export function createShareController(args: {
   };
   let manual: ManualShare | null = null;
 
-  function requestManualShare(readVideo: ReadVideo): Promise<ShareVideoResult> {
+  function requestManualShare(
+    readVideo: ReadVideo,
+    validate: (video: SharedVideo) => string | null,
+  ): Promise<ShareVideoResult> {
     replacePendingShare();
     connection.lastError = null;
     return new Promise((resolve) => {
@@ -206,6 +212,11 @@ export function createShareController(args: {
           if (manual !== attempt) return;
           if (!response.ok || !response.payload) {
             failShare(response.error ?? t("popupErrorCannotReadCurrentVideo"));
+            return;
+          }
+          const error = validate(response.payload.video);
+          if (error) {
+            failShare(error);
             return;
           }
           manual.tabId = response.tabId;

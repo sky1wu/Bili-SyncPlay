@@ -10,6 +10,7 @@ import type {
 import { t } from "../shared/i18n";
 import { areSharedVideoUrlsEqual } from "../shared/url";
 import type { ShareController } from "./share-controller";
+import { getRoomSessionView } from "./runtime-state";
 import { isSocketWritable } from "./socket-manager";
 import type {
   PlaybackState,
@@ -43,6 +44,7 @@ export function createMessageController(args: {
     displayName: string | null;
     roomState: RoomState | null;
     awaitingFreshRoomState: boolean;
+    pendingJoinRequestSent: boolean;
   };
   settingsState: {
     pageShareButtonEnabled: boolean;
@@ -109,6 +111,9 @@ export function createMessageController(args: {
   notifyPageShareButtonSettings: () => Promise<void>;
   notifyAll: () => void;
 }): MessageController {
+  const session = () =>
+    getRoomSessionView(args.connectionState, args.roomSessionState);
+
   async function updatePageShareButtonEnabled(enabled: boolean): Promise<void> {
     args.settingsState.pageShareButtonEnabled = enabled;
     await args.persistProfileState();
@@ -176,11 +181,43 @@ export function createMessageController(args: {
       }
       case "popup:share-current-video":
       case "content:share-current-video": {
+        // Guard both sides of the tab read. An unavailable room snapshot
+        // cannot authorize replacing the video, and a failed new request
+        // should leave any previously confirmed queued share intact.
+        const { confirmation } = message;
+        const { socket } = args.connectionState;
+        const validate = (video?: SharedVideo): string | null => {
+          const { roomCode, roomState } = session();
+          if (roomCode && !roomState) return t("shareRoomNotReady");
+          if (
+            !confirmation ||
+            confirmation.roomCode !== roomCode ||
+            confirmation.previousUrl !==
+              (roomState?.sharedVideo?.url ?? null) ||
+            (roomCode && args.connectionState.socket !== socket) ||
+            (video &&
+              !areSharedVideoUrlsEqual(confirmation.videoUrl, video.url))
+          ) {
+            return t("shareContextChanged");
+          }
+          return null;
+        };
+        const error = validate();
+        if (error) {
+          sendResponse({
+            ok: false,
+            error,
+          } satisfies ShareCurrentVideoResponse);
+          return;
+        }
         const readVideo =
           message.type === "popup:share-current-video"
             ? () => args.shareController.getActiveVideoPayload()
             : () => args.shareController.getVideoPayloadFromTab(sender.tab);
-        const result = await args.shareController.requestManualShare(readVideo);
+        const result = await args.shareController.requestManualShare(
+          readVideo,
+          validate,
+        );
         sendResponse(result satisfies ShareCurrentVideoResponse);
         if (result.ok) await args.persistState();
         return;
@@ -202,12 +239,14 @@ export function createMessageController(args: {
         sendResponse(args.popupStateController.popupState());
         return;
       case "content:get-share-context": {
-        const sharedVideo =
-          args.roomSessionState.roomState?.sharedVideo ?? null;
+        const { roomCode, roomState } = session();
+        const sharedVideo = roomState?.sharedVideo ?? null;
+        const unavailable = Boolean(roomCode && !roomState);
         sendResponse({
-          ok: true,
-          roomCode: args.roomSessionState.roomCode,
-          memberCount: args.roomSessionState.roomState?.members.length ?? null,
+          ok: !unavailable,
+          ...(unavailable ? { error: t("shareRoomNotReady") } : {}),
+          roomCode,
+          memberCount: roomState?.members.length ?? null,
           sharedVideo: sharedVideo
             ? {
                 videoId: sharedVideo.videoId,
@@ -556,7 +595,7 @@ export function createMessageController(args: {
           args.roomSessionState.displayName = message.payload.displayName;
           await args.persistProfileState();
           if (
-            args.connectionState.connected &&
+            session().connected &&
             args.roomSessionState.roomCode &&
             args.roomSessionState.memberToken
           ) {
@@ -576,7 +615,8 @@ export function createMessageController(args: {
         return;
       case "content:playback-update":
         if (
-          args.connectionState.connected &&
+          session().connected &&
+          !args.roomSessionState.awaitingFreshRoomState &&
           args.roomSessionState.memberToken &&
           args.tabController.isActiveSharedTab(
             sender.tab?.id,
@@ -598,7 +638,8 @@ export function createMessageController(args: {
         }
         sendResponse({ ok: true });
         return;
-      case "content:get-room-state":
+      case "content:get-room-state": {
+        const { roomCode, memberId, roomState } = session();
         if (args.roomSessionState.roomCode && !args.connectionState.connected) {
           void args.socketController.connect();
         }
@@ -606,22 +647,17 @@ export function createMessageController(args: {
         // scheduler for a fresh read. A missed push is invisible here (#229).
         args.requestRoomRefresh();
         sendResponse(
-          args.roomSessionState.roomState
+          roomState
             ? {
                 ok: true,
-                roomState: args.clockController.compensateRoomState(
-                  args.roomSessionState.roomState,
-                ),
-                memberId: args.roomSessionState.memberId,
-                roomCode: args.roomSessionState.roomCode,
+                roomState: args.clockController.compensateRoomState(roomState),
+                memberId,
+                roomCode,
               }
-            : {
-                ok: false,
-                memberId: args.roomSessionState.memberId,
-                roomCode: args.roomSessionState.roomCode,
-              },
+            : { ok: false, memberId, roomCode },
         );
         return;
+      }
       case "content:debug-log":
         args.diagnosticsController.log(
           "content",

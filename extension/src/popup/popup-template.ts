@@ -23,12 +23,13 @@ export function renderPopupTemplate(): string {
       <section class="popup-section">
         <div class="section-heading">${escapeHtml(t("sectionRoom"))}</div>
 
-        <div class="room-panel room-panel-joined" id="room-panel-joined">
+        <div class="room-panel" id="room-panel-session">
           <div class="room-joined-header">
-            <div class="room-code-block">
+            <div class="room-code-block" id="room-panel-joined">
               <div class="field-label">${escapeHtml(t("metricCurrentRoomCode"))}</div>
               <div class="room-code-value" id="room-status">-</div>
             </div>
+            <div class="room-code-block" id="room-panel-rejoining" role="status" hidden></div>
             <div class="room-actions">
               <button class="secondary compact-button copy-button" id="copy-room" type="button">
                 <span class="button-icon-wrap" aria-hidden="true">

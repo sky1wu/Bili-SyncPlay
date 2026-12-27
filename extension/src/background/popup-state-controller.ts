@@ -19,16 +19,10 @@ export function createPopupStateController(args: {
   getRetryInMs: () => number | null;
   getAnnouncement: () => AnnouncementView | null;
   notifyContentScripts: (message: BackgroundToContentMessage) => Promise<void>;
-  getSyncStatus: () => {
-    roomCode: string | null;
-    connected: boolean;
-    memberId: string | null;
-    rttMs: number | null;
-  };
 }): PopupStateController {
   const popupPorts = new Set<chrome.runtime.Port>();
 
-  function popupState(): BackgroundToPopupMessage {
+  function popupState() {
     return createPopupStateSnapshot({
       state: args.createState(),
       retryInMs: args.getRetryInMs(),
@@ -36,8 +30,7 @@ export function createPopupStateController(args: {
     });
   }
 
-  function broadcastPopupState(): void {
-    const snapshot = popupState();
+  function broadcastPopupState(snapshot = popupState()): void {
     for (const port of popupPorts) {
       try {
         port.postMessage(snapshot);
@@ -48,10 +41,12 @@ export function createPopupStateController(args: {
   }
 
   function notifyAll(): void {
-    broadcastPopupState();
+    const snapshot = popupState();
+    broadcastPopupState(snapshot);
+    const { roomCode, connected, memberId, rttMs } = snapshot.payload;
     void args.notifyContentScripts({
       type: "background:sync-status",
-      payload: args.getSyncStatus(),
+      payload: { roomCode, connected, memberId, rttMs },
     });
   }
 

@@ -586,11 +586,14 @@ function setupManualShare(t: test.TestContext, version = PROTOCOL_VERSION) {
   runtimeState.room.memberToken = "member-token-1";
   controller.onRoomEstablished(version);
   const start = (tabId = 123) =>
-    controller.requestManualShare(async () => ({
-      ok: true,
-      payload: PENDING_SHARE_VIDEO,
-      tabId,
-    }));
+    controller.requestManualShare(
+      async () => ({
+        ok: true,
+        payload: PENDING_SHARE_VIDEO,
+        tabId,
+      }),
+      () => null,
+    );
   function requestId(index: number) {
     const message = harness.sendToServerCalls[index];
     assert.equal(message.type, "video:share");
@@ -605,6 +608,20 @@ function setupManualShare(t: test.TestContext, version = PROTOCOL_VERSION) {
   }
   return { ...harness, start, timers, requestId, reply };
 }
+
+test("a manual share checks the confirmation again after the tab read before queueing", async (t) => {
+  const h = setupManualShare(t);
+  let ready = true;
+  const result = h.controller.requestManualShare(
+    async () => ({ ok: true, payload: PENDING_SHARE_VIDEO, tabId: 1 }),
+    () => (ready ? null : "rejoining"),
+  );
+  ready = false;
+  await Promise.resolve();
+  assert.equal(h.sendToServerCalls.length, 0);
+  assert.deepEqual(await result, { ok: false, error: "rejoining" });
+  assert.equal(h.runtimeState.room.pendingSharedVideo, null);
+});
 
 test("only the latest manual write can confirm, even for the same URL without playback", async (t) => {
   const h = setupManualShare(t);

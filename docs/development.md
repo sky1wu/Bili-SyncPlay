@@ -596,7 +596,7 @@ During build, that manifest version is generated automatically from the root `pa
 - if the user clicks `Sync current page video` before joining a room, the extension prompts to create a room first
 - if the room is already sharing a different video, the popup asks for confirmation before replacing it
 - the background service worker only forwards playback updates from the currently recognized shared tab
-- switching the server URL disconnects the current socket and reconnects using the new address if the extension still has an active room or pending room creation
+- changing the server URL cancels outstanding connection attempts. The extension can resume the same endpoint, including a `ws` to `wss` upgrade on a different port of the same host. Changing hosts, paths, query strings or only the port, or downgrading to `ws`, clears the previous room before saving the new address.
 - invalid persisted server URLs remain visible in extension state and block automatic reconnect until corrected
 - supported playback pages depend on Bilibili DOM and URL patterns, so festival pages and watch-later pages may need future compatibility updates if Bilibili changes them
 

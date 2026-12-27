@@ -28,6 +28,22 @@ export function validateServerUrl(
   }
 }
 
+// A server may expose separate plain and TLS ports for the same endpoint.
+// An unrelated destination must never receive the previous room's invite.
+export function canResumeRoomAt(current: string, next: string): boolean {
+  try {
+    const from = new URL(current);
+    const to = new URL(next);
+    if (from.protocol === "ws:" && to.protocol === "wss:") {
+      from.protocol = to.protocol;
+      from.port = to.port;
+    }
+    return from.href === to.href;
+  } catch {
+    return false;
+  }
+}
+
 export function resolveServerUrlOrDefault(
   input: string | undefined | null,
 ): string {

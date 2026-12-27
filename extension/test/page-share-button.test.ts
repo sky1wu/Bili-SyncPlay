@@ -89,6 +89,11 @@ test("page share action confirms room creation before sharing outside a room", a
   );
   assert.deepEqual(harness.sentMessages[1], {
     type: "content:share-current-video",
+    confirmation: {
+      roomCode: null,
+      previousUrl: null,
+      videoUrl: currentPayload.video.url,
+    },
   });
   assert.deepEqual(harness.toastMessages, ["已同步当前页视频"]);
 });

@@ -1,21 +1,21 @@
 import type { AnnouncementView } from "../shared/announcement";
-import type { BackgroundToPopupMessage } from "../shared/messages";
-import type { BackgroundRuntimeState } from "./runtime-state";
+import type { BackgroundPopupStateMessage } from "../shared/messages";
+import {
+  getRoomSessionView,
+  type BackgroundRuntimeState,
+} from "./runtime-state";
 
 export function createPopupStateSnapshot(args: {
   state: BackgroundRuntimeState;
   retryInMs: number | null;
   announcement: AnnouncementView | null;
-}): BackgroundToPopupMessage {
+}): BackgroundPopupStateMessage {
   return {
     type: "background:state",
     payload: {
-      connected: args.state.connection.connected,
-      roomCode: args.state.room.roomCode,
+      ...getRoomSessionView(args.state.connection, args.state.room),
       joinToken: args.state.room.joinToken,
-      memberId: args.state.room.memberId,
       displayName: args.state.room.displayName,
-      roomState: args.state.room.roomState,
       serverUrl: args.state.connection.serverUrl,
       error: args.state.connection.lastError,
       pendingCreateRoom: args.state.room.pendingCreateRoom,

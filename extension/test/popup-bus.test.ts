@@ -40,3 +40,18 @@ test("popup snapshot includes connection, room, retry, clock, and logs state", (
     { at: 1, scope: "background", message: "hello" },
   ]);
 });
+
+test("an explicit join keeps transport status separate from pending membership", () => {
+  const state = createBackgroundRuntimeState();
+  state.connection.connected = true;
+  state.room.pendingJoinRoomCode = "ROOM01";
+  state.room.pendingJoinRequestSent = true;
+  const { payload } = createPopupStateSnapshot({
+    state,
+    retryInMs: null,
+    announcement: null,
+  });
+  assert.equal(payload.connected, true);
+  assert.equal(payload.roomCode, null);
+  assert.equal(payload.pendingJoinRoomCode, "ROOM01");
+});

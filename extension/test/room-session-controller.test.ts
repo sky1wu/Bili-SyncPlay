@@ -11,6 +11,7 @@ import { installMonotonicTimers, installFakeSelfTimers } from "./clock-stubs";
 import { createShareController } from "../src/background/share-controller";
 import { createRoomRefreshController } from "../src/background/room-refresh-controller";
 import { createRoomSessionController } from "../src/background/room-session-controller";
+import { createServerUrlController } from "../src/background/server-url-controller";
 import { getActivePendingLocalShareUrl } from "../src/background/room-state";
 import { setLocaleForTests } from "../src/shared/i18n";
 
@@ -47,6 +48,7 @@ function createControllerHarness(options?: {
   let disconnectCalls = 0;
   let notifyAllCalls = 0;
   let resetReconnectCalls = 0;
+  let retryConnectionCalls = 0;
 
   const roomRefresh = createRoomRefreshController({
     connectionState: runtimeState.connection,
@@ -93,6 +95,10 @@ function createControllerHarness(options?: {
     canReuseSocketForJoin: options?.canReuseSocketForJoin ?? (() => true),
     disconnectSocket: () => {
       disconnectCalls += 1;
+      runtimeState.connection.connected = false;
+    },
+    retryConnection: () => {
+      retryConnectionCalls += 1;
       runtimeState.connection.connected = false;
     },
     resetReconnectState: () => {
@@ -175,6 +181,9 @@ function createControllerHarness(options?: {
     },
     get notifyAllCalls() {
       return notifyAllCalls;
+    },
+    get retryConnectionCalls() {
+      return retryConnectionCalls;
     },
     get resetReconnectCalls() {
       return resetReconnectCalls;
@@ -345,32 +354,271 @@ test("a timed out preflight cannot resume into a later join to the same room", a
   assert.equal(h.runtimeState.connection.lastError, null);
 });
 
-test("a stored rejoin keeps its membership across generic errors and socket loss", async () => {
+function rejoinStoredRoom() {
   const h = createControllerHarness();
-  const { room } = h.runtimeState;
+  const { room, connection } = h.runtimeState;
+  connection.connected = true;
   room.roomCode = "ROOM01";
   room.joinToken = "join";
   room.memberToken = "member";
   room.memberId = "id";
+  room.roomState = {
+    roomCode: room.roomCode,
+    sharedVideo: null,
+    playback: null,
+    members: [{ id: "id", name: "Bob" }],
+  };
   h.controller.sendJoinRequest(room.roomCode, room.joinToken);
-  for (const code of ["rate_limited", "internal_error", "room_full"] as const) {
+  return h;
+}
+
+const rejoined = {
+  type: "room:joined",
+  payload: { roomCode: "ROOM01", memberId: "id", memberToken: "renewed" },
+} satisfies ServerMessage;
+
+for (const code of ["room_full", "internal_error", "rate_limited"] as const) {
+  test(`automatic rejoin retries ${code} with its identity until room:joined`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const h = rejoinStoredRoom();
+    const { room, connection } = h.runtimeState;
+    await h.controller.handleServerMessage({
+      type: "room:member-joined",
+      payload: { roomCode: "ROOM01", member: { id: "stale", name: "Old" } },
+    });
     await h.controller.handleServerMessage({
       type: "error",
       payload: { code, message: "retry" },
     });
-  }
-  h.controller.onSocketClosed();
-  assert.equal(room.memberToken, "member");
-  assert.equal(room.memberId, "id");
-  assert.equal(room.joinToken, "join");
-  assert.equal(room.roomCode, "ROOM01");
-  h.controller.sendJoinRequest(room.roomCode, room.joinToken);
-  await h.controller.handleServerMessage({
-    type: "room:joined",
-    payload: { roomCode: "ROOM01", memberId: "id", memberToken: "renewed" },
+    assert.equal(h.retryConnectionCalls, 1);
+    assert.equal(connection.connected, false);
+    assert.ok(connection.lastError);
+    assert.equal(room.pendingJoinRequestSent, false);
+    assert.equal(room.memberToken, "member");
+    assert.equal(room.memberId, "id");
+    assert.equal(room.joinToken, "join");
+    assert.equal(room.roomCode, "ROOM01");
+    assert.equal(h.resetReconnectCalls, 0);
+    await h.controller.handleServerMessage(rejoined);
+    assert.equal(room.memberToken, "member", "late acceptance ignored");
+    t.mock.timers.tick(3000);
+    assert.equal(h.retryConnectionCalls, 1);
+
+    connection.connected = true;
+    h.controller.sendJoinRequest(room.roomCode, room.joinToken);
+    assert.deepEqual(h.sendToServerCalls[1], h.sendToServerCalls[0]);
+    await h.controller.handleServerMessage(rejoined);
+    assert.equal(room.memberToken, "renewed");
+    assert.equal(h.resetReconnectCalls, 1);
+    assert.equal(connection.lastError, null);
+    await h.controller.handleServerMessage({
+      type: "room:state",
+      payload: {
+        roomCode: "ROOM01",
+        sharedVideo: null,
+        playback: null,
+        members: [],
+      },
+    });
+    assert.deepEqual(room.roomState?.members, []);
+    await h.controller.handleServerMessage({
+      type: "error",
+      payload: { code, message: "ordinary operation" },
+    });
+    t.mock.timers.tick(10_000);
+    assert.equal(h.retryConnectionCalls, 1);
+    assert.ok(connection.lastError);
+    assert.equal(room.memberToken, "renewed");
+    assert.equal(connection.connected, true);
   });
-  assert.equal(room.memberToken, "renewed");
+}
+
+test("leaving after room_full clears the rejection and cancels backoff", async () => {
+  const h = rejoinStoredRoom();
+  await h.controller.handleServerMessage({
+    type: "error",
+    payload: { code: "room_full", message: "full" },
+  });
+  assert.ok(h.runtimeState.connection.lastError);
+  await h.controller.requestLeaveRoom();
   assert.equal(h.runtimeState.connection.lastError, null);
+  assert.equal(h.runtimeState.room.roomCode, null);
+  assert.equal(h.resetReconnectCalls, 1);
+  assert.equal(h.sendToServerCalls.length, 1);
+});
+
+test("changing to another endpoint clears a pending rejoin before saving the new server", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const target of [
+    "wss://other.invalid/room",
+    "ws://origin.invalid/room",
+    "wss://origin.invalid/other",
+    "wss://origin.invalid:9443/room",
+  ]) {
+    const h = rejoinStoredRoom();
+    const { connection, room, share } = h.runtimeState;
+    connection.serverUrl = "wss://origin.invalid/room";
+    let saved = false;
+    const urls = createServerUrlController({
+      connectionState: connection,
+      roomSessionState: room,
+      shareState: share,
+      persistProfileState: async () => {
+        assert.equal(h.persistReasons.length, 1);
+        assert.equal(room.joinToken, null);
+        assert.equal(room.memberToken, null);
+        saved = true;
+      },
+      notifyAll: () => {},
+      connect: async () =>
+        assert.fail("a new endpoint must not inherit the old room"),
+      clearCurrentRoomContext: h.controller.clearCurrentRoomContext,
+      onSocketClosed: h.controller.onSocketClosed,
+      resetReconnectState: () => {},
+      stopClockSyncTimer: () => {},
+      clearPendingLocalShare: () => {},
+      log: () => {},
+      logInvalidServerUrl: () => {},
+    });
+    await urls.updateServerUrl(target);
+    await h.controller.handleServerMessage(rejoined);
+    t.mock.timers.tick(10_000);
+    assert.ok(saved);
+    assert.equal(connection.serverUrl, target);
+    assert.equal(room.roomCode, null);
+    assert.equal(h.retryConnectionCalls, 0);
+  }
+});
+
+test("only an untagged response to the active rejoin can decide membership", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const h = rejoinStoredRoom();
+  const { room } = h.runtimeState;
+  const old = room.roomState;
+  await h.controller.handleServerMessage({
+    type: "error",
+    payload: { code: "internal_error", message: "share", shareRequestId: 1 },
+  });
+  await h.controller.handleServerMessage({
+    type: "room:state",
+    payload: {
+      roomCode: "ROOM01",
+      sharedVideo: null,
+      playback: null,
+      members: [],
+    },
+  });
+  assert.equal(room.roomState, old);
+  assert.equal(h.notifyContentMessages.length, 0);
+  assert.equal(h.retryConnectionCalls, 0);
+  assert.equal(h.runtimeState.connection.lastError, null);
+  await h.controller.handleServerMessage(rejoined);
+  t.mock.timers.tick(10_000);
+  assert.equal(h.retryConnectionCalls, 0);
+  assert.equal(room.memberToken, "renewed");
+});
+
+test("a silent rejoin retries once, while socket loss and room actions cancel its deadline", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const action of [
+    "timeout",
+    "drop",
+    "leave",
+    "create",
+    "join",
+  ] as const) {
+    const h = rejoinStoredRoom();
+    const { room } = h.runtimeState;
+    if (action === "drop") h.controller.onSocketClosed();
+    if (action === "leave") await h.controller.requestLeaveRoom();
+    if (action === "create") await h.controller.requestCreateRoom();
+    if (action === "join") {
+      const joined = h.controller.requestJoinRoom("ROOM02", "new");
+      await nextTurn();
+      await h.controller.handleServerMessage(rejoined);
+      assert.equal(room.pendingJoinRoomCode, "ROOM02");
+      await h.controller.handleServerMessage({
+        type: "room:joined",
+        payload: { ...rejoined.payload, roomCode: "ROOM02" },
+      });
+      await joined;
+    }
+    t.mock.timers.tick(10_000);
+    assert.equal(h.retryConnectionCalls, action === "timeout" ? 1 : 0, action);
+    assert.equal(room.pendingJoinRequestSent, false);
+    if (action === "leave") assert.equal(h.sendToServerCalls.length, 1);
+    if (action === "drop" || action === "timeout") {
+      assert.equal(room.memberToken, "member");
+    } else {
+      assert.equal(h.disconnectCalls, 1, action);
+      assert.equal(room.roomCode, action === "join" ? "ROOM02" : null);
+    }
+  }
+});
+
+for (const code of [
+  "room_not_found",
+  "join_token_invalid",
+  "unsupported_protocol_version",
+] as const) {
+  test(`automatic rejoin stops on ${code} and forgets invalid credentials`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const h = rejoinStoredRoom();
+    await h.controller.handleServerMessage({
+      type: "error",
+      payload: { code, message: "invalid" },
+    });
+    t.mock.timers.tick(10_000);
+    assert.equal(h.retryConnectionCalls, 0);
+    const { room } = h.runtimeState;
+    assert.equal(room.roomCode, null);
+    assert.equal(room.joinToken, null);
+    assert.equal(room.memberToken, null);
+    assert.equal(room.roomState, null);
+    assert.ok(h.runtimeState.connection.lastError);
+  });
+}
+
+test("an old room delivery cannot resume when the socket closes or is replaced during storage", async () => {
+  for (const phase of ["close", "replace", "after-open"] as const) {
+    for (const kind of ["state", "member"] as const) {
+      const h = createControllerHarness({
+        onEnsureSharedVideoOpen: () => {
+          if (phase === "after-open")
+            h.runtimeState.connection.socketGeneration++;
+        },
+      });
+      const payload = {
+        roomCode: "ROOM01",
+        playback: null,
+        sharedVideo: null,
+        members: [],
+      };
+      h.runtimeState.room.roomState = payload;
+      h.runtimeState.room.roomCode = payload.roomCode;
+      const delivery = h.controller.handleServerMessage(
+        kind === "state"
+          ? { type: "room:state", payload }
+          : {
+              type: "room:member-joined",
+              payload: {
+                roomCode: payload.roomCode,
+                member: { id: "alice", name: "Alice" },
+              },
+            },
+      );
+      if (phase === "close") h.controller.onSocketClosed();
+      else if (phase === "replace" || kind === "member")
+        h.runtimeState.connection.socketGeneration++;
+      await delivery;
+      assert.equal(h.notifyContentMessages.length, 0, kind);
+      assert.equal(
+        h.ensureSharedVideoOpenCalls.length,
+        phase === "after-open" && kind === "state" ? 1 : 0,
+        kind,
+      );
+    }
+  }
 });
 
 test("room session controller sends create request with protocolVersion", async () => {
@@ -614,7 +862,7 @@ test("room session controller replays member deltas received before bootstrap st
   assert.equal(harness.notifyContentMessages.length, 1);
 });
 
-test("room session controller releases queued reconnect deltas when bootstrap state times out", async () => {
+test("bootstrap timeout merges membership without sending cached playback or video", async () => {
   const harness = createControllerHarness({ bootstrapRoomStateTimeoutMs: 1 });
   harness.runtimeState.room.roomCode = "ROOM04";
   harness.runtimeState.room.roomState = {
@@ -629,6 +877,7 @@ test("room session controller releases queued reconnect deltas when bootstrap st
     members: [{ id: "member-1", name: "Alice" }],
   };
 
+  harness.runtimeState.room.pendingJoinRequestSent = true;
   await harness.controller.handleServerMessage({
     type: "room:joined",
     payload: {
@@ -656,7 +905,7 @@ test("room session controller releases queued reconnect deltas when bootstrap st
     "https://www.bilibili.com/video/BV1old",
   );
   assert.equal(harness.persistReasons.length, 2);
-  assert.equal(harness.notifyContentMessages.length, 1);
+  assert.equal(harness.notifyContentMessages.length, 0);
 
   await harness.controller.handleServerMessage({
     type: "room:member-left",
@@ -670,7 +919,8 @@ test("room session controller releases queued reconnect deltas when bootstrap st
     { id: "member-1", name: "Alice" },
   ]);
   assert.equal(harness.persistReasons.length, 3);
-  assert.equal(harness.notifyContentMessages.length, 2);
+  assert.equal(harness.notifyContentMessages.length, 0);
+  assert.equal(harness.compensateCalls.length, 0);
 });
 
 test("room session controller does not let timeout replay overwrite a late bootstrap state", async () => {
@@ -704,6 +954,7 @@ test("room session controller does not let timeout replay overwrite a late boots
     members: [{ id: "member-1", name: "Alice" }],
   };
 
+  harness.runtimeState.room.pendingJoinRequestSent = true;
   await harness.controller.handleServerMessage({
     type: "room:joined",
     payload: {
@@ -778,6 +1029,7 @@ test("room session controller queues reconnect deltas until fresh bootstrap stat
     members: [{ id: "member-1", name: "Alice" }],
   };
 
+  harness.runtimeState.room.pendingJoinRequestSent = true;
   await harness.controller.handleServerMessage({
     type: "room:joined",
     payload: {
@@ -933,6 +1185,7 @@ test("room session controller syncs display name after room join completes", asy
   harness.runtimeState.room.pendingJoinRoomCode = "ROOM05";
   harness.runtimeState.room.pendingJoinToken = "join-token-5";
 
+  harness.runtimeState.room.pendingJoinRequestSent = true;
   await harness.controller.handleServerMessage({
     type: "room:joined",
     payload: {
@@ -1788,11 +2041,14 @@ test("an acknowledged queued share releases a suppressed newer snapshot after th
   const h = deltaHarness({ realShares: true });
   h.runtimeState.room.awaitingFreshRoomState = true;
   h.controller.sendJoinRequest("ABC123", "join");
-  const pending = h.sharing.requestManualShare(async () => ({
-    ok: true,
-    tabId: 1,
-    payload: { video: localVideo, playback: null },
-  }));
+  const pending = h.sharing.requestManualShare(
+    async () => ({
+      ok: true,
+      tabId: 1,
+      payload: { video: localVideo, playback: null },
+    }),
+    () => null,
+  );
   await nextTurn();
   await h.controller.handleServerMessage({
     type: "room:joined",
@@ -1844,11 +2100,14 @@ test("a superseding share retains suppressed work until settled and never forwar
     const h = deltaHarness({ realShares: true });
     h.sharing.onRoomEstablished(8);
     const start = () =>
-      h.sharing.requestManualShare(async () => ({
-        ok: true,
-        tabId: 1,
-        payload: { video: localVideo, playback: null },
-      }));
+      h.sharing.requestManualShare(
+        async () => ({
+          ok: true,
+          tabId: 1,
+          payload: { video: localVideo, playback: null },
+        }),
+        () => null,
+      );
     const first = start();
     await nextTurn();
     await h.controller.handleServerMessage(peerState);

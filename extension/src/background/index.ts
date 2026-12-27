@@ -137,6 +137,7 @@ const roomSessionController = createRoomSessionController({
   sendToServer,
   connect: () => socketController.connect(),
   disconnectSocket,
+  retryConnection: () => socketController.retryConnection(),
   canReuseSocketForJoin: () =>
     outgoingMessageController.canReuseSocketForJoin(),
   resetReconnectState: () => socketController.resetReconnectState(),
@@ -224,6 +225,8 @@ const serverUrlController = createServerUrlController({
   shareState,
   persistProfileState,
   notifyAll,
+  onSocketClosed: roomSessionController.onSocketClosed,
+  clearCurrentRoomContext: roomSessionController.clearCurrentRoomContext,
   connect: () => socketController.connect(),
   resetReconnectState: () => socketController.resetReconnectState(),
   stopClockSyncTimer: () => clockController.stopClockSyncTimer(),
@@ -237,12 +240,6 @@ const popupStateController = createPopupStateController({
   getRetryInMs: () => socketController.getRetryInMs(),
   getAnnouncement: () => announcementController.getVisible(),
   notifyContentScripts,
-  getSyncStatus: () => ({
-    roomCode: roomSessionState.roomCode,
-    connected: connectionState.connected,
-    memberId: roomSessionState.memberId,
-    rttMs: clockState.rttMs,
-  }),
 });
 const messageController = createMessageController({
   requestRoomRefresh: roomRefresh.requestRead,

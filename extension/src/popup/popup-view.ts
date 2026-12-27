@@ -7,7 +7,9 @@ export interface PopupRefs {
   roomStatus: HTMLElement;
   membersStatus: HTMLElement;
   message: HTMLElement;
+  roomPanelSession: HTMLElement;
   roomPanelJoined: HTMLElement;
+  roomPanelRejoining: HTMLElement;
   roomPanelIdle: HTMLElement;
   roomCodeInput: HTMLInputElement;
   copyRoomButton: HTMLButtonElement;
@@ -43,7 +45,9 @@ export function collectPopupRefs(): PopupRefs {
     roomStatus: getById("room-status"),
     membersStatus: getById("members-status"),
     message: getById("status-message"),
+    roomPanelSession: getById("room-panel-session"),
     roomPanelJoined: getById("room-panel-joined"),
+    roomPanelRejoining: getById("room-panel-rejoining"),
     roomPanelIdle: getById("room-panel-idle"),
     roomCodeInput: getById("room-code") as HTMLInputElement,
     copyRoomButton: getById("copy-room") as HTMLButtonElement,
