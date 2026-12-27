@@ -17,12 +17,12 @@ import { digest } from "./artifacts.js";
 export function checkContract() {
   assert.equal(
     digest(Buffer.from(JSON.stringify(catalog))),
-    "911c9f2c024a9e926b00090da7c4212092bf2ddfbc6bba8d5054eb20177919c5",
+    "c5a4ac7aa2df12daf6c6ad98cf6b8704ccfeb71f60eb62b403642a876d647889",
     "Review the browser operation contract",
   );
   const ids = domains.flatMap((domain) => suites[domain].map((s) => s.id));
   assert.equal(ids.length, new Set(ids).size);
-  assert.equal(ids.length, 53);
+  assert.equal(ids.length, 55);
   for (const id of [
     "journey",
     "late-join",
@@ -30,6 +30,8 @@ export function checkContract() {
     "resync",
     "reaper",
     "memory-restart",
+    "weak-periodic",
+    "rejoin-full",
   ])
     assert.ok(ids.includes(id), "Missing mandatory scenario: " + id);
 }

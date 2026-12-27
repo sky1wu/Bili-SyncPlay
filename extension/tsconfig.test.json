@@ -1,7 +1,14 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
     "types": ["chrome", "node"]
   },
-  "include": ["src/chrome.d.ts", "src/**/*.ts", "test/**/*.ts"]
+  "include": [
+    "src/chrome.d.ts",
+    "src/**/*.ts",
+    "test/**/*.ts",
+    "../bench/lib/playback-browser.mjs"
+  ]
 }

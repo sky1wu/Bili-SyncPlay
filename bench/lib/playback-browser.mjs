@@ -4,6 +4,9 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { chromium } from "playwright-core";
 
+/** @import { PopupToBackgroundMessage } from "../../extension/src/shared/messages" */
+/** @typedef {Extract<PopupToBackgroundMessage, { type: "popup:share-current-video" }>} ShareRequest */
+
 const videoUrl = "https://www.bilibili.com/video/BV1xx411c7mD/";
 const fixture = `<!doctype html><title>Local Sync Test</title>
 <div class="bpx-player-container">
@@ -217,13 +220,15 @@ export async function connectPair(a, b) {
   const videoUrl = active?.payload?.video?.url;
   if (!active?.ok || !videoUrl)
     throw Error(active?.error ?? "Cannot read the owner's active video");
-  /** @satisfies {import("../../extension/src/shared/messages").ShareConfirmation} */
-  const confirmation = {
-    roomCode,
-    previousUrl: roomState.sharedVideo?.url ?? null,
-    videoUrl,
+  /** @satisfies {Omit<ShareRequest, "type">} */
+  const payload = {
+    confirmation: {
+      roomCode,
+      previousUrl: roomState.sharedVideo?.url ?? null,
+      videoUrl,
+    },
   };
-  const share = await a.send("share-current-video", { confirmation });
+  const share = await a.send("share-current-video", payload);
   if (!share.ok) throw Error(share.error);
   await waitUntil(
     b.state,

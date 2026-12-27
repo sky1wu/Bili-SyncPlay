@@ -49,14 +49,15 @@ export async function link(run: Run, backend: string, origin: string) {
     attempts: 0,
     connections: 0,
     packets,
-    delay(name?: string | number) {
+    delay(policy?: string | number | ((at: number) => number)) {
       since = performance.now();
-      schedule =
-        typeof name === "number"
-          ? (at, _elapsed, affected) => at + (affected ? name : 0)
-          : name
-            ? createSchedule(name)
-            : undefined;
+      if (typeof policy === "string") schedule = createSchedule(policy);
+      else if (policy === undefined) schedule = undefined;
+      else
+        schedule = (at, _elapsed, affected) => {
+          if (!affected) return at;
+          return at + (typeof policy === "number" ? policy : policy(at));
+        };
     },
     holdUplink() {
       uplink = [];

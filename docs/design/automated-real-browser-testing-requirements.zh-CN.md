@@ -19,9 +19,9 @@
 - `npm run test:e2e:browser:smoke` 运行建房至离房、1.5 倍速中途加入两个真实双端场景。已移除只打印计划的 `test:e2e:smoke:plan`。
 - [`npm run bench:weak-network`](../development.zh-CN.md#双端弱网测试) 已在两个独立 Chromium 中加载真实扩展，使用本地视频页和服务端测试正常播放、延迟突增、积压、持续延迟、抖动及正常网络下的播放控制。它直接发送 `popup:*` 消息，放宽自动播放策略，记录偏差和恢复时间，未按偏差或恢复超时判失败。
 - `npm run bench:browser-spike` 执行隔离的 Chromium 可行性验证，见[实测范围](./automated-real-browser-testing-design.zh-CN.md#m0-验证结果)。
-- `npm run test:e2e:infra` 校验基础设施与 `room.create` 的实际执行证据。312 个操作键是目录总数。M2 两个场景合计核验 11 个不同的操作键。
+- `npm run test:e2e:infra` 校验基础设施与 `room.create` 的实际执行证据。316 个操作键是目录总数。M2 两个场景合计核验 11 个不同的操作键。
 - `npm run test:e2e:browser:pages` 运行弹窗、九类页面与导航场景。105 个键与 M2 有交集，跨套件汇总时须按操作键去重。
-- `npm run test:e2e:browser:resilience` 运行双向控制、弱网、并发、重连和双节点故障场景。58 个键中有 4 个与 M2 重叠。前三套合计 165 个不同操作键。
+- `npm run test:e2e:browser:resilience` 运行双向控制、弱网、并发、重连和双节点故障场景。62 个键中有 4 个与 M2 重叠。前三套合计 169 个不同操作键。
 - `npm run test:e2e:browser:admin` 验证另外 147 个管理端与公告操作键。
 - `npm run test:e2e:browser` 统一运行四套场景并按本次执行组核验完整目录。
 - GitHub Actions 的 `verify` 构建 Chrome/Edge 与 Firefox 目标。`browser-e2e` 是 `main` 的必需检查，先运行两条冒烟流程，再运行页面、故障恢复和管理端场景。`browser-spike` 单独验证可行性。
@@ -116,13 +116,13 @@ popup → background → WebSocket server → background → content script → 
 
 `REQ-F001`～`REQ-F006` 是测试编排约束，`REQ-F050`～`REQ-F054` 是浏览器/环境矩阵约束；它们仍须逐条追踪，但不属于用户操作优先级表。
 
-本版目录展开为 **312 个操作键**，其中 P0 为 94 项，P1 为 218 项。下表是按需求分组的核对数。操作键与测试用例并非一一对应，实际覆盖率按第 9 节的执行证据计算。
+本版目录展开为 **316 个操作键**，其中 P0 为 94 项，P1 为 222 项。下表是按需求分组的核对数。操作键与测试用例并非一一对应，实际覆盖率按第 9 节的执行证据计算。
 
 | 需求分组             |  P0 |  P1 | 合计 |
 | -------------------- | --: | --: | ---: |
 | Popup、建房和分享    |  18 |  13 |   31 |
-| 页面、播放和导航     |  70 |  43 |  113 |
-| 房间与连接生命周期   |   6 |  15 |   21 |
+| 页面、播放和导航     |  70 |  44 |  114 |
+| 房间与连接生命周期   |   6 |  18 |   24 |
 | 管理后台及联动客户端 |   0 | 147 |  147 |
 
 操作键使用小写点分名称并长期稳定。同一需求可以占多行，每行最右列的策略适用于该行的全部展开键。下表中的 `{a,b}` 表示必须展开成两个独立键；多组花括号取笛卡尔积。例如 `playback.user.{play,pause}` 展开为 `playback.user.play` 和 `playback.user.pause`。同一页面上会改变不同查询字段、排序字段、刷新策略或持久化设置的控件必须使用独立键，不能用一个 `filter`、`toggle` 或 `settings-popover` 键概括。运行证据必须携带完全展开后的单个键，花括号、通配符、前缀或仅有需求 ID 的证据一律不计覆盖。
@@ -157,7 +157,7 @@ popup → background → WebSocket server → background → content script → 
 | REQ-F027 | `navigation.identity.{history-back,history-forward,spa,rapid-switch,multi-p,festival,bangumi-ep,bangumi-ss,watchlater-list,watchlater-medialist,favorites-list,favorites-medialist,collection-list,collection-medialist}` | `local-visible`           |
 | REQ-F028 | `page-ui.{toast,share-button-drag,fullscreen-mount,fullscreen-exit-remount}`                                                                                                                                              | `local-visible`           |
 | REQ-F028 | `page-ui.settings-popover.{open,close,quick-disable}`                                                                                                                                                                     | `local-visible`           |
-| REQ-F029 | `playback.weak.{spike,backlog,sustained,jitter}`                                                                                                                                                                          | `peer-sync-strict`        |
+| REQ-F029 | `playback.weak.{spike,backlog,sustained,jitter,periodic}`                                                                                                                                                                 | `peer-sync-strict`        |
 | REQ-F029 | `playback.weak.{owner,member}.{pause,resume,seek,set-rate}`                                                                                                                                                               | `peer-sync-strict`        |
 | REQ-F029 | `playback.relay.{clock-step,connection-reset}`                                                                                                                                                                            | `peer-sync-strict`        |
 | REQ-F030 | `room.late-join.shared-video`                                                                                                                                                                                             | `peer-sync`               |
@@ -168,7 +168,9 @@ popup → background → WebSocket server → background → content script → 
 | REQ-F032 | `background.terminate.{recover-popup,recover-room}`                                                                                                                                                                       | `server-roundtrip`        |
 | REQ-F032 | `background.terminate.recover-message`                                                                                                                                                                                    | `peer-sync`               |
 | REQ-F033 | `recovery.{browser-offline-online,server-restart,tab-reload,shared-tab-close}`                                                                                                                                            | `peer-sync`               |
+| REQ-F033 | `recovery.rejoin-full`                                                                                                                                                                                                    | `peer-sync-strict`        |
 | REQ-F034 | `concurrency.{near-simultaneous-authority,reject-late-old-actor}`                                                                                                                                                         | `peer-sync`               |
+| REQ-F034 | `concurrency.{seek-vs-progress,switch-room}`                                                                                                                                                                              | `peer-sync-strict`        |
 | REQ-F035 | `ownership.{owner-leave,owner-reconnect,new-member-join,first-resync-publish-retry}`                                                                                                                                      | `peer-sync`               |
 | REQ-F036 | `browser.exit.no-session-recovery`                                                                                                                                                                                        | `server-observed-visible` |
 | REQ-F037 | `reaper.failed-first-announcement.retry-converge`                                                                                                                                                                         | `peer-sync`               |
@@ -258,30 +260,31 @@ popup → background → WebSocket server → background → content script → 
 - **REQ-F021**：在正常网络下分别由房主和普通成员发起播放、暂停、seek 和永久倍速修改，逐项检查对端结果。`playback.user` 对应房主，`playback.member` 对应普通成员。另须让操作者在一个尚未结束的 rate-only soft apply 纠偏会话中，通过真实键盘事件长按再释放 ArrowRight，走 Bilibili 临时 3× 快进路径而不是直接写 `HTMLVideoElement`：发起端在按住期间可见 3×、释放后恢复纠偏会话保存的倍率；该手势产生且被服务端接受的播放快照必须始终携带快进前的房间基础倍速，不能携带 3× 或纠偏临时倍率，但 `currentTime` 的前向推进必须到达另一成员。另一成员须在基础倍速不受污染的同时跟进该位置，并在稳定窗口内与发起端恢复到相同基础倍速；永久 `set-rate` 不能替代此操作的任一证据。
 - **REQ-F022**：验证远端应用产生的 `play`、`pause`、`seeking`、`seeked`、`ratechange`、`waiting`、`stalled`、`canplay`、`playing`、`timeupdate` 和 `ended` 事件不会形成无界回声广播。
 - **REQ-F023**：验证处于播放态时双方最终播放状态和倍速一致，位置误差进入统一 E2E 容差；暂停/seek 后使用更严格的静态位置容差。
-- **REQ-F024**：验证跨视频共享会打开正确页面，并在 metadata/canplay 迟到时最终应用最新而非已被超越的房间快照。
+- **REQ-F024** 共享另一个视频时，接收端应打开正确页面。分别延迟元数据和可播放数据，等初始化保护结束后让房主连续跳到 5 秒和 10 秒。接收端收到最新位置后立即放行加载，期间不得回写旧值。双方与房间须稳定暂停在 10 秒。
 - **REQ-F025**：验证共享者自动连播下一视频会更新房间共享源；非共享者不会抢占分享所有权。
 - **REQ-F026**：验证成员主动浏览到非共享视频时“加载即暂停、允许随后手动本地播放”，且本地播放不回写房间。
 - **REQ-F027** 验证历史前进和后退、SPA 跳转、快速切换、多 P 及六种列表入口。按[地址栏权威性规则](../reference/invariants.zh-CN.md)构造两组相反的陈旧数据。`ep` 路由已更新但高亮项、缓存、页面标题仍指向前集时，分享不得沿用旧身份或标题。`ss` 和 festival 地址未变但播放器已经切集时，须采用新页面快照。
 - **REQ-F028** 验证 toast、分享按钮拖动及设置浮层的打开、正常关闭和快捷停用。正常关闭后按钮仍可用，快捷停用须写入设置。启用分享按钮后进入原生全屏，`page-ui.fullscreen-mount` 须证明按钮已卸载，新触发的 toast 出现在 `document.fullscreenElement` 下。真实退出后，`page-ui.fullscreen-exit-remount` 须证明按钮回到 `document.body` 且能打开浮层，新 toast 在普通容器可见，旧提示宿主不再挂在播放器上。播放器本身可以继续留在 DOM。两次转换独立取证。
-- **REQ-F029** 弱网下验证连续播放和主动操作。四种延迟场景各自记录实际命中的播放帧、双端偏差、恢复时间及非用户触发的跳转和倍速变化。另在受控延迟下由两端分别发起暂停、继续、跳转和永久倍速修改。逐项验证接收端、恢复后的稳定窗口和回声上限。协议 v6 另测延迟变化叠加服务端校时、换连接后重新建立计时基准。仅生成报告、没有命中目标消息或未在预算内恢复都不能通过。
+- **REQ-F029** 弱网下验证连续播放和主动操作。五种延迟场景各自记录实际命中的播放帧、双端偏差、恢复时间及非用户触发的跳转和倍速变化。`periodic` 在两端下行同步注入两个 10.5 秒周期，每轮前 4.45 秒将播放消息保序延迟 3.2 秒。每端每轮须观测到积压和正常投递。连续播放与恢复期间逐端比较相邻样本，任何一端倒退超过 1 秒即失败。另在受控延迟下由两端分别发起暂停、继续、跳转和永久倍速修改。逐项验证接收端、恢复后的稳定窗口和回声上限。协议 v6 另测延迟变化叠加服务端校时、换连接后重新建立计时基准。仅生成报告、没有命中目标消息或未在预算内恢复都不能通过。
 
 ### 5.5 房间和连接生命周期
 
 - **REQ-F030**：验证晚加入成员获得当前共享视频和经发送时刻补龄后的播放快照。
 - **REQ-F031**：验证成员加入、离开、断线重连和显式离房；自动重连必须复用会话成员身份，显式离房不得复用。
 - **REQ-F032** 通过真实入口绑定同一共享视频后，分别终止已入房的扩展 worker 两次。每次确认旧执行上下文已失效，记录实际唤醒事件，排除 alarm、自发重试及测试代码提前唤醒。第一次先关闭旧 popup 及端口，再打开新 action popup。连接请求先于状态查询，端口首帧和查询答复均须等待初始化结束，设置恢复与房间重新连通分开判定。第二次重载受控页面，记录页内按钮设置请求、公告查询及房间 hydration 的实际顺序。两次均须验证房间恢复，另以新的跨端播放操作证明消息处理已恢复。
-- **REQ-F033** 四项恢复各自验证下表的触发条件和唯一成功结果。断线期间允许暂时性错误，重连完成后错误必须消失。所有路径最后都要发起一次新的跨端播放操作，并在另一端验证结果。
+- **REQ-F033** 五项恢复各自验证下表的触发条件和唯一成功结果。断线期间允许暂时性错误，重连完成后错误必须消失。所有路径最后都要发起一次新的跨端播放操作，并在另一端验证结果。
 
-  | 操作键                            | 故障或动作                                                              | 必须观察到的结果                                                                                              |
-  | --------------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-  | `recovery.browser-offline-online` | 使单端离线，确认原连接已断且至少一次自动重试未成功，再恢复在线          | 原成员自动回房，无重复成员，无需手动加入                                                                      |
-  | `recovery.server-restart`         | 优雅关闭服务进程并在同一地址启动新进程，复用本轮 Redis 房间和运行时存储 | 收到 `1001 / server_shutting_down` 后显示维护提示，新进程中以原成员身份重连并取得新鲜房间态                   |
-  | `recovery.tab-reload`             | 刷新共享标签页并确认 content 文档已更换                                 | 新文档重新绑定相同的规范化 URL，取得当前房间态                                                                |
-  | `recovery.shared-tab-close`       | 保留一个普通标签页，关闭唯一的共享标签页                                | 诊断日志证实绑定清除，房间、身份和共享视频保留。稳定窗口内不自动建页，点击 popup 共享卡片后才重开或认领标签页 |
+  | 操作键                            | 故障或动作                                                                              | 必须观察到的结果                                                                                              |
+  | --------------------------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+  | `recovery.browser-offline-online` | 使单端离线，确认原连接已断且至少一次自动重试未成功，再恢复在线                          | 原成员自动回房，无重复成员，无需手动加入                                                                      |
+  | `recovery.rejoin-full`            | 成员断开后由其他客户端占满房间，自动重入收到 `room_full` 时并发加载四个标签页并本地跳转 | 退避期间隐藏旧成员、禁止越权请求。腾位后以原身份恢复到房主最新暂停位置，并验证双向操作                        |
+  | `recovery.server-restart`         | 优雅关闭服务进程并在同一地址启动新进程，复用本轮 Redis 房间和运行时存储                 | 收到 `1001 / server_shutting_down` 后显示维护提示，新进程中以原成员身份重连并取得新鲜房间态                   |
+  | `recovery.tab-reload`             | 刷新共享标签页并确认 content 文档已更换                                                 | 新文档重新绑定相同的规范化 URL，取得当前房间态                                                                |
+  | `recovery.shared-tab-close`       | 保留一个普通标签页，关闭唯一的共享标签页                                                | 诊断日志证实绑定清除，房间、身份和共享视频保留。稳定窗口内不自动建页，点击 popup 共享卡片后才重开或认领标签页 |
 
   内存服务重启丢失房间的负向对照必须收到 `room_not_found`、清空本地房间并显示错误。该结果不能代替 Redis 恢复成功。
 
-- **REQ-F034**：验证两成员近同时操作时，最终状态遵循服务端权威规则，且旧 actor 的迟到快照不能覆盖新快照。
+- **REQ-F034** 两成员近同时操作时，最终状态遵循服务端权威规则，旧 actor 的迟到快照不能覆盖新快照。扣住一端的普通进度，让另一端真实后拖，再按进度、跳转的顺序连续放行。确认首个显式跳转获广播，双方和房间均跟进。另在旧房间的下行播放帧仍积压时切换到新的空房间，核验旧成员、共享视频和进度均未带入新房间。
 - **REQ-F035**：验证分享所有者离开、断线重连和新成员加入时，客户端最终看到的分享所有者与服务端完整房间态一致；首次归属重同步 `room_state_updated` 被事件总线拒收时，必须在没有后续房间操作或页面刷新的情况下依靠重试最终收敛。
 - **REQ-F036**：浏览器完全退出后的行为必须符合当前 `chrome.storage.session` 语义：重启同一隔离 profile 后，popup 不得声称恢复已关闭的房间会话；服务端会话清理和稳定窗口内不重新出现该会话也必须同时成立。
 - **REQ-F037**：验证 runtime index reaper 清理离线节点会话后，存活客户端最终移除幽灵成员并获得正确的分享所有者；首次清理通告 `room_state_updated` 被事件总线拒收、房间随后保持空闲且后续 sweep 已无法从 runtime index 重新发现该房间时，必须仅依靠保留记录的重试最终收敛。临时停用该重试轨迹时，此场景必须因客户端成员或所有者持续陈旧而失败。

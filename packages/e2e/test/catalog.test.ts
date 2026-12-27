@@ -3,12 +3,12 @@ import assert from "node:assert/strict";
 import { catalog, fingerprint, parseCatalog } from "../src/catalog.js";
 import { Attempt, coverage, type Evidence } from "../src/evidence.js";
 
-test("the approved catalog expands to 94 P0 and 218 P1 operations with a policy each", () => {
-  assert.equal(catalog.length, 312);
+test("the approved catalog expands to 94 P0 and 222 P1 operations with a policy each", () => {
+  assert.equal(catalog.length, 316);
   assert.equal(catalog.filter((x) => x.priority === "P0").length, 94);
   assert.equal(
     fingerprint(catalog),
-    "7b08c0e6559aa2b82be73689ddee42a4fbde5f3b32a3a7faa715e7a64cd9766d",
+    "07a3e572d139bde8c8764cec09e5a9a58622931005834506fc0dbae03efa05c4",
   );
   assert.ok(catalog.every((x) => x.requiredAssertionKeys.length > 0));
 });
