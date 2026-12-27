@@ -18,6 +18,12 @@ Under **Settings → Environments**, add an **environment secret** named `STORE_
 
 These workflows update existing listings. On an automatic run an unconfigured store skips independently, while partially configured credentials fail validation. Each store has its own concurrency group. Avoid editing a store draft manually during submission.
 
+### Troubleshooting authorization
+
+- For Chrome `refresh grant rejected`, check whether the refresh token expired, was revoked or belongs to another OAuth client. Reauthorize with the same client and update `refreshToken`. For `OAuth client rejected`, check the `clientId` and `clientSecret` pair.
+- For Edge `client ID rejected` or `API key rejected`, match the API client ID to an active key from the same Partner Center account. Enter just the key in `apiKey`. The workflow adds the `ApiKey` prefix. For product errors check the product GUID in that account.
+- The workflow prints only predefined categories. An HTTP status alone cannot identify the invalid field. Check the submission in the store dashboard before retrying only that store.
+
 ### Verification and recovery
 
 - [Submit browser stores](../../.github/workflows/stores.yml) listens for successful tag pushes handled by `Release Extension`. It uses [workflow_run](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run) so publishing with the repository token does not require a subsequent release event.
