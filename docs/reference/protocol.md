@@ -54,6 +54,8 @@ and leave its cached `sharedVideo` untouched.
 | `actorId`       | `string`                                    | Member who produced the state                                                                                                                                                           |
 | `seq`           | `number`                                    | Monotonic sequence number for ordering                                                                                                                                                  |
 
+The extension and server share `isPlaybackControl` to recognize an explicit seek, an explicit rate change, or a user-initiated pause without `naturalEnd`. Only the two explicit intents can bypass the room's follow check. The extension coalesces periodic progress locally. The server independently checks the previous snapshot, rate and elapsed time before treating a frame as ordinary progress. These classifications add no wire fields.
+
 ### `RoomState` and `RoomMember`
 
 - `RoomMember`: `{ id: string; name: string }`

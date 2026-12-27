@@ -85,6 +85,7 @@ export type ProgrammaticApplyScope = "all" | "ratechange";
 export type PendingLocalPlaybackOverrideKind = "seek" | "ratechange";
 
 export interface PendingLocalPlaybackOverride {
+  isCurrent: () => boolean;
   kind: PendingLocalPlaybackOverrideKind;
   url: string;
   seq: number | null;
@@ -136,6 +137,7 @@ export interface ContentRuntimeState {
   // The worker may still be deciding whether to forward a gesture. Keep
   // that attempt separate so its rejection cannot erase a prior pause.
   pendingLocalIntent: {
+    isCurrent: () => boolean;
     at: number;
     playState: PlaybackState["playState"];
     missedRoomState: boolean;

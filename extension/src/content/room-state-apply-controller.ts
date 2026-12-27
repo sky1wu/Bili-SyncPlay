@@ -17,6 +17,7 @@ import {
 import type { ContentRuntimeState } from "./runtime-state";
 import {
   awaitingPlayback,
+  currentLocalIntent,
   setRoomMembership,
   transitionPlayback,
   type SnapshotOutcome,
@@ -463,7 +464,7 @@ export function createRoomStateApplyController(args: {
     const normalizedSharedUrl = args.normalizeUrl(state.sharedVideo?.url);
     const normalizedCurrentUrl = args.normalizeUrl(currentVideo?.url);
     const normalizedPlaybackUrl = args.normalizeUrl(state.playback?.url);
-    const { pendingLocalIntent } = args.runtimeState;
+    const pendingLocalIntent = currentLocalIntent(args.runtimeState);
     const intentState =
       pendingLocalIntent?.playState ??
       args.runtimeState.lastLocalIntentPlayState;

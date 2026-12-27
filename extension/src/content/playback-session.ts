@@ -91,6 +91,34 @@ export function playbackPermission(
   return "before-hydration";
 }
 
+// The room and URL can survive a DOM player replacement. The same element
+// can also survive a navigation or a rejoin. Delayed work needs both checks.
+export function capturePlaybackTarget(
+  state: ContentRuntimeState,
+  video: HTMLVideoElement,
+  getVideoElement: () => HTMLVideoElement | null,
+): () => boolean {
+  const {
+    playbackContextGeneration,
+    playerSessionGeneration,
+    activeRoomCode,
+    activeSharedUrl,
+    localMemberId,
+  } = state;
+  return () =>
+    state.playbackContextGeneration === playbackContextGeneration &&
+    state.playerSessionGeneration === playerSessionGeneration &&
+    state.activeRoomCode === activeRoomCode &&
+    state.activeSharedUrl === activeSharedUrl &&
+    state.localMemberId === localMemberId &&
+    getVideoElement() === video;
+}
+
+export function currentLocalIntent(state: ContentRuntimeState) {
+  const intent = state.pendingLocalIntent;
+  return intent?.isCurrent() ? intent : null;
+}
+
 function clearRoomScopedSharedVideoState(state: ContentRuntimeState): void {
   state.activeSharedUrl = null;
   state.activeSharedByMemberId = null;

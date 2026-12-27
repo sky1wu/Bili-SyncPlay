@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { derivePlaybackSyncIntent } from "../src/content/playback-broadcast";
+import {
+  classifyPlayback,
+  derivePlaybackSyncIntent,
+  progressSampleDue,
+} from "../src/content/playback-broadcast";
 import type { LocalPlaybackEventSource } from "../src/content/runtime-state";
 
 function deriveAfterSeek(
@@ -83,5 +87,60 @@ test("an action that predates a forced pause is not an active user intent", () =
       userGestureGraceMs: 1_200,
     }),
     undefined,
+  );
+});
+
+test("the periodic clock applies only to ordinary samples from a playing element", () => {
+  assert.equal(progressSampleDue(false, 2000), false);
+  assert.equal(progressSampleDue(false, 2001), true);
+  assert.equal(progressSampleDue(true, 4000), false);
+  const tick = {
+    eventSource: "timeupdate",
+    playState: "playing",
+    syncIntent: undefined,
+    userInitiated: false,
+  } as const;
+  assert.equal(classifyPlayback(tick), "progress");
+  for (const eventSource of [
+    "play",
+    "canplay",
+    "waiting",
+    "stalled",
+    "manual",
+  ] as const) {
+    assert.equal(classifyPlayback({ ...tick, eventSource }), "observation");
+  }
+  assert.equal(
+    classifyPlayback({ ...tick, playState: "buffering" }),
+    "observation",
+  );
+  assert.equal(
+    classifyPlayback({
+      ...tick,
+      eventSource: "pause",
+      playState: "paused",
+      userInitiated: true,
+    }),
+    "control",
+  );
+  assert.equal(
+    classifyPlayback({ ...tick, playState: "paused", naturalEnd: true }),
+    "observation",
+  );
+  assert.equal(
+    classifyPlayback({
+      ...tick,
+      eventSource: "seeked",
+      syncIntent: "explicit-seek",
+    }),
+    "control",
+  );
+  assert.equal(
+    classifyPlayback({
+      ...tick,
+      eventSource: "ratechange",
+      syncIntent: "explicit-ratechange",
+    }),
+    "control",
   );
 });

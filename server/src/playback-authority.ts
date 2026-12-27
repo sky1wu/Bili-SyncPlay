@@ -1,5 +1,6 @@
 import {
   isExplicitControlSyncIntent,
+  isPlaybackControl,
   normalizeBilibiliUrl,
   type PlaybackState,
 } from "@bili-syncplay/protocol";
@@ -39,13 +40,7 @@ export function decidePlaybackUpdate(args: {
     }
   }
 
-  const kind =
-    explicit ||
-    (next.playState === "paused" &&
-      next.userInitiated === true &&
-      !next.naturalEnd)
-      ? "control"
-      : "observation";
+  const kind = isPlaybackControl(next) ? "control" : "observation";
   if (current && isSteadyPlaybackTick(current, next)) {
     // No steady tick refreshes the veto or earns an audit entry, including
     // repeated pauses, which could otherwise keep vetoing autoplay-next.

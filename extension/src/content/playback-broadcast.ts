@@ -1,4 +1,8 @@
-import type { PlaybackState, SharedVideo } from "@bili-syncplay/protocol";
+import {
+  isPlaybackControl,
+  type PlaybackState,
+  type SharedVideo,
+} from "@bili-syncplay/protocol";
 import type { LocalPlaybackEventSource } from "./runtime-state";
 
 // A coalesced target is visible to local guards immediately. It cannot be
@@ -176,4 +180,33 @@ export function derivePlaybackSyncIntent(args: {
   }
 
   return "explicit-seek";
+}
+
+export type PlaybackKind = "progress" | "control" | "observation";
+const PROGRESS_INTERVAL_MS = 2_000;
+
+// The DOM listener uses this before any page-bridge read. Explicit controls
+// and real state transitions never wait for a periodic sampling deadline.
+export function progressSampleDue(paused: boolean, elapsedMs: number): boolean {
+  return !paused && elapsedMs > PROGRESS_INTERVAL_MS;
+}
+
+// A periodic sample must never claim a user's control. A stall, pause or
+// natural end is an observation in its own right, not disposable progress.
+export function classifyPlayback(input: {
+  eventSource: LocalPlaybackEventSource;
+  playState: PlaybackState["playState"];
+  syncIntent: PlaybackState["syncIntent"];
+  userInitiated: boolean;
+  naturalEnd?: boolean;
+}): PlaybackKind {
+  if (isPlaybackControl(input)) return "control";
+  if (
+    input.eventSource === "timeupdate" &&
+    input.playState === "playing" &&
+    !input.userInitiated &&
+    !input.naturalEnd
+  )
+    return "progress";
+  return "observation";
 }

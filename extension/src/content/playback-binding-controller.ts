@@ -1,3 +1,4 @@
+import { progressSampleDue } from "./playback-broadcast";
 import { awaitingPlayback } from "./playback-session";
 import type { SharedVideo } from "@bili-syncplay/protocol";
 import {
@@ -1673,8 +1674,10 @@ export function createPlaybackBindingController(args: {
         clearActivePauseIfPlaying(video);
         args.maintainActiveSoftApply(video);
         if (
-          monotonicNow() - args.getLastBroadcastAt() > 2000 &&
-          !video.paused
+          progressSampleDue(
+            video.paused,
+            monotonicNow() - args.getLastBroadcastAt(),
+          )
         ) {
           void args.broadcastPlayback(video, "timeupdate");
         }

@@ -22,6 +22,25 @@ export function isExplicitControlSyncIntent(
   return syncIntent === "explicit-seek" || syncIntent === "explicit-ratechange";
 }
 
+/**
+ * Commands that take priority over ordinary progress. This does not grant
+ * permission to override another member's control window: only explicit
+ * seek/ratechange carry that stronger signal.
+ */
+export function isPlaybackControl(
+  frame: Pick<
+    PlaybackState,
+    "playState" | "syncIntent" | "userInitiated" | "naturalEnd"
+  >,
+): boolean {
+  return (
+    isExplicitControlSyncIntent(frame.syncIntent) ||
+    (frame.playState === "paused" &&
+      frame.userInitiated === true &&
+      !frame.naturalEnd)
+  );
+}
+
 export interface SharedVideo {
   videoId: string;
   url: string;
