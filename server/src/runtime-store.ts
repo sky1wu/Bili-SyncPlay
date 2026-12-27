@@ -1,3 +1,4 @@
+import type { MemberBinding, RedisMemberKeys } from "./redis-member-binding.js";
 import type { ActiveRoom, ClusterNodeStatus, Session } from "./types.js";
 import {
   addMemberToRoom,
@@ -265,12 +266,26 @@ export type RuntimeStore = {
   listClusterActiveRoomCodes: () => Promise<string[]>;
   listClusterSessionsByRoom: (roomCode: string) => Promise<Session[]>;
   listClusterSessions: (caller: RuntimeReadCaller) => Promise<Session[]>;
+  /** Only a shared Redis runtime can supply keys for a co-located CAS. */
+  redisMemberKeys?: RedisMemberKeys;
+  /** A profile request has no message-slot claim to check the shared seat. */
+  checkMemberBinding?: (
+    code: string,
+    member: MemberBinding,
+  ) => Promise<boolean>;
+  /** Recheck ownership inside the shared profile write, even for guests. */
+  updateMemberProfile?: (
+    session: Session,
+    member: MemberBinding,
+    displayName: string,
+  ) => Promise<boolean>;
   tryClaimMessageSlot: (
     roomCode: string,
     key: string,
     token: string,
     expiresAt: number,
-  ) => Promise<boolean>;
+    member?: MemberBinding,
+  ) => Promise<boolean | "member_changed">;
   releaseMessageSlot: (
     roomCode: string,
     key: string,

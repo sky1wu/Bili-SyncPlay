@@ -82,6 +82,18 @@ Cross-area helpers: normalized video URL handling (`url.ts`, wrapping the protoc
 
 Every store and bus has a `memory` and a `redis` provider behind the same interface; the [multi-node guide](./operations/multi-node.md) describes which providers must be enabled for a multi-node topology.
 
+### Member writes
+
+Joining pins the invitation to a room instance through the admission write or reconnect read. Each subsequent request compares the room with the connection's original `deliveryId`. Both stores check the member's local session and token at the last synchronous step before writing. A stale member receives the existing `member_token_invalid` error at the storage boundary. Only a version conflict can trigger a write retry.
+
+When the runtime uses Redis, the existing message-slot script checks the member-to-session binding and token before reserving a share or playback sequence. Profiles check the same binding inside the queued session write. An owner rename checks membership before changing the room and only updates the session after the room write returns.
+
+| Room and member storage                 | Commit guarantee                                                                                                                                                         |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Both in memory                          | The local membership check and room update run synchronously.                                                                                                            |
+| Both on the same Redis URL              | The room compare-and-set script checks both member hashes in the runtime's namespace before writing, even if the request has timed out.                                  |
+| Mixed providers or different Redis URLs | Each store checks its own state. There is no atomic check spanning them. A change in membership after the final check in one store cannot cancel a command in the other. |
+
 ### Playback updates
 
 `message-handler.ts` applies one token bucket to all `playback:update` messages and broadcasts only committed updates. `room-service.ts` authenticates the member, claims the member/session/sequence tuple in that room for 10 seconds and validates the shared URL. A retry keeps the same claim. A commit or deliberate ignore consumes it. Validation and storage errors release it on a best-effort basis.

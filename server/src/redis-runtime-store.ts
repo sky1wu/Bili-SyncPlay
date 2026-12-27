@@ -27,6 +27,12 @@ import {
   type DurableWriteQueueOptions,
   type DurableWriteRequest,
 } from "./durable-write-queue.js";
+import {
+  MEMBER_BOUND_LUA,
+  memberBindingArgs,
+  type MemberBinding,
+  type RedisMemberKeys,
+} from "./redis-member-binding.js";
 import type { RedisConnectionReporting } from "./redis-connection-error.js";
 
 type RedisMulti = {
@@ -255,6 +261,9 @@ const RUNTIME_STORE_METHOD_NAMES = [
   "addMember",
   "findMemberIdByToken",
   "isMemberTokenBlocked",
+  "redisMemberKeys",
+  "checkMemberBinding",
+  "updateMemberProfile",
   "tryClaimMessageSlot",
   "releaseMessageSlot",
   "acquireRoomLock",
@@ -341,6 +350,10 @@ function roomLockKey(prefix: string, roomCode: string, key: string): string {
 // in one script means the old generation cannot overwrite the new owner's
 // tracking score after its SET NX loses (#278 review).
 const MESSAGE_SLOT_CLAIM_LUA = `
+${MEMBER_BOUND_LUA}
+if KEYS[3] and not memberBound(KEYS[3], KEYS[4], ARGV[3], ARGV[4], ARGV[5]) then
+  return "member_changed"
+end
 local claimed = redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2])
 if not claimed then
   return 0
@@ -349,6 +362,23 @@ local redisTime = redis.call('TIME')
 local currentTimeMs = redisTime[1] * 1000 + math.floor(redisTime[2] / 1000)
 redis.call('ZADD', KEYS[2], currentTimeMs + tonumber(ARGV[2]), KEYS[1])
 redis.call('ZREMRANGEBYSCORE', KEYS[2], 0, currentTimeMs - 1)
+return 1
+`;
+
+const CHECK_MEMBER_LUA = `
+${MEMBER_BOUND_LUA}
+return memberBound(KEYS[1], KEYS[2], ARGV[1], ARGV[2], ARGV[3]) and 1 or 0
+`;
+
+// A guest profile never reaches the room CAS. Keep the whole session write
+// ordered with joins and leaves, and check the binding on every attempt.
+const UPDATE_PROFILE_LUA = `
+${MEMBER_BOUND_LUA}
+if not memberBound(KEYS[1], KEYS[2], ARGV[1], ARGV[2], ARGV[3]) then
+  return 0
+end
+redis.call("SADD", KEYS[3], ARGV[2])
+redis.call("HSET", KEYS[4], unpack(ARGV, 4))
 return 1
 `;
 
@@ -1402,7 +1432,54 @@ export async function createRedisRuntimeStore(
     return reported;
   }
 
+  // Use the runtime's actual prefix. A room store connected to a different
+  // Redis database must not treat unrelated or absent hashes as membership.
+  const redisMemberKeys: RedisMemberKeys = (targetUrl, code) =>
+    targetUrl === redisUrl
+      ? [roomMembersKey(keyPrefix, code), roomMemberTokensKey(keyPrefix, code)]
+      : null;
   const store = {
+    redisMemberKeys,
+    async checkMemberBinding(code: string, member: MemberBinding) {
+      const result = await boundCommand("check_member_binding", () =>
+        redis.eval(
+          CHECK_MEMBER_LUA,
+          2,
+          roomMembersKey(keyPrefix, code),
+          roomMemberTokensKey(keyPrefix, code),
+          ...memberBindingArgs(member),
+        ),
+      );
+      return Number(result) === 1;
+    },
+    async updateMemberProfile(
+      session: Session,
+      member: MemberBinding,
+      displayName: string,
+    ) {
+      const code = session.roomCode;
+      if (!code || session.id !== member.sessionId) return false;
+      const record = sessionHashRecord({ ...session, displayName });
+      let applied = false;
+      await queueSessionOperation(
+        session.id,
+        "update_member_profile",
+        async () => {
+          const result = await redis.eval(
+            UPDATE_PROFILE_LUA,
+            4,
+            roomMembersKey(keyPrefix, code),
+            roomMemberTokensKey(keyPrefix, code),
+            `${keyPrefix}sessions`,
+            sessionKey(keyPrefix, session.id),
+            ...memberBindingArgs(member),
+            ...flattenHashRecord(record),
+          );
+          applied = Number(result) === 1;
+        },
+      );
+      return applied;
+    },
     registerSession(session: Session) {
       localRuntimeStore.registerSession(session);
       // Queued like every other session write, so it is ordered against them and
@@ -1963,6 +2040,7 @@ export async function createRedisRuntimeStore(
       key: string,
       token: string,
       expiresAt: number,
+      member?: MemberBinding,
     ) {
       const currentTime = now();
       const requestedTtlMs = expiresAt - currentTime;
@@ -2000,17 +2078,25 @@ export async function createRedisRuntimeStore(
       // wrong answer. Claim and tracking are one command so neither generation
       // can write the other's index after a timeout. Without a cap the message
       // handler waits forever.
+      // Check the shared seat before reserving a member-scoped share claim.
+      // This also orders the first request behind addMember on this connection.
+      const keys = [slotKey, trackingKey];
+      if (member)
+        keys.push(
+          roomMembersKey(keyPrefix, roomCode),
+          roomMemberTokensKey(keyPrefix, roomCode),
+        );
       const result = await boundCommand("try_claim_message_slot", () =>
         redis.eval(
           MESSAGE_SLOT_CLAIM_LUA,
-          2,
-          slotKey,
-          trackingKey,
+          keys.length,
+          ...keys,
           token,
           ttlMs,
+          ...(member ? memberBindingArgs(member) : []),
         ),
       );
-      return Number(result) === 1;
+      return result === "member_changed" ? result : Number(result) === 1;
     },
     async releaseMessageSlot(roomCode: string, key: string, token: string) {
       const slotKey = dedupSlotKey(keyPrefix, roomCode, key);

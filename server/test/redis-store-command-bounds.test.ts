@@ -189,6 +189,14 @@ const RUNTIME_REQUEST_PATH: Record<
   isMemberTokenBlocked: (store) =>
     Promise.resolve(store.isMemberTokenBlocked("ROOM01", "token-1", 1_000)),
   hasRoomResidue: (store) => Promise.resolve(store.hasRoomResidue("ROOM01")),
+  checkMemberBinding: (store) =>
+    Promise.resolve(
+      store.checkMemberBinding?.("ROOM01", {
+        sessionId: "session-1",
+        memberId: "member-1",
+        memberToken: "token-1",
+      }),
+    ),
   tryClaimMessageSlot: (store) =>
     Promise.resolve(
       store.tryClaimMessageSlot("ROOM01", "share:1", "claim-token", 60_000),
@@ -232,6 +240,7 @@ const RUNTIME_REQUEST_PATH: Record<
  */
 const RUNTIME_BOUNDED_ELSEWHERE: Record<string, string> = {
   registerSession: "durable write queue: withAttemptTimeout per attempt",
+  updateMemberProfile: "durable write queue: withAttemptTimeout per attempt",
   unregisterSession: "durable write queue: withAttemptTimeout per attempt",
   markSessionJoinedRoom: "durable write queue: withAttemptTimeout per attempt",
   markSessionLeftRoom: "durable write queue: withAttemptTimeout per attempt",
@@ -284,6 +293,7 @@ const RUNTIME_UNBOUNDED_DURABLE_WRITES: Record<string, string> = {};
 
 /** Methods that answer from the in-process mirror and issue no command. */
 const RUNTIME_LOCAL_ONLY = [
+  "redisMemberKeys",
   "recordEvent",
   "getSession",
   "listSessionsByRoom",
