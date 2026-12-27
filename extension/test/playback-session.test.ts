@@ -15,7 +15,6 @@ const permissions = {
   idle: [false, false, "local", "local"],
   loading: [true, true, "before-hydration", "before-hydration"],
   resolving: [true, true, "hydration-gate", "gesture"],
-  deferred: [true, false, "before-hydration", "before-hydration"],
   restoring: [true, false, "before-hydration", "before-hydration"],
   ready: [false, false, "open", "open"],
 } as const satisfies Record<
@@ -28,7 +27,10 @@ test("every playback phase specifies its wait, retry and gesture permissions", (
     assert.deepEqual(
       [
         awaitingPlayback(phase),
-        needsInitialSnapshot(phase),
+        needsInitialSnapshot({
+          playbackPhase: phase,
+          deferredRemotePausedState: null,
+        }),
         playbackPermission(phase, false),
         playbackPermission(phase, true),
       ],

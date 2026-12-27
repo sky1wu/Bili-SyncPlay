@@ -1,5 +1,8 @@
 import { establishPlayback } from "./playback-session-fixture";
-import { awaitingPlayback } from "../src/content/playback-session";
+import {
+  awaitingPlayback,
+  needsInitialSnapshot,
+} from "../src/content/playback-session";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { RoomState, SharedVideo } from "@bili-syncplay/protocol";
@@ -973,8 +976,8 @@ test("deferring initial paused marks room state received but keeps hydration pen
       "paused room state should be captured for deferred apply",
     );
     assert.equal(
-      harness.runtimeState.playbackPhase,
-      "deferred",
+      needsInitialSnapshot(harness.runtimeState),
+      false,
       "a pause already waiting on its timer needs no bootstrap retry",
     );
   } finally {

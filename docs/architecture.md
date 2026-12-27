@@ -68,9 +68,10 @@ The reply to `content:playback-update` tells the page whether the worker forward
 | `idle`      | The page knows there is no room                                   | Track local intent only, without a sequence or a send |
 | `loading`   | Initial load or a new room, waiting for state                     | Closed                                                |
 | `resolving` | In-room navigation or waiting for the video                       | Only a recent gesture can proceed to validation       |
-| `deferred`  | The pause timer owns the first snapshot                           | Closed. Status updates do not rearm bootstrap reads   |
 | `restoring` | Membership interrupted, waiting for the new connection's snapshot | Closed. Discard offline player gestures on recovery   |
 | `ready`     | The page processed a snapshot, including a no-op                  | Proceed to playback validation                        |
+
+A deferred pause belongs to the queued snapshot. It stops duplicate reads without changing the page’s gesture permissions. Removing it releases the wait without a second state transition.
 
 A same-room reconnect preserves navigation and natural-end evidence. Leaving or switching rooms retires room-scoped state and the retry history. The background still validates membership, the socket and the shared tab before forwarding.
 

@@ -121,10 +121,7 @@ export function createRoomStateController(args: {
       args.toastState.lastRoomState = null;
     if (!payload.roomCode) lastWaitingRoomStateLogRoomCode = null;
 
-    if (
-      payload.roomCode &&
-      needsInitialSnapshot(args.runtimeState.playbackPhase)
-    ) {
+    if (payload.roomCode && needsInitialSnapshot(args.runtimeState)) {
       if (lastWaitingRoomStateLogRoomCode !== payload.roomCode) {
         args.debugLog(`Waiting for initial room state of ${payload.roomCode}`);
         lastWaitingRoomStateLogRoomCode = payload.roomCode;

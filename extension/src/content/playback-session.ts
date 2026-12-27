@@ -5,11 +5,10 @@ import {
   type ContentRuntimeState,
 } from "./runtime-state";
 
-// The room and player have separate lifetimes. "deferred" means the first
-// snapshot reached this page but its pause is still being filtered. Only
-// "restoring" has a previous membership whose offline gestures must expire.
+// A pause can be deferred both during page resolution and during normal
+// playback. The actual deferred frame owns that wait, not a second phase.
 export type PlaybackPhase =
-  "idle" | "loading" | "resolving" | "deferred" | "restoring" | "ready";
+  "idle" | "loading" | "resolving" | "restoring" | "ready";
 
 export type SnapshotOutcome =
   "applied" | "pause-deferred" | "player-unavailable";
@@ -34,7 +33,7 @@ export function nextPlaybackPhase(
     case "player-unavailable":
       return phase === "loading" ? "resolving" : phase;
     case "pause-deferred":
-      return phase === "loading" || phase === "resolving" ? "deferred" : phase;
+      return phase;
     case "member-lost":
       return "restoring";
     case "applied":
@@ -65,10 +64,18 @@ export function awaitingPlayback(phase: PlaybackPhase): boolean {
   return phase !== "idle" && phase !== "ready";
 }
 
-export function needsInitialSnapshot(phase: PlaybackPhase): boolean {
-  // A deferred pause has its own timer. A rejoin is refreshed by the
-  // background on its new socket. Neither should start a page retry loop.
-  return phase === "loading" || phase === "resolving";
+export function needsInitialSnapshot(
+  state: Pick<
+    ContentRuntimeState,
+    "playbackPhase" | "deferredRemotePausedState"
+  >,
+): boolean {
+  // A queued pause already has a timer. As soon as it is cancelled, a
+  // still-unresolved page can request the initial snapshot again.
+  return (
+    !state.deferredRemotePausedState &&
+    (state.playbackPhase === "loading" || state.playbackPhase === "resolving")
+  );
 }
 
 // A gesture can bridge a page transition, but cannot authorize a write

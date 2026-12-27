@@ -3128,7 +3128,10 @@ test("an echo cancels a retry even while it waits for a sequence", async (t) => 
   assert.equal(sent.length, 1);
 });
 
-function roomStatusFor(harness: ReturnType<typeof createControllerHarness>) {
+function roomStatusFor(
+  harness: ReturnType<typeof createControllerHarness>,
+  scheduleHydrationRetry: (delay?: number) => void = () => {},
+) {
   return createRoomStateController({
     runtimeState: harness.runtimeState,
     toastState: createToastCoordinatorState(),
@@ -3138,9 +3141,63 @@ function roomStatusFor(harness: ReturnType<typeof createControllerHarness>) {
     debugLog() {},
     resetPlaybackDelivery: harness.controller.resetPlaybackDelivery,
     resetPlaybackSyncState: harness.controller.resetPlaybackSyncState,
-    scheduleHydrationRetry() {},
+    scheduleHydrationRetry,
     resetHydrationRetry() {},
   });
+}
+
+for (const cancel of [false, true]) {
+  test(
+    "a deferred pause preserves gesture admission while resolving a page" +
+      (cancel ? " after a superseding frame" : ""),
+    async (t) => {
+      const h = createControllerHarness(250);
+      const timers = installWindowStub();
+      t.after(timers.restore);
+      const video = createVideo({ paused: false, currentTime: 1 });
+      const sample = (seq: number, playState: PlaybackState["playState"]) =>
+        createRoomState({
+          playState,
+          currentTime: seq === 1 ? 1 : seq === 2 ? 3 : 18,
+          seq,
+          serverTime: seq,
+        });
+      const first = sample(1, "playing");
+      const status = {
+        roomCode: "ROOM01",
+        memberId: "local-member",
+        connected: true,
+        rttMs: null,
+      };
+      h.setHydration(async () => ({ ok: true, ...status, roomState: first }));
+      h.setVideoElement(video);
+      h.setCurrentPlaybackVideo(first.sharedVideo);
+      h.setSendPlaybackUpdateOverride(async () => ({ ok: true }));
+      await h.controller.hydrateRoomState();
+      h.setSharedVideo(first.sharedVideo);
+      const state = h.runtimeState;
+      assert.equal(state.playbackPhase, "resolving");
+      await h.controller.applyRoomState(sample(2, "paused"));
+      assert.ok(state.deferredRemotePausedState);
+      if (cancel) {
+        h.setSharedVideo(null);
+        await h.controller.applyRoomState(sample(3, "playing"));
+        assert.equal(state.deferredRemotePausedState, null);
+        h.setSharedVideo(first.sharedVideo);
+      }
+      const retries: number[] = [];
+      roomStatusFor(h, (delay) => retries.push(delay ?? 0)).handleSyncStatus(
+        status,
+      );
+      assert.deepEqual(retries, cancel ? [150] : []);
+      video.currentTime = 16;
+      state.lastUserGestureAt = state.lastUserGestureInPlayerAt = 10_000;
+      state.lastExplicitUserAction = { kind: "seek", at: 10_000 };
+      await h.controller.broadcastPlayback(video, "seeking");
+      assert.ok(h.runtimeMessages.length > 0);
+      assert.equal(state.pendingLocalPlaybackOverride?.targetTime, 16);
+    },
+  );
 }
 
 test("starting an empty room preserves local playback without sending pre-join actions", async () => {
