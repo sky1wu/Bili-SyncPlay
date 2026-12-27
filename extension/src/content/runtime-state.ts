@@ -417,6 +417,16 @@ export function invalidatePlayerSession(state: ContentRuntimeState): void {
   state.pauseClassifiedAsBuffer = false;
 }
 
+// A returning member already received a baseline on this page. Playback
+// delivery is closed until the new connection restores it.
+export function isRestoringPlayback(state: ContentRuntimeState): boolean {
+  return (
+    state.pendingRoomStateHydration &&
+    state.hasReceivedInitialRoomState &&
+    !state.hydrationReady
+  );
+}
+
 /** Update the membership identity and end element-local work on every change. */
 export function setRoomMembership(
   state: ContentRuntimeState,

@@ -44,8 +44,10 @@ import {
 import { createSoftApplyController } from "./soft-apply-controller";
 import { createPendingLocalOverrideController } from "./pending-local-override";
 import {
+  GESTURE_NEVER_AT,
   hasGestureBeenRecorded,
   invalidatePlaybackContext,
+  isRestoringPlayback,
 } from "./runtime-state";
 import type {
   ContentRuntimeState,
@@ -543,13 +545,13 @@ export function createSyncController(args: {
   }
 
   function acceptInitialRoomStateHydration(): void {
-    // End callbacks from the offline player only when the new baseline has
-    // actually applied, including a pause that had to wait for debounce.
-    if (
-      !args.runtimeState.hydrationReady &&
-      args.runtimeState.hasReceivedInitialRoomState
-    ) {
+    if (isRestoringPlayback(args.runtimeState)) {
+      // End offline player callbacks and gesture credit together. Preserve
+      // the document-level gesture that can veto an automatic navigation.
       invalidatePlaybackContext(args.runtimeState);
+      args.runtimeState.lastUserGestureInPlayerAt = GESTURE_NEVER_AT;
+      args.runtimeState.lastRateControlGestureAt = GESTURE_NEVER_AT;
+      args.runtimeState.lastExplicitPlaybackAction = null;
       args.runtimeState.lastExplicitUserAction = null;
       args.runtimeState.explicitSeekOriginPlayState = null;
     }
@@ -1514,7 +1516,8 @@ export function createSyncController(args: {
       playState === "playing" &&
       hasRecentRemoteStopIntent(currentVideo.url) &&
       !hasRecentExplicitResumeIntent &&
-      now - args.runtimeState.lastUserGestureAt >= args.userGestureGraceMs
+      now - args.runtimeState.lastUserGestureInPlayerAt >=
+        args.userGestureGraceMs
     ) {
       args.debugLog(
         `Skip broadcast ${formatPlaybackDiagnostic({
@@ -1528,7 +1531,7 @@ export function createSyncController(args: {
       );
       args.runtimeState.intendedPlayState = "paused";
       const remoteStopRoomCode = args.runtimeState.activeRoomCode;
-      const remoteStopGestureAt = args.runtimeState.lastUserGestureAt;
+      const remoteStopGestureAt = args.runtimeState.lastUserGestureInPlayerAt;
       window.setTimeout(() => {
         if (
           playbackContextGeneration !==
@@ -1537,7 +1540,7 @@ export function createSyncController(args: {
           args.runtimeState.activeRoomCode !== remoteStopRoomCode ||
           args.normalizeUrl(args.getSharedVideo()?.url) !==
             normalizedCurrentVideoUrl ||
-          args.runtimeState.lastUserGestureAt !== remoteStopGestureAt ||
+          args.runtimeState.lastUserGestureInPlayerAt !== remoteStopGestureAt ||
           args.runtimeState.intendedPlayState !== "paused" ||
           !hasRecentRemoteStopIntent(currentVideo.url) ||
           video.paused

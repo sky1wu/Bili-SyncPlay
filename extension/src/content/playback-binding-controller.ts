@@ -1356,20 +1356,21 @@ export function createPlaybackBindingController(args: {
         isCurrentVideoShared(currentVideo) &&
         args.hasRecentRemoteStopIntent(currentVideo.url) &&
         args.runtimeState.intendedPlayState !== "playing" &&
-        monotonicNow() - args.runtimeState.lastUserGestureAt >=
-          args.userGestureGraceMs
+        !hasRecentUserGestureInPlayer()
       ) {
         args.debugLog(
           `Forced pause hold reapplied after unexpected resume intended=${args.runtimeState.intendedPlayState}`,
         );
         const remoteStopUrl = args.normalizeUrl(currentVideo.url);
-        const gestureAtWhenBlocked = args.runtimeState.lastUserGestureAt;
+        const gestureAtWhenBlocked =
+          args.runtimeState.lastUserGestureInPlayerAt;
         queuePauseIfCurrent(video, () => {
           const latestCurrentVideo = args.getSharedVideo();
           return (
             remoteStopUrl !== null &&
             args.runtimeState.intendedPlayState !== "playing" &&
-            args.runtimeState.lastUserGestureAt === gestureAtWhenBlocked &&
+            args.runtimeState.lastUserGestureInPlayerAt ===
+              gestureAtWhenBlocked &&
             isCurrentVideoShared(latestCurrentVideo) &&
             args.normalizeUrl(latestCurrentVideo?.url) === remoteStopUrl &&
             args.hasRecentRemoteStopIntent(latestCurrentVideo?.url ?? "")

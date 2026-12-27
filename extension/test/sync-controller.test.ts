@@ -3368,6 +3368,74 @@ test("an online pause is protected while the worker reply is in flight", async (
   assert.equal(video.paused, true);
 });
 
+test("the first play after a reconnect can follow a paused baseline immediately", async (t) => {
+  const { harness, state, video, sent, timers, flush } = createScrubHarness(
+    false,
+    250,
+  );
+  t.after(timers.restore);
+  const room = roomStatusFor(harness);
+  const status = { roomCode: "ROOM01", memberId: "local-member", rttMs: null };
+  state.hasReceivedInitialRoomState = true;
+  video.currentTime = 5;
+  room.handleSyncStatus({ ...status, connected: false });
+  room.handleSyncStatus({ ...status, connected: true });
+  await harness.controller.applyRoomState(
+    createRoomState({
+      currentTime: 5,
+      playState: "paused",
+      syncIntent: "explicit-seek",
+      actorId: "other-member",
+    }),
+  );
+  // The user sees the restored room and clicks before an ordinary peer
+  // pause would have passed the flicker filter.
+  harness.setNow(20_100);
+  state.lastUserGestureAt = state.lastUserGestureInPlayerAt = 20_100;
+  state.lastExplicitUserAction = { kind: "play", at: 20_100 };
+  state.lastExplicitPlaybackAction = { playState: "playing", at: 20_100 };
+  video.paused = false;
+  await harness.controller.broadcastPlayback(video, "play");
+  assert.equal(sent[0]?.playState, "playing");
+  await flush();
+  assert.equal(video.paused, false);
+  assert.equal(state.pendingRoomStateHydration, false);
+});
+
+test("a restored pause cannot borrow an offline gesture to authorize autoplay", async (t) => {
+  const { harness, state, video, sent, timers, flush } = createScrubHarness(
+    false,
+    250,
+  );
+  t.after(timers.restore);
+  const room = roomStatusFor(harness);
+  const status = { roomCode: "ROOM01", memberId: "local-member", rttMs: null };
+  state.hasReceivedInitialRoomState = true;
+  video.currentTime = 5;
+  video.pause = () => {
+    video.paused = true;
+  };
+  room.handleSyncStatus({ ...status, connected: false });
+  state.lastUserGestureAt = state.lastUserGestureInPlayerAt = 19_900;
+  state.lastExplicitUserAction = { kind: "seek", at: 19_900 };
+  room.handleSyncStatus({ ...status, connected: true });
+  await harness.controller.applyRoomState(
+    createRoomState({
+      currentTime: 5,
+      playState: "paused",
+      syncIntent: "explicit-seek",
+    }),
+  );
+  assert.equal(state.lastUserGestureAt, 19_900, "navigation retains its veto");
+  assert.equal(state.hydrationReady, true);
+  harness.setNow(20_110);
+  video.paused = false;
+  await harness.controller.broadcastPlayback(video, "playing");
+  await flush();
+  assert.equal(sent.length, 0);
+  assert.equal(video.paused, true);
+});
+
 test("a quick rejoin waits for the first applied pause without resetting navigation or autoplay", async (t) => {
   const { harness, state, video, sent, timers, flush } = createScrubHarness(
     false,
@@ -3396,7 +3464,7 @@ test("a quick rejoin waits for the first applied pause without resetting navigat
       syncIntent: "explicit-seek",
     }),
   );
-  assert.equal(video.currentTime, 5);
+  assert.equal(video.currentTime, 10);
   await harness.controller.broadcastPlayback(video, "seeked");
   await flush();
   assert.equal(sent.length, 0);
