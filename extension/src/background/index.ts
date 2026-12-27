@@ -21,6 +21,7 @@ import { createPlaybackSequence } from "./playback-sequence";
 import { createMessageController } from "./message-controller";
 import { createOutgoingMessageController } from "./outgoing-message-controller";
 import { createPopupStateController } from "./popup-state-controller";
+import { createRoomRefreshController } from "./room-refresh-controller";
 import { createRoomSessionController } from "./room-session-controller";
 import {
   BILIBILI_VIDEO_URL_PATTERNS,
@@ -106,7 +107,13 @@ const clockController = createClockController({
   log: (scope, message) => diagnosticsController.log(scope, message),
 });
 const sequence = createPlaybackSequence();
+const roomRefresh = createRoomRefreshController({
+  connectionState,
+  roomSessionState,
+  sendToServer,
+});
 const shareController = createShareController({
+  onShareSettled: roomRefresh.onShareSettled,
   nextSeq: sequence.next,
   connectionState,
   roomSessionState,
@@ -120,6 +127,7 @@ const shareController = createShareController({
     tabController.rememberSharedSourceTab(tabId, videoUrl),
 });
 const roomSessionController = createRoomSessionController({
+  roomRefresh,
   connectionState,
   roomSessionState,
   shareState,
@@ -237,6 +245,7 @@ const popupStateController = createPopupStateController({
   }),
 });
 const messageController = createMessageController({
+  requestRoomRefresh: roomRefresh.requestRead,
   nextSeq: sequence.next,
   connectionState,
   roomSessionState,

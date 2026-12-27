@@ -7,12 +7,16 @@ import {
   type ServerMessage,
 } from "@bili-syncplay/protocol";
 import { createBackgroundRuntimeState } from "../src/background/runtime-state";
+import { installMonotonicTimers, installFakeSelfTimers } from "./clock-stubs";
+import { createShareController } from "../src/background/share-controller";
+import { createRoomRefreshController } from "../src/background/room-refresh-controller";
 import { createRoomSessionController } from "../src/background/room-session-controller";
 import { getActivePendingLocalShareUrl } from "../src/background/room-state";
 import { setLocaleForTests } from "../src/shared/i18n";
 
 function createControllerHarness(options?: {
   bootstrapRoomStateTimeoutMs?: number;
+  realShares?: boolean;
   onConnect?: () => void;
   canReuseSocketForJoin?: () => boolean;
   persistState?: (callCount: number) => Promise<void> | void;
@@ -44,7 +48,27 @@ function createControllerHarness(options?: {
   let notifyAllCalls = 0;
   let resetReconnectCalls = 0;
 
+  const roomRefresh = createRoomRefreshController({
+    connectionState: runtimeState.connection,
+    roomSessionState: runtimeState.room,
+    sendToServer: (message) => sendToServerCalls.push(message),
+    getMonotonicNow: options?.getMonotonicNow,
+  });
+  const sharing = createShareController({
+    connectionState: runtimeState.connection,
+    roomSessionState: runtimeState.room,
+    shareState: runtimeState.share,
+    onShareSettled: roomRefresh.onShareSettled,
+    sendToServer: (message) => sendToServerCalls.push(message),
+    nextSeq: () => 1,
+    log: () => {},
+    connect: async () => {},
+    persistState: async () => {},
+    notifyAll: () => {},
+    rememberSharedSourceTab: () => {},
+  });
   const controller = createRoomSessionController({
+    roomRefresh,
     connectionState: runtimeState.connection,
     roomSessionState: runtimeState.room,
     shareState: runtimeState.share,
@@ -126,10 +150,13 @@ function createControllerHarness(options?: {
     shareToastTtlMs: 8_000,
     getMonotonicNow: options?.getMonotonicNow,
     bootstrapRoomStateTimeoutMs: options?.bootstrapRoomStateTimeoutMs,
+    ...(options?.realShares ? sharing : {}),
   });
 
   return {
     runtimeState,
+    sharing,
+    roomRefresh,
     controller,
     sendToServerCalls,
     notifyContentMessages,
@@ -443,6 +470,7 @@ test("room session controller confirms pending local share and notifies content 
     members: [{ id: "member-3", name: "Alice" }],
   };
 
+  harness.runtimeState.room.roomCode = "ROOM03";
   await harness.controller.handleServerMessage({
     type: "room:state",
     payload: nextRoomState,
@@ -941,6 +969,7 @@ test("anchors an incoming room state on arrival, not after the work it triggers"
     },
   });
 
+  harness.runtimeState.room.roomCode = "ROOM05";
   await harness.controller.handleServerMessage({
     type: "room:state",
     payload: {
@@ -977,6 +1006,7 @@ test("a snapshot the server reported as stale anchors before it arrived", async 
     getMonotonicNow: () => monotonicNow,
   });
 
+  harness.runtimeState.room.roomCode = "ROOM12";
   await harness.controller.handleServerMessage({
     type: "room:state",
     payload: {
@@ -1028,6 +1058,7 @@ test("a room state without a playback age anchors at arrival", async () => {
     getMonotonicNow: () => monotonicNow,
   });
 
+  harness.runtimeState.room.roomCode = "ROOM13";
   await harness.controller.handleServerMessage({
     type: "room:state",
     payload: {
@@ -1114,6 +1145,7 @@ test("drops a room state that a later one superseded while it awaited", async ()
     },
   });
 
+  harness.runtimeState.room.roomCode = "ROOM08";
   await harness.controller.handleServerMessage({
     type: "room:state",
     payload: {
@@ -1153,6 +1185,7 @@ test("marks the arrival before the state is observable or anything awaits", asyn
     },
   });
 
+  harness.runtimeState.room.roomCode = "ROOM09";
   await harness.controller.handleServerMessage({
     type: "room:state",
     payload: {
@@ -1252,6 +1285,7 @@ test("takes the pending-share verdict from the share controller, not a wall-cloc
   // asking the owner flips the answer.
   harness.runtimeState.share.pendingLocalShareExpiresAt = Date.now() - 60_000;
 
+  harness.runtimeState.room.roomCode = "ROOM11";
   await harness.controller.handleServerMessage({
     type: "room:state",
     payload: {
@@ -1290,6 +1324,7 @@ test("expires the pending share toast on the monotonic clock", async () => {
   };
 
   // Creates the pending toast with an 8s TTL (`shareToastTtlMs` in the harness).
+  harness.runtimeState.room.roomCode = "ROOM12";
   await harness.controller.handleServerMessage({
     type: "room:state",
     payload: {
@@ -1371,6 +1406,9 @@ function playbackDelta(
 }
 function deltaHarness(options?: Parameters<typeof createControllerHarness>[0]) {
   const h = createControllerHarness(options);
+  h.runtimeState.connection.socket = {
+    readyState: WebSocket.OPEN,
+  } as WebSocket;
   h.runtimeState.room.roomCode = "ABC123";
   h.runtimeState.room.memberToken = "my-token";
   h.runtimeState.connection.connected = true;
@@ -1528,5 +1566,313 @@ test("a queued playback refresh cannot outlive its baseline or connection", asyn
     now += 3000;
     t.mock.timers.tick(3000);
     assert.equal(h.sendToServerCalls.length, 1, mode);
+  }
+});
+
+test("an unanswered final pause retries without another playback event", async (t) => {
+  const advance = installMonotonicTimers(t);
+  for (const unversioned of [false, true]) {
+    const h = deltaHarness();
+    const paused = playbackDelta(4);
+    paused.payload.playback.playState = "paused";
+    await h.controller.handleServerMessage(paused);
+    // Once this socket has advertised a revision, an unversioned full state
+    // cannot prove it includes the missing pause.
+    if (unversioned)
+      await h.controller.handleServerMessage({
+        type: "room:state",
+        payload: baseline,
+      });
+    assert.equal(h.runtimeState.room.roomState, null);
+    assert.equal(h.sendToServerCalls.length, 1);
+    advance(3_000);
+    assert.equal(h.sendToServerCalls.length, 2);
+    await h.controller.handleServerMessage({
+      type: "room:state",
+      payload: {
+        ...baseline,
+        roomVersion: 4,
+        playback: paused.payload.playback,
+      },
+    });
+    assert.equal(h.runtimeState.room.roomState?.playback?.playState, "paused");
+    advance(60_000);
+    assert.equal(h.sendToServerCalls.length, 2);
+  }
+});
+
+test("a rejoin missing its bootstrap refreshes with the new token even with cached state", async (t) => {
+  const advance = installMonotonicTimers(t);
+  const h = deltaHarness();
+  h.runtimeState.room.roomState = baseline;
+  h.controller.sendJoinRequest("ABC123", "join");
+  await h.controller.handleServerMessage({
+    type: "room:joined",
+    payload: { roomCode: "ABC123", memberId: "member", memberToken: "renewed" },
+  });
+  assert.equal(h.sendToServerCalls.length, 1);
+  advance(3_000);
+  assert.deepEqual(h.sendToServerCalls[1], {
+    type: "sync:request",
+    payload: { memberToken: "renewed" },
+  });
+  await h.controller.handleServerMessage({
+    type: "room:state",
+    payload: baseline,
+  });
+  assert.equal(h.runtimeState.room.awaitingFreshRoomState, false);
+  advance(60_000);
+  assert.equal(h.sendToServerCalls.length, 2);
+});
+
+test("an earlier full reply cannot satisfy a later tab after a missed push, including legacy servers", async (t) => {
+  const advance = installMonotonicTimers(t);
+  for (const version of [undefined, 1]) {
+    const h = deltaHarness();
+    h.roomRefresh.requestRead();
+    h.roomRefresh.requestRead();
+    // A repair arriving after a tab read must not weaken the queued read.
+    if (version) await h.controller.handleServerMessage(playbackDelta(version));
+    await h.controller.handleServerMessage({
+      type: "room:state",
+      payload: { ...baseline, roomVersion: version },
+    });
+    assert.equal(h.sendToServerCalls.length, 1);
+    advance(3_000);
+    assert.equal(h.sendToServerCalls.length, 2);
+    await h.controller.handleServerMessage({
+      type: "room:state",
+      payload: {
+        ...baseline,
+        roomVersion: version ? 2 : undefined,
+        sharedVideo: null,
+      },
+    });
+    assert.equal(h.runtimeState.room.roomState?.sharedVideo, null);
+    advance(60_000);
+    assert.equal(h.sendToServerCalls.length, 2);
+  }
+});
+
+test("a refresh shares the existing error path and does not poll after a lost reply", async (t) => {
+  const advance = installMonotonicTimers(t);
+  const h = deltaHarness();
+  h.roomRefresh.requestRead();
+  await h.controller.handleServerMessage({
+    type: "error",
+    payload: { code: "rate_limited", message: "limited" },
+  });
+  assert.ok(h.runtimeState.connection.lastError);
+  advance(3_000);
+  assert.equal(h.sendToServerCalls.length, 2);
+  assert.ok(h.runtimeState.connection.lastError);
+  advance(60_000);
+  assert.equal(h.sendToServerCalls.length, 2);
+  // The late reply clears the connection error. A subsequent successful
+  // single read needs no extra request.
+  await h.controller.handleServerMessage({
+    type: "room:state",
+    payload: baseline,
+  });
+  assert.equal(h.runtimeState.connection.lastError, null);
+  h.roomRefresh.requestRead();
+  assert.equal(h.sendToServerCalls.length, 3);
+  await h.controller.handleServerMessage({
+    type: "room:state",
+    payload: baseline,
+  });
+  advance(60_000);
+  assert.equal(h.sendToServerCalls.length, 3);
+});
+
+test("a new room keeps the socket budget and rejects the previous room's late reply", async (t) => {
+  const advance = installMonotonicTimers(t);
+  const h = deltaHarness();
+  h.roomRefresh.requestRead();
+  h.roomRefresh.requestRead();
+  await h.controller.clearCurrentRoomContext("switch");
+  await h.controller.handleServerMessage({
+    type: "room:state",
+    payload: baseline,
+  });
+  assert.equal(h.runtimeState.room.roomCode, null);
+  await h.controller.handleServerMessage({
+    type: "room:created",
+    payload: {
+      roomCode: "NEW123",
+      joinToken: "join",
+      memberId: "new",
+      memberToken: "new-token",
+    },
+  });
+  await h.controller.handleServerMessage({
+    type: "room:state",
+    payload: baseline,
+  });
+  assert.equal(h.runtimeState.room.roomCode, "NEW123");
+  assert.equal(h.runtimeState.room.awaitingFreshRoomState, true);
+  h.roomRefresh.requestRead();
+  assert.equal(h.sendToServerCalls.length, 1);
+  advance(3_000);
+  assert.deepEqual(h.sendToServerCalls[1], {
+    type: "sync:request",
+    payload: { memberToken: "new-token" },
+  });
+  h.roomRefresh.requestRead();
+  h.runtimeState.connection.socketGeneration++;
+  h.roomRefresh.requestRead();
+  assert.equal(h.sendToServerCalls.length, 3);
+  await h.controller.handleServerMessage({
+    type: "room:state",
+    payload: { ...baseline, roomCode: "NEW123" },
+  });
+  advance(60_000);
+  assert.equal(h.sendToServerCalls.length, 3);
+});
+
+test("a delayed first read cannot consume the retry for an overlapping read", async (t) => {
+  const advance = installMonotonicTimers(t);
+  for (const bothReplied of [false, true]) {
+    const h = deltaHarness();
+    const old = {
+      type: "room:state",
+      payload: { ...baseline, roomVersion: 2 },
+    } as const;
+    const paused = playbackDelta(3);
+    paused.payload.playback.playState = "paused";
+    const latest = {
+      type: "room:state",
+      payload: {
+        ...baseline,
+        roomVersion: 3,
+        playback: paused.payload.playback,
+      },
+    } as const;
+    await h.controller.handleServerMessage(old);
+    h.roomRefresh.requestRead();
+    advance(500);
+    h.roomRefresh.requestRead();
+    advance(2500);
+    assert.equal(h.sendToServerCalls.length, 2);
+    advance(10);
+    await h.controller.handleServerMessage(old);
+    if (bothReplied) await h.controller.handleServerMessage(latest);
+    advance(2990);
+    assert.equal(h.sendToServerCalls.length, bothReplied ? 2 : 3);
+    if (!bothReplied) await h.controller.handleServerMessage(latest);
+    assert.equal(h.runtimeState.room.roomState?.playback?.playState, "paused");
+    advance(60_000);
+    assert.equal(h.sendToServerCalls.length, bothReplied ? 2 : 3);
+  }
+});
+
+const localVideo = {
+  videoId: "BV199W9zEEcH",
+  url: "https://www.bilibili.com/video/BV199W9zEEcH",
+  title: "B",
+};
+const peerVideo = {
+  videoId: "BV1g3411i7pF",
+  url: "https://www.bilibili.com/video/BV1g3411i7pF",
+  title: "C",
+};
+const peerState = {
+  type: "room:state",
+  payload: { ...baseline, sharedVideo: peerVideo, roomVersion: 4 },
+} as const;
+
+test("an acknowledged queued share releases a suppressed newer snapshot after the marker expires", async (t) => {
+  const advance = installMonotonicTimers(t);
+  const timers = installFakeSelfTimers();
+  t.after(timers.restore);
+  const h = deltaHarness({ realShares: true });
+  h.runtimeState.room.awaitingFreshRoomState = true;
+  h.controller.sendJoinRequest("ABC123", "join");
+  const pending = h.sharing.requestManualShare(async () => ({
+    ok: true,
+    tabId: 1,
+    payload: { video: localVideo, playback: null },
+  }));
+  await nextTurn();
+  await h.controller.handleServerMessage({
+    type: "room:joined",
+    payload: {
+      roomCode: "ABC123",
+      memberId: "new",
+      memberToken: "fresh",
+      serverProtocolVersion: 8,
+    },
+  });
+  await h.controller.handleServerMessage({
+    type: "room:state",
+    payload: { ...baseline, roomVersion: 2 },
+  });
+  await h.controller.handleServerMessage({
+    type: "video:share-result",
+    payload: { shareRequestId: 1, accepted: true },
+  });
+  assert.deepEqual(await pending, { ok: true, outcome: "confirmed" });
+  await h.controller.handleServerMessage(peerState);
+  // A late snapshot for our own write must not discharge the newer C.
+  await h.controller.handleServerMessage({
+    type: "room:state",
+    payload: { ...baseline, sharedVideo: localVideo, roomVersion: 3 },
+  });
+  assert.equal(h.runtimeState.room.awaitingFreshRoomState, true);
+  for (let i = 0; i < 2; i++) {
+    advance(3_000);
+    await h.controller.handleServerMessage(peerState);
+  }
+  const before = h.sendToServerCalls.length;
+  advance(4_000);
+  timers.runAll();
+  assert.deepEqual(h.sendToServerCalls[before], {
+    type: "sync:request",
+    payload: { memberToken: "fresh" },
+  });
+  await h.controller.handleServerMessage(peerState);
+  assert.equal(h.runtimeState.room.awaitingFreshRoomState, false);
+  assert.equal(h.runtimeState.room.roomState?.sharedVideo?.title, "C");
+  advance(60_000);
+  assert.equal(h.sendToServerCalls.length, before + 1);
+});
+
+test("a superseding share retains suppressed work until settled and never forwards it to a new socket", async (t) => {
+  const timers = installFakeSelfTimers();
+  t.after(timers.restore);
+  for (const mode of ["rejected", "accepted", "superseded"]) {
+    const h = deltaHarness({ realShares: true });
+    h.sharing.onRoomEstablished(8);
+    const start = () =>
+      h.sharing.requestManualShare(async () => ({
+        ok: true,
+        tabId: 1,
+        payload: { video: localVideo, playback: null },
+      }));
+    const first = start();
+    await nextTurn();
+    await h.controller.handleServerMessage(peerState);
+    const replacement = start();
+    assert.equal((await first).ok, false);
+    await nextTurn();
+    assert.equal(h.sendToServerCalls.length, 2);
+    if (mode === "accepted") {
+      await h.controller.handleServerMessage({
+        type: "room:state",
+        payload: { ...baseline, roomVersion: 5, sharedVideo: localVideo },
+      });
+    }
+    if (mode === "superseded") {
+      h.runtimeState.connection.socketGeneration++;
+      h.controller.onSocketClosed();
+      h.sharing.clearPendingLocalShare("close");
+    } else {
+      await h.controller.handleServerMessage({
+        type: "video:share-result",
+        payload: { shareRequestId: 2, accepted: mode === "accepted" },
+      });
+    }
+    assert.equal((await replacement).ok, mode === "accepted");
+    assert.equal(h.sendToServerCalls.length, mode === "rejected" ? 3 : 2, mode);
   }
 });

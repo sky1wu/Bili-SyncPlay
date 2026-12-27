@@ -86,6 +86,7 @@ export interface ShareController {
 
 export function createShareController(args: {
   nextSeq: () => number;
+  onShareSettled: (missedBootstrap: boolean) => void;
   connectionState: ConnectionState;
   roomSessionState: RoomSessionState;
   shareState: ShareState;
@@ -229,27 +230,23 @@ export function createShareController(args: {
     // A queued share can suppress the rejoin bootstrap snapshot. On
     // rejection there may never be another broadcast in an idle room.
     const missedBootstrap =
-      manual?.phase === "sent" && room.awaitingFreshRoomState;
+      manual?.phase === "sent" &&
+      args.shareState.pendingLocalShareGeneration ===
+        connection.socketGeneration &&
+      room.awaitingFreshRoomState;
     connection.lastError = error;
     if (!room.roomCode && !room.pendingJoinRoomCode)
       room.awaitingFreshRoomState = false;
-    clearPendingLocalShare("share failed", {
-      ok: false,
-      error,
-      ...(outcome ? { outcome } : {}),
-    });
+    settlePendingLocalShare(
+      "share failed",
+      {
+        ok: false,
+        error,
+        ...(outcome ? { outcome } : {}),
+      },
+      missedBootstrap,
+    );
     args.notifyAll();
-    if (
-      missedBootstrap &&
-      room.memberToken &&
-      connection.connected &&
-      isSocketWritable(connection.socket)
-    ) {
-      args.sendToServer({
-        type: "sync:request",
-        payload: { memberToken: room.memberToken },
-      });
-    }
   }
 
   // Auto-share only needs local dispatch status. Its retry/advance policy is
@@ -442,7 +439,7 @@ export function createShareController(args: {
     manual = null;
     attempt.resolve({ ok: true, outcome });
     if (attempt.phase === "snapshot")
-      clearPendingLocalShare("share snapshot already received");
+      settlePendingLocalShare("share snapshot already received");
     args.notifyAll();
   }
 
@@ -452,7 +449,7 @@ export function createShareController(args: {
       if (manual.phase === "sent") manual.phase = "snapshot";
       return;
     }
-    clearPendingLocalShare("share snapshot received");
+    settlePendingLocalShare("share snapshot received");
   }
 
   function resetRoomLifecycleTransientState(
@@ -463,6 +460,17 @@ export function createShareController(args: {
     supportsReceipts = false;
     clearPendingLocalShare(reason);
     args.shareState.pendingShareToast = null;
+  }
+
+  // A replacement inherits any suppressed snapshot. A teardown discards it.
+  // Only a settled share releases the read into the same live membership.
+  function settlePendingLocalShare(
+    reason: string,
+    result?: ShareVideoResult,
+    missedBootstrap = false,
+  ) {
+    clearPendingLocalShare(reason, result);
+    args.onShareSettled(missedBootstrap);
   }
 
   function clearPendingLocalShare(
@@ -529,7 +537,7 @@ export function createShareController(args: {
     if (deadline !== null && monotonicNow() >= deadline) {
       if (manual) failShare(t("pageShareTimeout"), "unconfirmed");
       else {
-        clearPendingLocalShare("share confirmation timed out");
+        settlePendingLocalShare("share confirmation timed out");
         args.notifyAll();
       }
     }

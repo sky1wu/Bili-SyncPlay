@@ -1,6 +1,8 @@
 import type { AnnouncementView } from "../src/shared/announcement";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { installMonotonicTimers } from "./clock-stubs";
+import { createRoomRefreshController } from "../src/background/room-refresh-controller";
 import { createPlaybackSequence } from "../src/background/playback-sequence";
 import { createMessageController } from "../src/background/message-controller";
 import type { RoomState } from "@bili-syncplay/protocol";
@@ -108,6 +110,7 @@ function createControllerHarness(
   // their intent; tests exercising the CLOSING micro-window pass an explicit
   // socket with a non-OPEN `readyState`.
   const connectionState = {
+    socketGeneration: 1,
     connected: connectionStateInput.connected,
     lastError: connectionStateInput.lastError,
     socket:
@@ -118,6 +121,7 @@ function createControllerHarness(
           : null,
   };
   const roomSessionState = {
+    pendingJoinRequestSent: false,
     awaitingFreshRoomState: false,
     ...(overrides.roomSessionState ?? {
       roomCode: "ROOM01",
@@ -138,7 +142,13 @@ function createControllerHarness(
   };
 
   let seq = 100;
+  const roomRefresh = createRoomRefreshController({
+    connectionState,
+    roomSessionState,
+    sendToServer: (message) => calls.sendToServer.push(message),
+  });
   const controller = createMessageController({
+    requestRoomRefresh: roomRefresh.requestRead,
     nextSeq: () => ++seq,
     announcementController: overrides.announcementController ?? {
       getVisible: () => null,
@@ -305,6 +315,7 @@ function createControllerHarness(
   return {
     controller,
     calls,
+    roomRefresh,
     connectionState,
     roomSessionState,
     popupState,
@@ -1749,11 +1760,12 @@ const GET_ROOM_STATE = { type: "content:get-room-state" } as const;
 /** Send one `content:get-room-state` and return the response. */
 async function getRoomState(
   harness: ReturnType<typeof createControllerHarness>,
+  id = 123,
 ): Promise<unknown> {
   let response: unknown;
   await harness.controller.handleRuntimeMessage(
     GET_ROOM_STATE,
-    createSender({ id: 123 }),
+    createSender({ id }),
     (value) => {
       response = value;
     },
@@ -1761,24 +1773,25 @@ async function getRoomState(
   return response;
 }
 
-test("message controller always refreshes room state on content:get-room-state", async () => {
-  // #229 was fixed by stopping the CALLER from spinning, not by suppressing the
-  // forward here. Suppressing it locally is what stranded clients on stale
-  // snapshots: the server can silently fail to push, and a dropped
-  // `sync:request` is indistinguishable from a satisfied one, so no local
-  // predicate can decide the cache is still authoritative. A cached room state
-  // present or absent, this must reach the server every time.
+test("eight tabs share a refresh and each gets the cached state immediately", async () => {
   const cached = createControllerHarness();
-  await getRoomState(cached);
-  const response = await getRoomState(cached);
-
+  const replies = await Promise.all(
+    Array.from({ length: 8 }, (_, id) => getRoomState(cached, id)),
+  );
+  for (const reply of replies) {
+    assert.deepEqual(reply, {
+      ok: true,
+      roomState: cached.roomSessionState.roomState,
+      memberId: "member-1",
+      roomCode: "ROOM01",
+    });
+  }
   assert.deepEqual(cached.syncRequests(), [
     { type: "sync:request", payload: { memberToken: "member-token-1" } },
-    { type: "sync:request", payload: { memberToken: "member-token-1" } },
   ]);
-  assert.equal((response as { ok: boolean }).ok, true);
-  assert.equal((response as { roomCode: string }).roomCode, "ROOM01");
+});
 
+test("an empty cache still starts a refresh shared by all tabs", async () => {
   const uncached = createControllerHarness({
     roomSessionState: {
       roomCode: "ROOM01",
@@ -1789,8 +1802,43 @@ test("message controller always refreshes room state on content:get-room-state",
     },
   });
   const uncachedResponse = await getRoomState(uncached);
+  await getRoomState(uncached, 456);
   assert.equal(uncached.syncRequests().length, 1);
   assert.equal((uncachedResponse as { ok: boolean }).ok, false);
+});
+
+test("serial loads share the socket budget even when every request succeeds immediately", async (t) => {
+  const advance = installMonotonicTimers(t);
+  const h = createControllerHarness();
+  for (let id = 0; id < 8; id++) {
+    await getRoomState(h, id);
+    assert.equal(h.syncRequests().length, id < 7 ? 1 : 2);
+    h.roomRefresh.receiveFullState("applied");
+    advance(450, -10_000);
+  }
+  // The last page opened just after the second send. Even if its cached
+  // snapshot applied successfully and it never asks again, it gets a read.
+  advance(2550);
+  assert.equal(h.syncRequests().length, 3);
+  h.roomRefresh.receiveFullState("applied");
+  advance(60_000);
+  assert.equal(h.syncRequests().length, 3);
+});
+
+test("hydration never uses a previous token during rejoin or a closing socket", async () => {
+  const h = createControllerHarness();
+  h.roomSessionState.pendingJoinRequestSent = true;
+  await getRoomState(h);
+  h.roomSessionState.pendingJoinRequestSent = false;
+  h.connectionState.socket = { readyState: WebSocket.CLOSING } as WebSocket;
+  await getRoomState(h);
+  assert.deepEqual(h.syncRequests(), []);
+  h.connectionState.socket = { readyState: WebSocket.OPEN } as WebSocket;
+  h.roomSessionState.memberToken = "renewed";
+  await getRoomState(h);
+  assert.deepEqual(h.syncRequests(), [
+    { type: "sync:request", payload: { memberToken: "renewed" } },
+  ]);
 });
 
 test("message controller does not request a sync while offline", async () => {

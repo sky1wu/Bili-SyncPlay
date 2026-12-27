@@ -48,7 +48,7 @@ export function getNextPopupRoomTrackingState(
   | "lastKnownRoomCode"
   | "lastRoomEnteredAt"
   | "localRoomEntryPending"
-> {
+> & { localStatusMessage?: null } {
   const enteredRoomFromLocalAction =
     !currentState.lastKnownRoomCode &&
     Boolean(nextState.roomCode) &&
@@ -58,6 +58,10 @@ export function getNextPopupRoomTrackingState(
       Boolean(currentState.lastKnownPendingJoinRoomCode));
 
   return {
+    ...(currentState.lastKnownRoomCode &&
+    currentState.lastKnownRoomCode !== nextState.roomCode
+      ? { localStatusMessage: null }
+      : {}),
     lastKnownPendingCreateRoom: nextState.pendingCreateRoom,
     lastKnownPendingJoinRoomCode: nextState.pendingJoinRoomCode,
     lastKnownRoomCode: nextState.roomCode,

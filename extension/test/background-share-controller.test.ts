@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createRoomRefreshController } from "../src/background/room-refresh-controller";
 import { PROTOCOL_VERSION, type ClientMessage } from "@bili-syncplay/protocol";
 import { createBackgroundRuntimeState } from "../src/background/runtime-state";
 import { createShareController } from "../src/background/share-controller";
-import { installClockStubs, installFakeSelfTimers } from "./clock-stubs";
+import {
+  installClockStubs,
+  installFakeSelfTimers,
+  installMonotonicTimers,
+} from "./clock-stubs";
 
 // Node < 22 has no global WebSocket; production `isSocketWritable` reads
 // `WebSocket.OPEN`. Provide the readyState statics so these unit tests run on
@@ -38,7 +43,13 @@ function createControllerHarness() {
   let notifyAllCalls = 0;
 
   let seq = 100;
+  const roomRefresh = createRoomRefreshController({
+    connectionState: runtimeState.connection,
+    roomSessionState: runtimeState.room,
+    sendToServer: (message) => sendToServerCalls.push(message),
+  });
   const controller = createShareController({
+    onShareSettled: roomRefresh.onShareSettled,
     nextSeq: () => ++seq,
     connectionState: runtimeState.connection,
     roomSessionState: runtimeState.room,
@@ -61,6 +72,7 @@ function createControllerHarness() {
 
   return {
     runtimeState,
+    roomRefresh,
     controller,
     sendToServerCalls,
     rememberedSharedTabs,
@@ -813,6 +825,31 @@ test("rejection while waiting for a suppressed rejoin snapshot requests fresh st
   assert.equal((await pending).ok, false);
   assert.equal(h.controller.hasActivePendingLocalShare(), false);
   assert.deepEqual(h.sendToServerCalls[1], {
+    type: "sync:request",
+    payload: { memberToken: "member-token-1" },
+  });
+});
+
+test("a rejected share uses the same refresh budget as tab hydration", async (t) => {
+  const advance = installMonotonicTimers(t);
+  const h = setupManualShare(t);
+  h.runtimeState.room.awaitingFreshRoomState = true;
+  h.roomRefresh.requestRead();
+  const pending = h.start();
+  await Promise.resolve();
+  h.controller.handleShareReply({
+    type: "error",
+    payload: {
+      shareRequestId: h.requestId(1),
+      code: "rate_limited",
+      message: "limited",
+    },
+  });
+  assert.equal((await pending).ok, false);
+  assert.ok(h.runtimeState.connection.lastError);
+  assert.equal(h.sendToServerCalls.length, 2);
+  advance(3000);
+  assert.deepEqual(h.sendToServerCalls[2], {
     type: "sync:request",
     payload: { memberToken: "member-token-1" },
   });

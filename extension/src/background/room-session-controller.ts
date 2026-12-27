@@ -4,6 +4,7 @@ import type {
   ServerMessage,
   ClientMessage,
 } from "@bili-syncplay/protocol";
+import type { RoomRefreshController } from "./room-refresh-controller";
 import type { ShareController } from "./share-controller";
 import { PROTOCOL_VERSION } from "@bili-syncplay/protocol";
 import type { BackgroundToContentMessage } from "../shared/messages";
@@ -33,7 +34,6 @@ type PendingMemberDelta = {
 
 // Driven by incoming playback, so idle rooms never poll.
 const FULL_REFRESH_INTERVAL_MS = 60_000;
-const REFRESH_RETRY_MS = 3_000;
 const DEFAULT_BOOTSTRAP_ROOM_STATE_TIMEOUT_MS = 5_000;
 
 export interface RoomSessionController {
@@ -51,6 +51,7 @@ export interface RoomSessionController {
 
 export function createRoomSessionController(args: {
   connectionState: ConnectionState;
+  roomRefresh: RoomRefreshController;
   roomSessionState: RoomSessionState;
   shareState: ShareState;
   log: (
@@ -116,40 +117,6 @@ export function createRoomSessionController(args: {
   // yet be applied. A full read can be overtaken while loading membership.
   let roomVersion: number | undefined;
   let lastFullAt = 0;
-  let lastRefreshAt = -Infinity;
-
-  let refreshTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
-
-  function cancelQueuedRefresh(): void {
-    if (refreshTimer !== null) globalThis.clearTimeout(refreshTimer);
-    refreshTimer = null;
-  }
-
-  function requestFullState(now: number): void {
-    const { memberToken, roomCode } = args.roomSessionState;
-    if (!memberToken || !roomCode) return;
-    const remaining = lastRefreshAt + REFRESH_RETRY_MS - now;
-    if (remaining > 0) {
-      // A pause may be the last frame. Coalesce requests at the trailing
-      // edge too, without depending on another heartbeat to wake us up.
-      if (refreshTimer !== null) return;
-      const { socketGeneration } = args.connectionState;
-      refreshTimer = globalThis.setTimeout(() => {
-        refreshTimer = null;
-        if (
-          args.connectionState.connected &&
-          args.connectionState.socketGeneration === socketGeneration &&
-          args.roomSessionState.roomCode === roomCode &&
-          args.roomSessionState.memberToken === memberToken
-        )
-          requestFullState(monotonicNow());
-      }, Math.ceil(remaining));
-      return;
-    }
-    cancelQueuedRefresh();
-    lastRefreshAt = now;
-    args.sendToServer({ type: "sync:request", payload: { memberToken } });
-  }
 
   function clearPendingMemberDeltas(): void {
     pendingMemberDeltas = [];
@@ -238,11 +205,10 @@ export function createRoomSessionController(args: {
   }
 
   function stopWaitingForBootstrapRoomState(resetBaseline = true): void {
-    cancelQueuedRefresh();
     if (resetBaseline) {
+      args.roomRefresh.cancel();
       roomVersion = undefined;
       lastFullAt = 0;
-      lastRefreshAt = -Infinity;
     }
     waitingForBootstrapRoomState = false;
     args.roomSessionState.awaitingFreshRoomState = false;
@@ -328,6 +294,7 @@ export function createRoomSessionController(args: {
   function startWaitingForBootstrapRoomState(): void {
     stopWaitingForBootstrapRoomState();
     waitingForBootstrapRoomState = true;
+    args.roomRefresh.awaitBootstrap();
     args.roomSessionState.awaitingFreshRoomState = true;
     bootstrapRoomStateGeneration += 1;
     const generation = bootstrapRoomStateGeneration;
@@ -399,6 +366,7 @@ export function createRoomSessionController(args: {
   }
 
   function onSocketClosed(): void {
+    args.roomRefresh.cancel();
     // A stored room rejoins on the next socket. Only a popup join has a
     // caller and no stored credentials with which to reconnect.
     if (pendingJoin) {
@@ -416,13 +384,13 @@ export function createRoomSessionController(args: {
       case "room:created":
         if (pendingJoin) return;
         clearPendingMemberDeltas();
-        startWaitingForBootstrapRoomState();
         finishJoin();
         args.roomSessionState.roomCode = message.payload.roomCode;
         args.roomSessionState.joinToken = message.payload.joinToken;
         args.roomSessionState.memberToken = message.payload.memberToken;
         args.roomSessionState.memberId = message.payload.memberId;
         args.connectionState.lastError = null;
+        startWaitingForBootstrapRoomState();
         syncProfileAfterRoomEstablished();
         args.onRoomEstablished(message.payload.serverProtocolVersion);
         await args.persistState();
@@ -437,7 +405,6 @@ export function createRoomSessionController(args: {
         )
           return;
         clearPendingMemberDeltasExceptRoom(message.payload.roomCode);
-        startWaitingForBootstrapRoomState();
         args.roomSessionState.roomCode = message.payload.roomCode;
         args.roomSessionState.joinToken =
           args.roomSessionState.pendingJoinToken ??
@@ -446,6 +413,7 @@ export function createRoomSessionController(args: {
         args.roomSessionState.memberId = message.payload.memberId;
         args.connectionState.lastError = null;
         finishJoin();
+        startWaitingForBootstrapRoomState();
         syncProfileAfterRoomEstablished();
         args.onRoomEstablished(message.payload.serverProtocolVersion);
         await args.persistState();
@@ -456,15 +424,19 @@ export function createRoomSessionController(args: {
         // Only room:joined establishes the requested membership and token.
         if (pendingJoin) return;
         const {
+          roomCode,
+          playback,
           playbackAgeMs,
           relayElapsedMs,
           roomVersion: version,
         } = message.payload;
+        // A delayed read can cross a room change on the same socket.
+        // Only the active room's snapshot can settle its refresh.
+        if (roomCode !== args.roomSessionState.roomCode) return;
         let state: RoomState;
         const current = args.roomSessionState.roomState;
         if (message.type === "room:playback-updated") {
-          const { roomCode, playback, roomVersion: revision } = message.payload;
-          if (roomCode !== args.roomSessionState.roomCode) return;
+          const { roomVersion: revision } = message.payload;
           if (roomVersion !== undefined && revision <= roomVersion) return;
           const sharedUrl = args.normalizeUrl(current?.sharedVideo?.url);
           if (
@@ -476,7 +448,7 @@ export function createRoomSessionController(args: {
             sharedUrl !== args.normalizeUrl(playback.url)
           ) {
             roomVersion = revision;
-            requestFullState(receivedAtMs);
+            args.roomRefresh.requestRepair();
             return;
           }
           // A dropped share of the same URL or a profile update is invisible
@@ -485,20 +457,19 @@ export function createRoomSessionController(args: {
             (roomVersion !== undefined && revision > roomVersion + 1) ||
             receivedAtMs - lastFullAt >= FULL_REFRESH_INTERVAL_MS
           ) {
-            requestFullState(receivedAtMs);
+            args.roomRefresh.requestRepair();
           }
           state = { ...current, playback };
         } else {
-          const { roomCode, sharedVideo, members, playback } = message.payload;
+          const { sharedVideo, members } = message.payload;
           // A full read can finish after a newer delta. Equal revisions still
           // carry authoritative membership and share ownership.
           if (
-            args.roomSessionState.roomCode === roomCode &&
-            version !== undefined &&
             roomVersion !== undefined &&
-            version < roomVersion
+            (version === undefined || version < roomVersion)
           ) {
-            requestFullState(receivedAtMs);
+            args.roomRefresh.receiveFullState("discarded");
+            args.roomRefresh.requestRepair();
             return;
           }
           state = { roomCode, sharedVideo, members, playback };
@@ -672,6 +643,11 @@ export function createRoomSessionController(args: {
     });
 
     if (decision.kind === "ignore-stale") {
+      // A newer share can win while the local marker is waiting for a
+      // snapshot that never arrives. Keep its revision and recover on release.
+      roomVersion = delivery.version;
+      if (!delivery.delta) args.roomRefresh.receiveFullState("discarded");
+      args.roomRefresh.deferUntilShareSettles();
       args.log(
         "background",
         `Ignored stale room state while waiting for ${args.shareState.pendingLocalShareUrl}; received ${nextState.sharedVideo?.url ?? "none"}`,
@@ -695,6 +671,7 @@ export function createRoomSessionController(args: {
       : consumePendingMemberDeltas(nextState);
     if (!delivery.delta) {
       stopWaitingForBootstrapRoomState(false);
+      args.roomRefresh.receiveFullState("applied");
       lastFullAt = delivery.receivedAtMs;
     }
     roomVersion = delivery.version;
