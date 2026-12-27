@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { connectPair } from "./lib/playback-browser.mjs";
 import { createSchedule, createSteppedClock } from "./lib/weak-link.mjs";
 import { recoveryTime } from "./lib/playback-measurement.mjs";
 
@@ -87,4 +88,94 @@ test("recovery rejects stalls while both players report unpaused", () => {
     }));
     assert.equal(recoveryTime(samples, 0), null, reason);
   }
+});
+
+const ticket = { roomCode: "ROOM01", joinToken: "invite" };
+const previous = { url: "https://www.bilibili.com/video/BV1xx411c7mD" };
+const video = { url: previous.url + "?p=2" };
+
+function benchmarkPair({ sharedVideo = null, readError, shareError } = {}) {
+  const events = [];
+  const roomState = { roomCode: ticket.roomCode, sharedVideo };
+  // Credentials arrive before the owner's snapshot. The peer can still
+  // report the old video after the share has been acknowledged.
+  const ownerStates = [null, null, roomState];
+  const peerStates = [
+    roomState,
+    roomState,
+    { ...roomState, sharedVideo: video },
+  ];
+  const a = {
+    state() {
+      const state = ownerStates.shift();
+      if (state) events.push("owner ready");
+      return { ...ticket, roomState: state };
+    },
+    send(type, payload) {
+      events.push(type);
+      if (type === "create-room") return;
+      if (type === "get-active-video")
+        return readError
+          ? { ok: false, error: readError }
+          : { ok: true, payload: { video } };
+      assert.equal(type, "share-current-video");
+      assert.deepEqual(payload, {
+        confirmation: {
+          roomCode: ticket.roomCode,
+          previousUrl: sharedVideo?.url ?? null,
+          videoUrl: video.url,
+        },
+      });
+      return shareError ? { ok: false, error: shareError } : { ok: true };
+    },
+    page: {
+      click: (selector) => events.push(selector),
+      waitForFunction: () => events.push("owner playing"),
+    },
+  };
+  const b = {
+    send(type, payload) {
+      assert.deepEqual(payload, ticket);
+      events.push(type);
+    },
+    state() {
+      const state = peerStates.shift();
+      if (state.sharedVideo === video) events.push("peer received");
+      return { ...ticket, roomState: state };
+    },
+    page: { waitForFunction: () => events.push("peer playing") },
+  };
+  return { a, b, events };
+}
+
+const beforeShare = [
+  "create-room",
+  "join-room",
+  "owner ready",
+  "get-active-video",
+];
+
+test("the benchmark confirms the active video and waits for the peer before playing", async () => {
+  const { a, b, events } = benchmarkPair({ sharedVideo: previous });
+  await connectPair(a, b);
+  assert.deepEqual(events, [
+    ...beforeShare,
+    "share-current-video",
+    "peer received",
+    "#toggle",
+    "owner playing",
+    "peer playing",
+  ]);
+});
+
+test("a video change during confirmation aborts the benchmark without retrying", async () => {
+  const { a, b, events } = benchmarkPair({ shareError: "video changed" });
+  await assert.rejects(connectPair(a, b), /video changed/);
+  assert.deepEqual(events, [...beforeShare, "share-current-video"]);
+});
+
+test("an unreadable active video stops the benchmark before sharing", async () => {
+  const { a, b, events } = benchmarkPair({ readError: "tab closed" });
+  await assert.rejects(connectPair(a, b), /tab closed/);
+  assert.deepEqual(events, beforeShare);
 });
