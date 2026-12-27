@@ -1328,12 +1328,13 @@ function createIdentityService(
   roomStore: RoomStore,
   roomCode: string,
   now = () => 1_000,
+  activeRooms = createActiveRoomRegistry(now),
 ) {
   return createRoomService({
     config: getDefaultSecurityConfig(),
     persistence: getDefaultPersistenceConfig(),
     roomStore,
-    activeRooms: createActiveRoomRegistry(now),
+    activeRooms,
     generateToken: (() => {
       let id = 0;
       return () => `token-${++id}`.padEnd(16, "x");
@@ -3776,6 +3777,7 @@ test("join admission does not fail after successful action when lock expires bef
 async function playbackRace() {
   let time = 1_000;
   const store = createInMemoryRoomStore({ now: () => time });
+  const activeRooms = createActiveRoomRegistry(() => time);
   let beforeWrite: (() => Promise<void>) | undefined;
   const service = createIdentityService(
     {
@@ -3791,6 +3793,7 @@ async function playbackRace() {
     },
     "RACE01",
     () => time,
+    activeRooms,
   );
   const owner = createSession("owner");
   const guest = createSession("guest");
@@ -3818,6 +3821,7 @@ async function playbackRace() {
   const tick = { ...playing, seq: 2, currentTime: 12.2 };
   return {
     store,
+    activeRooms,
     room: shared.room,
     service,
     guest,
@@ -3945,6 +3949,132 @@ test("playback conflict: a failed retry releases the original sequence", async (
   await assert.rejects(race.submit(userPause), /retry failed/);
   assert.equal((await race.submit(userPause)).ignored, false);
 });
+
+for (const interruption of ["reconnect", "kick"] as const) {
+  test(`playback ignores a sender after a ${interruption} during its sequence claim`, async () => {
+    const race = await playbackRace();
+    const { memberId, memberToken } = race.guest;
+    assert.ok(memberId && memberToken);
+    const replacement = createSession("reconnected");
+    const claim = race.activeRooms.tryClaimMessageSlot;
+    race.activeRooms.tryClaimMessageSlot = async (...args) => {
+      const claimed = await claim(...args);
+      race.activeRooms.tryClaimMessageSlot = claim;
+      if (interruption === "kick") {
+        await race.activeRooms.evictMemberToken(
+          race.room.code,
+          memberId,
+          memberToken,
+          race.now() + 60_000,
+        );
+      } else {
+        // Another socket can reclaim the seat without advancing the version.
+        await race.service.joinRoomForSession(
+          replacement,
+          race.room.code,
+          race.room.joinToken,
+          "Bob",
+          memberToken,
+        );
+        assert.equal(replacement.memberId, memberId);
+        assert.equal(replacement.memberToken, memberToken);
+      }
+      return claimed;
+    };
+
+    const result = await race.submit(userPause);
+    assert.equal(result.ignored, true);
+    assert.deepEqual(await race.store.getRoom(race.room.code), race.room);
+    assert.equal(race.service.getPlaybackAuthority(race.room.code), null);
+
+    if (interruption === "reconnect") {
+      // The new socket owns the same member id and a separate sequence space.
+      const fresh = await race.service.updatePlaybackForSession(
+        replacement,
+        memberToken,
+        createPlayback(memberId, { ...userPause, seq: 2 }),
+      );
+      assert.equal(fresh.ignored, false);
+    }
+  });
+}
+
+for (const operation of ["video:share", "profile:update"] as const) {
+  test(`${operation} rechecks the sender after reading the write version`, async () => {
+    const now = () => 1_000;
+    const store = createInMemoryRoomStore({ now });
+    const service = createIdentityService(store, "RACE02", now);
+    const owner = createSession("owner");
+    const replacement = createSession("reconnected");
+    const { room, memberToken } = await service.createRoomForSession(
+      owner,
+      "Alice",
+    );
+    const getRoom = store.getRoom;
+    let reads = 0;
+    store.getRoom = async (...args) => {
+      const snapshot = await getRoom(...args);
+      // First read authenticates. A reconnect wins while the CAS base is read.
+      if (++reads === 2) {
+        await service.joinRoomForSession(
+          replacement,
+          room.code,
+          room.joinToken,
+          "Alice",
+          memberToken,
+        );
+      }
+      return snapshot;
+    };
+
+    const submit = (session: Session) =>
+      operation === "video:share"
+        ? service.shareVideoForSession(
+            session,
+            memberToken,
+            createSharedVideo(),
+          )
+        : service.updateProfileForSession(session, memberToken, "Renamed");
+    await assert.rejects(submit(owner), { code: "member_token_invalid" });
+    assert.equal(replacement.memberId, owner.memberId);
+    assert.deepEqual(await store.getRoom(room.code), room);
+    // A failed share must release the member-scoped claim for the new socket.
+    const fresh = await submit(replacement);
+    assert.equal(fresh.room.version, room.version + 1);
+  });
+
+  test(`${operation} cannot follow a recycled room code across a write retry`, async () => {
+    const now = () => 1_000;
+    const store = createInMemoryRoomStore({ now });
+    const service = createIdentityService(store, "RACE03", now);
+    const owner = createSession("owner");
+    const { room, memberToken } = await service.createRoomForSession(
+      owner,
+      "Alice",
+    );
+    const updateRoom = store.updateRoom;
+    store.updateRoom = async (...args) => {
+      store.updateRoom = updateRoom;
+      // Replace the room after the service read it, before the store CAS.
+      await store.deleteRoom(room);
+      await store.createRoom({
+        code: room.code,
+        joinToken: "replacement-token",
+        createdAt: now(),
+      });
+      return updateRoom(...args);
+    };
+
+    await assert.rejects(
+      operation === "video:share"
+        ? service.shareVideoForSession(owner, memberToken, createSharedVideo())
+        : service.updateProfileForSession(owner, memberToken, "Renamed"),
+      { code: "room_not_found" },
+    );
+    assert.equal((await store.getRoom(room.code))?.version, 0);
+    assert.equal(service.getPlaybackAuthority(room.code), null);
+  });
+}
 
 test("playback conflict: the sender left before the retry", async () => {
   const race = await playbackRace();

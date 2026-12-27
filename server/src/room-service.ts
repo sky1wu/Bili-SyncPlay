@@ -211,7 +211,8 @@ export type ExpiredRoomSweepCounts = {
 type JoinedRoomAccess = {
   session: Session;
   persistedRoom: PersistedRoom;
-  activeRoom: ReturnType<RuntimeStore["getOrCreateRoom"]>;
+  memberId: string;
+  memberToken: string;
 };
 
 type JoinTargetState = {
@@ -1314,7 +1315,46 @@ export function createRoomService(options: {
     }
 
     requireMemberToken(activeRoom, session, memberToken, messageType);
-    return { session, persistedRoom, activeRoom };
+    return { session, persistedRoom, memberId: session.memberId, memberToken };
+  }
+
+  // A second socket can take the same id and token without changing the
+  // version. A kick can revoke just the token. Check both local bindings
+  // after the last await before each write, including the first one (#385).
+  function isCurrentMember(access: JoinedRoomAccess): boolean {
+    const { session, persistedRoom, memberId, memberToken } = access;
+    const active = runtimeStore.getRoom(persistedRoom.code);
+    return (
+      session.roomCode === persistedRoom.code &&
+      session.memberId === memberId &&
+      session.memberToken === memberToken &&
+      active?.members.get(memberId) === session &&
+      active.memberTokens.get(memberId) === memberToken
+    );
+  }
+
+  function requireCurrentMember(access: JoinedRoomAccess): void {
+    if (!isCurrentMember(access)) {
+      throw new RoomServiceError(
+        "member_token_invalid",
+        MEMBER_TOKEN_INVALID_MESSAGE,
+        "member_token_invalid",
+      );
+    }
+  }
+
+  // A retry may refresh the version, but must never adopt a replacement
+  // room's join token. The store checks both atomically with the write.
+  function memberWriteGuard(access: JoinedRoomAccess, room: PersistedRoom) {
+    if (room.joinToken !== access.persistedRoom.joinToken) {
+      throw new RoomServiceError(
+        "room_not_found",
+        ROOM_NOT_FOUND_MESSAGE,
+        "room_not_found",
+      );
+    }
+    requireCurrentMember(access);
+    return { joinToken: room.joinToken, version: room.version };
   }
 
   /**
@@ -2492,7 +2532,7 @@ export function createRoomService(options: {
         "video:share",
       );
       const currentTime = now();
-      const actorId = session.memberId ?? session.id;
+      const actorId = access.memberId;
       const shareDedupKey = `share:${actorId}:${video.url}:${playback?.seq ?? 0}`;
       const shareDedupToken = randomUUID();
       if (
@@ -2521,7 +2561,7 @@ export function createRoomService(options: {
                   ...playback,
                   url: video.url,
                   syncIntent: undefined,
-                  actorId: session.memberId ?? session.id,
+                  actorId,
                   serverTime: currentTime,
                 }
               : {
@@ -2531,16 +2571,16 @@ export function createRoomService(options: {
                   playbackRate: 1,
                   updatedAt: currentTime,
                   serverTime: currentTime,
-                  actorId: session.memberId ?? session.id,
+                  actorId,
                   seq: 0,
                 };
             const result = await roomStore.updateRoom(
               currentRoom.code,
-              currentRoom.version,
+              memberWriteGuard(access, currentRoom),
               {
                 sharedVideo: {
                   ...video,
-                  sharedByMemberId: session.memberId ?? session.id,
+                  sharedByMemberId: actorId,
                   sharedByDisplayName: session.displayName,
                 },
                 playback: nextPlayback,
@@ -2613,7 +2653,7 @@ export function createRoomService(options: {
         memberToken,
         "playback:update",
       );
-      const playbackActorId = session.memberId ?? session.id;
+      const playbackActorId = access.memberId;
       const playbackDedupKey = `playback:${playbackActorId}:${session.id}:${playback.seq}`;
       const playbackDedupToken = randomUUID();
       const playbackCurrentTime = now();
@@ -2675,6 +2715,17 @@ export function createRoomService(options: {
       let isSteadyTick: boolean;
       let result: RoomUpdateResult;
       for (let attempt = 1; ; attempt++) {
+        if (!isCurrentMember(access)) {
+          logEvent("playback_update_ignored", {
+            roomCode: currentRoom.code,
+            sessionId: session.id,
+            actorId: playbackActorId,
+            seq: playback.seq,
+            result: "ignored",
+            reason: "stale-session",
+          });
+          return { room: null, ignored: true };
+        }
         const currentTime = now();
         nextPlayback = {
           ...playback,
@@ -2746,7 +2797,6 @@ export function createRoomService(options: {
           // followed by a tick, so only cross one proven progress write.
           if (isControl && attempt < MAX_VERSION_RETRIES) {
             const latest = await roomStore.getRoom(currentRoom.code);
-            const active = runtimeStore.getRoom(currentRoom.code);
             if (
               latest &&
               latest.joinToken === currentRoom.joinToken &&
@@ -2755,12 +2805,7 @@ export function createRoomService(options: {
               latest.playback &&
               latest.playback.actorId !== playbackActorId &&
               latest.sharedVideo &&
-              normalizeBilibiliUrl(latest.sharedVideo.url) === sharedUrl &&
-              session.roomCode === currentRoom.code &&
-              session.memberId === playbackActorId &&
-              session.memberToken === memberToken &&
-              active?.members.get(playbackActorId) === session &&
-              active.memberTokens.get(playbackActorId) === memberToken
+              normalizeBilibiliUrl(latest.sharedVideo.url) === sharedUrl
             ) {
               currentRoom = latest;
               continue;
@@ -2843,18 +2888,19 @@ export function createRoomService(options: {
         memberToken,
         "profile:update",
       );
+      requireCurrentMember(access);
       const displayNameChanged = setSessionDisplayName(session, displayName);
       let room = access.persistedRoom;
       if (
         displayNameChanged &&
-        (session.memberId ?? session.id) === access.persistedRoom.ownerMemberId
+        access.memberId === access.persistedRoom.ownerMemberId
       ) {
         const updatedRoom = await withVersionRetry(
           access.persistedRoom.code,
           async (currentRoom) => {
             const result = await roomStore.updateRoom(
               currentRoom.code,
-              currentRoom.version,
+              memberWriteGuard(access, currentRoom),
               {
                 ownerDisplayName: session.displayName,
                 lastActiveAt: now(),
