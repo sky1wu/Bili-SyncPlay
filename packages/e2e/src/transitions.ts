@@ -1,3 +1,6 @@
+import { setTimeout as wait } from "node:timers/promises";
+import { players } from "./playback.js";
+import { stableWindow, timing, type Frame } from "./oracles.js";
 import { until } from "../../../bench/spike/runtime.mjs";
 import { scenario } from "./session.js";
 import { videos } from "./site.js";
@@ -12,9 +15,12 @@ export const readiness = (["metadata", "canplay"] as const).map((mode) => {
       const { owner, member, player, peer, ops } = s;
       const inspect = await s.room();
       const positions: number[] = [];
+      const writes: number[] = [];
       await member.watchPlayback(
-        (frame: { direction: string; currentTime: number }) => {
-          if (frame.direction === "in") positions.push(frame.currentTime);
+        (frame: Pick<Frame, "direction" | "currentTime">) => {
+          (frame.direction === "in" ? positions : writes).push(
+            frame.currentTime,
+          );
         },
       );
       const open = async () => {
@@ -39,6 +45,11 @@ export const readiness = (["metadata", "canplay"] as const).map((mode) => {
         });
       } else await open();
       await ops.operation(key, async (check) => {
+        // Let the initial share's echo protection expire while the player
+        // still lacks media. Release as soon as the second seek arrives.
+        await wait(1100);
+        const read = await players(owner.page, member.page);
+        const from = writes.length;
         await player.control("Seek");
         await until(
           async () =>
@@ -79,6 +90,28 @@ export const readiness = (["metadata", "canplay"] as const).map((mode) => {
               }),
             "latest pending snapshot " + mode,
           ),
+        );
+        const steady = stableWindow({
+          minimum: 10 - timing.paused,
+          playing: false,
+          rate: 1,
+          url: videos[0].url,
+        });
+        const pair = await until(async () => {
+          const sample = await read();
+          return (
+            steady(sample) &&
+            Math.abs(sample.member.time - 10) < timing.paused &&
+            sample
+          );
+        }, "stable paused players after " + mode);
+        const playback = (await inspect()).room.playback;
+        await check(
+          "no-stale-write",
+          Math.abs(pair.owner.time - 10) < timing.paused &&
+            playback?.playState === "paused" &&
+            Math.abs(playback.currentTime - 10) < timing.paused &&
+            writes.slice(from).every((t) => Math.abs(t - 10) < timing.paused),
         );
       });
     },

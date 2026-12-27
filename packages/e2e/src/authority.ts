@@ -3,7 +3,9 @@ import { until } from "../../../bench/spike/runtime.mjs";
 import { experiment, video } from "./lab.js";
 import { drive } from "./control.js";
 import { memberOf, steadyFor } from "./lifecycle.js";
-import { stableWindow, timing } from "./oracles.js";
+import { matchesRoom, stableWindow, timing } from "./oracles.js";
+import { connectSeed } from "./seed.js";
+import { isPlaybackFrame, type Packet } from "./link.js";
 
 export const membership = experiment(
   "membership",
@@ -13,6 +15,7 @@ export const membership = experiment(
     "room.leave.explicit-no-reuse",
     "ownership.new-member-join",
     "ownership.owner-leave",
+    "concurrency.switch-room",
   ],
   async (l) => {
     const inspect = await l.start();
@@ -109,6 +112,106 @@ export const membership = experiment(
             view.owner?.includes(now.displayName)
           );
         }, "owner transferred"),
+      );
+    });
+    await l.ops.operation("concurrency.switch-room", async (check) => {
+      // The first owner has just left. Prepare a new, empty room while a
+      // fixture member can still update the original room.
+      await panel.create();
+      const next = await panel.inviteFromPopup();
+      l.output.register(next);
+      l.output.register(next.split(":")[1]);
+      const inspectNext = await l.service.inspect(await panel.code());
+      const guest = await connectSeed(l.service.wsUrl, l.owner.origin);
+      l.run.defer(guest.close);
+      const old = await guest.join(
+        original.room.roomCode,
+        invite.split(":")[1],
+        "Guest",
+      );
+      const network = l.links.member;
+      const delay = 1500;
+      network.delay(delay);
+      const start = network.packets.length;
+      await guest.playback(old, video.url, 5, 1);
+      const pending: Packet = await until(
+        () =>
+          network.packets
+            .slice(start)
+            .find(
+              (p) =>
+                !p.up &&
+                isPlaybackFrame(p) &&
+                p.actor === old.memberId &&
+                p.position === 5 &&
+                !p.sent,
+            ),
+        "queued playback from old room",
+      );
+      network.delay();
+      await member.leave();
+      await member.join(next);
+      const joined: Packet = await until(
+        () =>
+          network.packets
+            .slice(start)
+            .find(
+              (p) =>
+                !p.up &&
+                p.type === "room:joined" &&
+                p.sent &&
+                p.connection !== pending.connection,
+            ),
+        "new membership",
+      );
+      await check(
+        "old-frame-pending",
+        !pending.sent && joined.sent < pending.at + delay,
+      );
+      const fresh: typeof original = await until(async () => {
+        const detail = await inspectNext();
+        return (
+          detail.members.length === 2 &&
+          matchesRoom(await member.view(), detail, null) &&
+          detail
+        );
+      }, "empty replacement room");
+      await check(
+        "initiator-visible",
+        fresh.room.roomCode !== original.room.roomCode &&
+          fresh.members.every((m) => m.memberId !== now.memberId),
+      );
+      await check(
+        "peer-result",
+        await until(
+          async () => matchesRoom(await panel.view(), fresh, null),
+          "new room roster",
+        ),
+      );
+      await until(
+        () => performance.now() >= pending.at + delay,
+        "old delivery deadline",
+      );
+      await steadyFor(async () => {
+        const current = await inspectNext();
+        return (
+          !pending.sent &&
+          !current.room.playback &&
+          matchesRoom(await member.view(), current, null)
+        );
+      }, "old room leaked across a switch");
+      const previous = await inspect();
+      await check(
+        "stability-window",
+        previous.members.length === 1 &&
+          previous.members[0].memberId === old.memberId &&
+          previous.room.playback?.currentTime === 5 &&
+          !network.packets
+            .slice(start)
+            .some(
+              (p) =>
+                p.up && ["playback:update", "video:share"].includes(p.type),
+            ),
       );
     });
     await member.close();

@@ -30,7 +30,7 @@ export async function connectSeed(
   ): Promise<SeedIdentity>;
   share(memberToken: string, title: string, videoId: string): Promise<void>;
   playback(
-    memberToken: string,
+    identity: SeedIdentity,
     url: string,
     currentTime: number,
     seq: number,
@@ -157,7 +157,7 @@ export async function connectSeed(
         5000,
       );
     },
-    async playback(memberToken, url, currentTime, seq) {
+    async playback({ memberToken, memberId }, url, currentTime, seq) {
       send({
         type: "playback:update",
         payload: {
@@ -169,7 +169,7 @@ export async function connectSeed(
             playbackRate: 1,
             updatedAt: Date.now(),
             serverTime: Date.now(),
-            actorId: "",
+            actorId: memberId,
             seq,
           },
         },

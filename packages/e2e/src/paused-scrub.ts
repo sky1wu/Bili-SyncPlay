@@ -4,18 +4,13 @@ import { until } from "../../../bench/spike/runtime.mjs";
 import { video, type Lab } from "./lab.js";
 import { stableWindow, timing } from "./oracles.js";
 
-export async function verifyPausedScrub(
-  l: Lab,
-  inspect: Awaited<ReturnType<Lab["start"]>>,
-) {
-  const read = await l.reader();
-  const page = l.owner.page;
-  await page.evaluate(() => {
+export async function mountScrubber(page: Lab["owner"]["page"], start: number) {
+  await page.evaluate((start) => {
     const range = document.createElement("input");
     range.type = "range";
     range.max = "35";
     range.step = "0.1";
-    range.value = "0";
+    range.value = String(start);
     range.style.cssText = "display:block;width:366px";
     range.oninput = (event) => {
       if (event.isTrusted) {
@@ -31,12 +26,23 @@ export async function verifyPausedScrub(
       }
     };
     document.querySelector(".bpx-player-container")!.append(range);
-  });
+  }, start);
   const box = await page.locator('input[type="range"]').boundingBox();
   assert.ok(box);
   // Chromium's native slider has a 16px thumb and 350px of travel.
   const x = (time: number) => box.x + 8 + time * 10;
   const y = box.y + box.height / 2;
+
+  return { x, y };
+}
+
+export async function verifyPausedScrub(
+  l: Lab,
+  inspect: Awaited<ReturnType<Lab["start"]>>,
+) {
+  const read = await l.reader();
+  const page = l.owner.page;
+  const { x, y } = await mountScrubber(page, 0);
 
   for (const {
     from,

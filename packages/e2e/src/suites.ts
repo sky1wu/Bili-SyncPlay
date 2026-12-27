@@ -9,6 +9,8 @@ import { membership, concurrent, superseded } from "./authority.js";
 import { restart, memoryRestart, retries } from "./cluster.js";
 import { background, exit, tabReload, tabClose, offline } from "./lifecycle.js";
 import { weak, delayedRoles } from "./weak.js";
+import { periodic } from "./periodic.js";
+import { rejoinFull } from "./rejoin.js";
 import { hold } from "./hold.js";
 import { duplex, buffer } from "./duplex.js";
 import {
@@ -58,7 +60,9 @@ export const suites = {
     tabReload,
     tabClose,
     offline,
+    rejoinFull,
     ...weak,
+    periodic,
     ...delayedRoles,
     hold,
     ...duplex,

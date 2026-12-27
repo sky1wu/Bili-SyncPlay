@@ -33,7 +33,7 @@ export function intervals(a: Packet, b: Packet) {
   );
   return diff;
 }
-async function measure(
+export async function measure(
   l: Lab,
   side: Side,
   position: number,
@@ -72,6 +72,25 @@ const recovery = (p: Pair) => ({
   b: { ...p.member, readyState: p.member.ready },
   driftMs: (p.owner.time - p.member.time) * 1000,
 });
+export async function recover(
+  l: Lab,
+  read: Awaited<ReturnType<Lab["reader"]>>,
+  stopped: number,
+) {
+  const steady = stableWindow({ playing: true, rate: 1, url: video.url });
+  const idx = l.samples.length;
+  return until(
+    async () => {
+      const p = await read();
+      const elapsed = recoveryTime(l.samples.slice(idx).map(recovery), stopped);
+      if (!steady(p) || elapsed === null) return false;
+      l.observations.recoveryMs = elapsed;
+      return p;
+    },
+    "continuous recovery",
+    15000,
+  );
+}
 const modes = ["spike", "backlog", "sustained", "jitter"] as const;
 type Mode = (typeof modes)[number];
 
@@ -161,24 +180,8 @@ export const weak = modes.map((mode) => {
         const hit = injected[0];
         l.observations.delays = injected.map((p) => p.sent - p.at);
         await check("delayed-frame", matchesDelay(mode, injected));
-        const steady = stableWindow({ playing: true, rate: 1, url: video.url });
-        const end = await until(
-          async () => {
-            const p = await read();
-            const recovered = recoveryTime(
-              l.samples.slice(idx).map(recovery),
-              stopped,
-            );
-            return steady(p) && recovered !== null && p;
-          },
-          "continuous recovery",
-          15000,
-        );
+        const end = await recover(l, read, stopped);
         await measure(l, "member", idx, eventStart);
-        l.observations.recoveryMs = recoveryTime(
-          l.samples.slice(idx).map(recovery),
-          stopped,
-        );
         const times = intervals(baseline, hit);
         l.observations.intervals = times;
         await check(

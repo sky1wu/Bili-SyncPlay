@@ -66,6 +66,11 @@ const extra: Record<string, Partial<Record<Category, string[]>>> = {
     [ui]: ["offline", "retry-failed", "error-cleared"],
     [server]: ["identity-reused"],
   },
+  "recovery.rejoin-full": {
+    [ui]: ["membership-hidden", "local-only"],
+    [server]: ["rejected", "identity-reused"],
+    [stable]: ["no-early-writes", "backoff"],
+  },
   "recovery.server-restart": {
     [ui]: ["maintenance", "fresh-room", "error-cleared"],
     [server]: ["new-process", "redis-retained", "identity-reused"],
@@ -91,6 +96,13 @@ const extra: Record<string, Partial<Record<Category, string[]>>> = {
     [server]: ["base-rate"],
     [peer]: ["position-followed"],
     [stable]: ["base-rate-restored"],
+  },
+  "concurrency.switch-room": { [server]: ["old-frame-pending"] },
+  "concurrency.seek-vs-progress": {
+    [server]: ["progress-in-flight", "seek-broadcast"],
+  },
+  "playback.weak.periodic": {
+    [stable]: ["owner-no-rewind", "member-no-rewind"],
   },
   "playback.relay.connection-reset": { [server]: ["fresh-first-frame"] },
   "reaper.failed-first-announcement.retry-converge": {
@@ -123,6 +135,7 @@ function assertionsFor(key: string, policy: string) {
     add(server, "sort-by", "sort-order");
     add(ui, "row-order");
   }
+  if (key.startsWith("playback.late-readiness.")) add(stable, "no-stale-write");
   if (key.startsWith("playback.weak.")) {
     add(server, "delayed-frame");
     add(stable, "recovered");

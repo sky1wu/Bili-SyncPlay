@@ -11,8 +11,15 @@ import type { Pair } from "../src/oracles.js";
 import { traffic, onlyHeartbeats, explicitSeek } from "../src/control.js";
 import { link, type Packet } from "../src/link.js";
 import { intervals, delayed, matchesDelay } from "../src/weak.js";
+import { video } from "../src/lab.js";
+import {
+  periodicDelay,
+  periodicDeliveries,
+  forwardPlayback,
+} from "../src/periodic.js";
+import { backedOff, noEarlyWrites } from "../src/rejoin.js";
 
-test("resilience scope keeps all 58 keys, including the 29 P0 keys", () => {
+test("resilience scope keeps all 62 keys, including the 29 P0 keys", () => {
   const required = catalog.filter((o) =>
     [21, 22, 23, 29, 31, 32, 33, 34, 35, 36, 37].includes(
       Number(o.requirementId.slice(-3)),
@@ -20,7 +27,7 @@ test("resilience scope keeps all 58 keys, including the 29 P0 keys", () => {
   );
   const keys = required.map((o) => o.operationKey);
   assert.equal(required.filter((o) => o.priority === "P0").length, 29);
-  assert.equal(verifyResilienceScope(keys), 58);
+  assert.equal(verifyResilienceScope(keys), 62);
   for (const k of keys)
     assert.throws(
       () => verifyResilienceScope(keys.filter((x) => x !== k)),
@@ -193,20 +200,21 @@ test("seek needs an explicit five-second jump over natural advance", () => {
   assert.ok(!explicitSeek({ ...jump, intent: undefined }, 1, 1000, true, 1));
   assert.ok(explicitSeek({ ...jump, position: 6 }, 1, 1000, false, 1));
 });
+function sample(at: number, time: number): Pair {
+  const player = {
+    at,
+    time,
+    rate: 1,
+    paused: false,
+    ready: 4,
+    seeking: false,
+    muted: true,
+    url: video.url,
+  };
+  return { at, duration: 1, owner: player, member: { ...player } };
+}
+
 test("catching the peer by rewinding or waiting cannot prove fast-forward", () => {
-  function sample(at: number, time: number): Pair {
-    const player = {
-      at,
-      time,
-      rate: 1,
-      paused: false,
-      ready: 4,
-      seeking: false,
-      muted: true,
-      url: "local",
-    };
-    return { at, duration: 1, owner: player, member: { ...player } };
-  }
   const before = sample(0, 5);
   const jump = { ...frame, at: 1000, sent: 1010, position: 8 };
   assert.ok(followedJump(before, sample(1500, 8.5), jump, 1000, 1));
@@ -215,4 +223,110 @@ test("catching the peer by rewinding or waiting cannot prove fast-forward", () =
   const seeking = sample(1500, 8.5);
   seeking.member.seeking = true;
   assert.ok(!followedJump(before, seeking, jump, 1000, 1));
+});
+
+test("both periodic bursts need delayed progress and a normal delivery in order", () => {
+  assert.deepEqual(
+    [0, 4449, 4450, 10499, 10500, 14949, 14950, 21000].map(periodicDelay),
+    [3200, 3200, 20, 20, 3200, 3200, 20, 20],
+  );
+  const start = 1234;
+  const packets = [2000, 9000, 12600, 20000].map((elapsed, i) => ({
+    ...frame,
+    seq: i + 1,
+    at: start + elapsed,
+    sent: start + elapsed + periodicDelay(elapsed),
+  }));
+  assert.ok(periodicDeliveries(packets, start));
+  for (const p of packets) {
+    assert.ok(
+      !periodicDeliveries(
+        packets.filter((q) => q !== p),
+        start,
+      ),
+    );
+  }
+  for (const change of [
+    { connection: 2 },
+    { up: true },
+    { sent: 0 },
+    { sent: packets[2].at + 1500 },
+    { intent: "explicit-seek" },
+    { type: "sync:pong" },
+  ]) {
+    const altered = packets.map((p, i) => (i === 2 ? { ...p, ...change } : p));
+    assert.ok(!periodicDeliveries(altered, start));
+  }
+  assert.ok(!periodicDeliveries(packets.reverse(), start));
+});
+
+test("a common rewind is a failure even with zero drift and later recovery", () => {
+  const start = sample(0, 10);
+  const rewind = sample(100, 6.8);
+  rewind.member.seeking = true;
+  const recovered = sample(200, 10.2);
+  for (const side of ["owner", "member"] as const) {
+    assert.ok(!forwardPlayback([start, rewind, recovered], side));
+    assert.ok(forwardPlayback([start, sample(100, 9), recovered], side));
+    assert.ok(!forwardPlayback([start, sample(3000, 13)], side));
+    assert.ok(!forwardPlayback([start], side));
+  }
+  const one = sample(100, 10.1);
+  one.member.time = 8.99;
+  assert.ok(forwardPlayback([start, one], "owner"));
+  assert.ok(!forwardPlayback([start, one], "member"));
+});
+
+test("a rejected join cannot authorize room traffic or an immediate retry", () => {
+  const join: Packet = {
+    connection: 2,
+    up: true,
+    type: "room:join",
+    at: 100,
+    sent: 100,
+  };
+  const full = {
+    ...join,
+    up: false,
+    type: "error",
+    code: "room_full",
+    at: 110,
+    sent: 120,
+  };
+  const retry = { ...join, connection: 3, at: 2120, sent: 2120 };
+  const admitted = {
+    ...retry,
+    up: false,
+    type: "room:joined",
+    at: 2130,
+    sent: 2140,
+  };
+  const attempts = [join, full, retry, admitted];
+  assert.ok(backedOff(attempts));
+  assert.ok(!backedOff([join, full]));
+  assert.ok(!backedOff([join, retry]));
+  assert.ok(!backedOff([join, full, { ...retry, at: 1120 }]));
+  assert.ok(!backedOff([join, { ...full, sent: 0 }, retry]));
+  assert.ok(
+    noEarlyWrites([
+      ...attempts,
+      { ...retry, type: "sync:ping" },
+      { ...write, connection: 3, at: 2200, sent: 2200 },
+    ]),
+  );
+  for (const type of ["sync:request", "playback:update", "video:share"]) {
+    for (const [connection, at] of [
+      [2, 2200],
+      [3, 2135],
+    ]) {
+      assert.ok(
+        !noEarlyWrites([
+          ...attempts,
+          { ...write, connection, type, at, sent: at },
+        ]),
+      );
+    }
+  }
+  for (const code of ["not_in_room", "rate_limited", "member_token_invalid"])
+    assert.ok(!noEarlyWrites([...attempts, { ...full, code }]));
 });

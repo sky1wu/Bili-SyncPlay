@@ -30,7 +30,7 @@ Useful command matrix:
 - `npm run lint:fix`: apply safe ESLint fixes
 - `npm run format`: rewrite files with Prettier
 - `npm run format:check`: verify formatting without rewriting
-- `npm run typecheck` checks sources and tests in protocol, server, extension, admin-ui and e2e.
+- `npm run typecheck` checks sources and tests in protocol, server, extension, admin-ui and e2e. The extension test project also checks the weak-network driver's share request against the popup message type.
 - `npm run build` builds protocol, server, extension and admin-ui in order.
 - `npm test` runs audit gate tests, script tests and workspace suites. See [end-to-end tests](#choosing-an-end-to-end-test) to run browser scenarios.
 - `npm run audit`: run the dependency audit gate, failing on unallowlisted `high` or `critical` vulnerabilities
@@ -74,9 +74,9 @@ Run these commands from the repository root with Node.js 22.22 or later. Start w
 | -------------------------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
 | Server protocol            | `npm run test:e2e`                    | Node WebSocket clients and one in-memory server. Covers create, join, share, playback updates and leave. No browser or Redis required |
 | Quick extension check      | `npm run test:e2e:browser:smoke`      | Two isolated Chromium clients run `journey` and `late-join`. No Redis required                                                        |
-| Full browser gate          | `npm run test:e2e:browser`            | 53 scenarios across smoke, pages, playback and recovery, and admin. Requires Redis                                                    |
+| Full browser gate          | `npm run test:e2e:browser`            | 55 scenarios across smoke, pages, playback and recovery, and admin. Requires Redis                                                    |
 | Popup and pages            | `npm run test:e2e:browser:pages`      | 15 scenarios with local page fixtures. No Redis required                                                                              |
-| Playback and recovery      | `npm run test:e2e:browser:resilience` | 22 scenarios. The full domain requires Redis                                                                                          |
+| Playback and recovery      | `npm run test:e2e:browser:resilience` | 24 scenarios. The full domain requires Redis                                                                                          |
 | Admin UI and announcements | `npm run test:e2e:browser:admin`      | 14 scenarios with the local admin UI and extension. No Redis required                                                                 |
 | Check the test environment | `npm run test:e2e:infra`              | Builds, browser startup, certificates, Redis probe and diagnostics                                                                    |
 
@@ -276,7 +276,7 @@ npm run test:e2e:browser:pages -- --scenario navigation
 - `addresses`, `default-address`, `failures`, `settings`, `confirmation`, `bootstrap` exercise popup actions, storage, clipboard, pending states, errors and cold starts.
 - `identities-0` through `identities-3` cover injection, identity, title, share button and delivery across nine page families. Grouping respects the server's share rate limit.
 - `navigation` and `auto-next` check unshared playback isolation, stale identities, history, rapid SPA changes and natural episode endings.
-- `metadata` and `canplay` hold different stages of media readiness while two updates arrive. `page-ui` checks drag, popover, fullscreen and remote toasts.
+- `metadata` and `canplay` hold different stages of media readiness past initial echo protection. After two seeks, both players and the room must stay paused at 10 seconds with no stale write from the member. `page-ui` checks drag, popover, fullscreen and remote toasts.
 
 The suite verifies each scenario separately, then compares the union with the 105 keys in F010–F018, F020 and F024–F028. A selected run validates only its own scope. See the M1 output directories for evidence. All pages use local fixtures.
 
@@ -291,12 +291,14 @@ npm run test:e2e:browser:resilience
 npm run test:e2e:browser:resilience -- --scenario hold
 ```
 
-The suite runs 22 scenarios sequentially and checks 58 distinct operation keys. Selecting one scenario verifies only its own evidence.
+The suite runs 24 scenarios sequentially and checks 62 distinct operation keys. Selecting one scenario verifies only its own evidence.
 
 - `duplex-owner`, `duplex-member`, `hold` and `buffer` cover controls in both directions, keyboard fast-forward during rate correction, media events, player replacement and natural endings.
 - `weak-spike`, `weak-backlog`, `weak-jitter` and `weak-sustained` measure recovery, including a server clock step. `weak-owner` and `weak-member` hold downstream frames until each control hits the delay.
+- `weak-periodic` delays both downlinks by 3.2 seconds for the first 4.45 seconds of two 10.5-second cycles. It rejects a rewind over one second between consecutive samples on either player, including when both rewind together. After recovery, a real backward drag must reach the peer and the room even when a progress update is in flight.
+- `rejoin-full` fills the disconnected member's seat and checks that four new tabs and a local seek cannot bypass retry backoff or write to the room. Freeing the seat must restore the original identity, the latest position and control in both directions.
 - `worker`, `exit`, `offline`, `tab-reload` and `tab-close` exercise both worker wake paths, same-profile relaunch, v6 reconnect timing and tab recovery.
-- `membership`, `concurrent` and `superseded` cover ownership changes, competing controls and new state overtaking a pending tab open.
+- `membership`, `concurrent` and `superseded` cover ownership changes, switching rooms with an old playback frame in flight, competing controls and new state overtaking a pending tab open.
 - `restart` and `memory-restart` restart real processes. Only Redis recovery earns coverage. `resync` and `reaper` reject the first targeted publish in isolated server processes.
 
 Each profile has its own loopback relay for HTTP probes and WebSockets. The fixture dispatches buffering events. The stale-state test defers the return of Chrome's real tab creation. Inspect `server.json` (message types use slashes), `playback.json` and `evidence.json` under the run's artifact directory.
@@ -348,7 +350,7 @@ REDIS_URL="${TEST_REDIS_URL:?}" npm run test:e2e:browser
 
 The full browser command takes no filters. Two smoke scenarios run first. Admin scenarios then run alongside the extension lane, which runs pages followed by resilience. Use the M2–M4 domain commands for individual scenarios.
 
-- Look in `.tmp/e2e-artifacts/<suiteId>/` for `summary.md`, `traceability.md`, `traceability.json` and one subdirectory per scenario run. The check requires 53 scenarios, 94 P0 keys and 218 P1 keys. It retains separate execution groups for repeated operations. Review the requirements §5.1 table, catalog and tests before updating the contract fingerprint in `suite-coverage.ts`.
+- Look in `.tmp/e2e-artifacts/<suiteId>/` for `summary.md`, `traceability.md`, `traceability.json` and one subdirectory per scenario run. The check requires 55 scenarios, 94 P0 keys and 222 P1 keys. It retains separate execution groups for repeated operations. Review the requirements §5.1 table, catalog and tests before updating the contract fingerprint in `suite-coverage.ts`.
 - Open `traceability.md` in a Markdown viewer. Follow a requirement to its operation keys, policies, required assertions and categories. Each execution links to its scenario, browser version, page tags, owner and result. Scenario rows link back to the requirements. Results describe only the selected commit and suite.
 - In `traceability.json`, start with `requirements[].operationKeys` and follow `operations[].groups` to the matching scenario, run, attempt and operation execution ID. The scenario carries the assertion results, evidence IDs and timestamps. `missingOperationKeys` identifies missing groups. `controlScenarioIds` lists controls separately. Stability checks rebuild the JSON and Markdown from the same verified groups.
 - In the `scenarios` array of `traceability.json`, check the `redis` field for `restart`, `resync` and `reaper`. All three should match the selected mode (`managed` or `external`).

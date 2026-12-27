@@ -30,7 +30,7 @@ npm test
 - `npm run lint:fix`：执行可安全应用的 ESLint 自动修复
 - `npm run format`：用 Prettier 重写格式
 - `npm run format:check`：只检查格式，不改文件
-- `npm run typecheck`：检查 protocol、server、extension、admin-ui 和 e2e 的源码与测试。
+- `npm run typecheck` 检查 protocol、server、extension、admin-ui 和 e2e 的源码与测试。扩展测试项目也会按弹窗消息类型检查弱网基准驱动的分享请求。
 - `npm run build`：依次构建 protocol、server、extension 和 admin-ui。
 - `npm test`：执行审计门禁与脚本测试，以及各工作区的测试。实际浏览器场景见[端到端测试](#选择端到端测试)。
 - `npm run audit`：执行依赖审计门禁；未进入白名单的 `high` 或 `critical` 漏洞会导致失败
@@ -74,9 +74,9 @@ Windows 专机接入前请阅读[隔离要求与离线预检](operations/windows
 | -------------- | ------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | 服务端协议     | `npm run test:e2e`                    | Node WebSocket 客户端与单节点内存服务，覆盖建房、加入、分享、播放更新和离房。无需浏览器或 Redis |
 | 扩展快速回归   | `npm run test:e2e:browser:smoke`      | 两个隔离的 Chromium 客户端，运行 `journey` 和 `late-join`。无需 Redis                           |
-| 浏览器完整门禁 | `npm run test:e2e:browser`            | 53 个场景，包含冒烟、页面、播放与故障恢复和管理端。必须使用 Redis                               |
+| 浏览器完整门禁 | `npm run test:e2e:browser`            | 55 个场景，包含冒烟、页面、播放与故障恢复和管理端。必须使用 Redis                               |
 | 弹窗和页面     | `npm run test:e2e:browser:pages`      | 15 个场景，使用本地页面夹具，无需 Redis                                                         |
-| 播放和故障恢复 | `npm run test:e2e:browser:resilience` | 22 个场景，完整运行需要 Redis                                                                   |
+| 播放和故障恢复 | `npm run test:e2e:browser:resilience` | 24 个场景，完整运行需要 Redis                                                                   |
 | 管理端与公告   | `npm run test:e2e:browser:admin`      | 14 个场景，使用本地管理端和扩展，无需 Redis                                                     |
 | 验证测试环境   | `npm run test:e2e:infra`              | 检查构建、浏览器、证书、Redis 探针和诊断链路                                                    |
 
@@ -273,14 +273,14 @@ npm run test:e2e:browser:pages
 npm run test:e2e:browser:pages -- --scenario navigation
 ```
 
-| 场景                                       | 检查范围                                                                          |
-| ------------------------------------------ | --------------------------------------------------------------------------------- |
-| `addresses`、`default-address`、`failures` | WS 与 WSS、换址重连、地址调整、邀请与离房、等待中的禁用状态和服务器拒绝           |
-| `settings`、`confirmation`、`bootstrap`    | 设置持久化、剪贴板、创建和替换确认、打开共享视频、延迟初始化与失败                |
-| `identities-0` 到 `identities-3`           | 九类页面的脚本注入、身份、标题、按钮和双端分享。按服务端分享频率限制拆分          |
-| `navigation`、`auto-next`                  | 手动选集后的本地播放隔离、前进后退、快速 SPA 切换、旧页面信息与番剧自然结束       |
-| `metadata`、`canplay`                      | 分别延迟元数据及可播放数据，依次跳转到 5 秒和 10 秒，验证接收端最终应用第二次跳转 |
-| `page-ui`                                  | 拖动、浮层开关、真实全屏进退和不同的对端播放提示                                  |
+| 场景                                       | 检查范围                                                                                           |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------- |
+| `addresses`、`default-address`、`failures` | WS 与 WSS、换址重连、地址调整、邀请与离房、等待中的禁用状态和服务器拒绝                            |
+| `settings`、`confirmation`、`bootstrap`    | 设置持久化、剪贴板、创建和替换确认、打开共享视频、延迟初始化与失败                                 |
+| `identities-0` 到 `identities-3`           | 九类页面的脚本注入、身份、标题、按钮和双端分享。按服务端分享频率限制拆分                           |
+| `navigation`、`auto-next`                  | 手动选集后的本地播放隔离、前进后退、快速 SPA 切换、旧页面信息与番剧自然结束                        |
+| `metadata`、`canplay`                      | 分别延迟元数据和可播放数据。初始保护结束后连续跳转，验证双方与房间保持暂停在 10 秒且成员不回写旧值 |
+| `page-ui`                                  | 拖动、浮层开关、真实全屏进退和不同的对端播放提示                                                   |
 
 全套按需求表 F010～F018、F020 和 F024～F028 独立核验 105 个操作键。每个场景单独检查本轮证据，最后比较操作集合。单独选择场景不会产生全套通过结论。输出目录与 M1 相同。所有页面均由本地夹具提供，浏览器不会访问线上 B 站。
 
@@ -295,16 +295,18 @@ npm run test:e2e:browser:resilience
 npm run test:e2e:browser:resilience -- --scenario hold
 ```
 
-全套串行执行 22 个场景，按需求表独立核验 58 个不同操作键。单选场景只检查本场景证据。
+全套串行执行 24 个场景，按需求表独立核验 62 个不同操作键。单选场景只检查本场景证据。
 
-| 场景                                                          | 验证内容                                                                 |
-| ------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| `duplex-owner`、`duplex-member`、`hold`、`buffer`             | 双向播放控制、纠偏时真实键盘长按 3×、远端事件、重建播放器与自然结束      |
-| `weak-spike`、`weak-backlog`、`weak-jitter`、`weak-sustained` | 保序延迟、持续恢复、服务端墙钟跳变和 v6 计时                             |
-| `weak-owner`、`weak-member`                                   | 分别对暂停、继续、跳转、永久倍速的下行帧注入持续延迟，命中后恢复         |
-| `worker`、`exit`、`offline`、`tab-reload`、`tab-close`        | 两次唤醒、同一用户目录重启、离线重连与首帧计时、文档替换和标签页重新认领 |
-| `membership`、`concurrent`、`superseded`                      | 成员与所有权变化、近同时播放与跳转、打开标签页期间旧快照被新操作取代     |
-| `restart`、`memory-restart`、`resync`、`reaper`               | 服务进程重启、内存丢房对照、双节点首次发布失败后的归属恢复和离线成员清理 |
+| 场景                                                          | 验证内容                                                                                                                                                       |
+| ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `duplex-owner`、`duplex-member`、`hold`、`buffer`             | 双向播放控制、纠偏时真实键盘长按 3×、远端事件、重建播放器与自然结束                                                                                            |
+| `weak-spike`、`weak-backlog`、`weak-jitter`、`weak-sustained` | 保序延迟、持续恢复、服务端墙钟跳变和 v6 计时                                                                                                                   |
+| `weak-periodic`                                               | 双下行每 10.5 秒的前 4.45 秒保序延迟 3.2 秒，持续两轮。逐端检查相邻样本，任一端倒退超过 1 秒即失败。恢复后验证真实后拖与在途普通进度交叉时，房间与对端仍能跟进 |
+| `rejoin-full`                                                 | 断线后占满房间，确认四个新标签页和本地跳转无法绕过退避或越权发包。腾位后验证原身份、最新进度与双向操作                                                         |
+| `weak-owner`、`weak-member`                                   | 分别对暂停、继续、跳转、永久倍速的下行帧注入持续延迟，命中后恢复                                                                                               |
+| `worker`、`exit`、`offline`、`tab-reload`、`tab-close`        | 两次唤醒、同一用户目录重启、离线重连与首帧计时、文档替换和标签页重新认领                                                                                       |
+| `membership`、`concurrent`、`superseded`                      | 成员与所有权变化、旧房进度积压时快速换房、近同时播放与跳转、打开标签页期间旧快照被新操作取代                                                                   |
+| `restart`、`memory-restart`、`resync`、`reaper`               | 服务进程重启、内存丢房对照、双节点首次发布失败后的归属恢复和离线成员清理                                                                                       |
 
 场景只访问本地服务。每个浏览器的代理独立转发 HTTP 预检和 WebSocket 数据。缓冲夹具触发媒体事件，`superseded` 暂缓真实建页调用的返回，`resync` 和 `reaper` 仅在隔离的服务子进程内拒绝首次目标发布。按运行 ID 查看 `.tmp/e2e-artifacts/` 下的 `server.json`（消息类型中的冒号记作斜杠）、`playback.json` 和 `evidence.json`。内存重启对照不计入恢复成功。
 
@@ -355,7 +357,7 @@ REDIS_URL="${TEST_REDIS_URL:?}" npm run test:e2e:browser
 
 完整入口不接受场景筛选。两条冒烟场景通过后，管理端与扩展并行执行，扩展组先跑页面，再跑故障恢复。定位单个场景使用 M2～M4 的分域命令。
 
-- 查看 `.tmp/e2e-artifacts/<suiteId>/summary.md`、`traceability.md` 和 `traceability.json`。每个场景的独立子目录记录实际执行证据。汇总保留重复覆盖同一操作的完整执行组，强制检查 53 个场景、94 个 P0 和 218 个 P1 键。修改操作或断言合同时，先审查需求 §5.1、目录和单测的差异，再核对 `suite-coverage.ts` 的指纹。
+- 查看 `.tmp/e2e-artifacts/<suiteId>/summary.md`、`traceability.md` 和 `traceability.json`。每个场景的独立子目录记录实际执行证据。汇总保留重复覆盖同一操作的完整执行组，强制检查 55 个场景、94 个 P0 和 222 个 P1 键。修改操作或断言合同时，先审查需求 §5.1、目录和单测的差异，再核对 `suite-coverage.ts` 的指纹。
 - 在 Markdown 阅读器里打开 `traceability.md`。从需求跳到操作键、策略、必要断言及类别，再沿执行组链接查看场景、浏览器版本、页面、负责人和结果。场景表也能反查需求。结果只代表所选提交和本次套件。
 - 解析 `traceability.json` 时，从 `requirements[].operationKeys` 找到 `operations[].groups`，按场景、运行、尝试和操作执行 ID 定位该组断言结果、证据 ID 和时间。`missingOperationKeys` 列出缺少执行组的操作，`controlScenarioIds` 单列对照。稳定性检查从同一批已核验执行组重建并比对 JSON 和 Markdown。
 - 在 `traceability.json` 的 `scenarios` 中核对 `restart`、`resync` 和 `reaper`。三者的 `redis` 字段都应与选定的模式一致（`managed` 或 `external`）。
