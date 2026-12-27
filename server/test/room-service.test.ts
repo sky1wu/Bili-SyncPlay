@@ -3879,14 +3879,64 @@ for (const [kind, control] of [
   });
 }
 
-test("playback conflict: ordinary ticks do not retry", async () => {
+for (const [name, frame] of [
+  ["ordinary tick", {}],
+  ["passive pause", { playState: "paused" }],
+  ["buffering", { playState: "buffering", userInitiated: true }],
+  ["natural end", { ...userPause, naturalEnd: true }],
+  ["user play", { userInitiated: true }],
+] as const) {
+  test(`playback conflict: ${name} cannot retry or reuse the ignored sequence`, async () => {
+    const race = await playbackRace();
+    race.interleave(race.advance);
+    assert.equal((await race.submit(frame)).ignored, true);
+    // Retagging the same sequence as a control cannot reclaim a lost race.
+    assert.equal((await race.submit(userPause)).ignored, true);
+    const winner = await race.store.getRoom(race.room.code);
+    assert.equal(winner?.version, race.room.version + 1);
+    assert.equal(winner?.progressVersion, winner?.version);
+    assert.equal(race.service.getPlaybackAuthority(race.room.code), null);
+  });
+}
+
+test("playback releases a rejected URL's sequence but consumes an ignored frame", async () => {
   const race = await playbackRace();
-  race.interleave(race.advance);
-  assert.equal((await race.submit({})).ignored, true);
-  assert.equal(
-    (await race.store.getRoom(race.room.code))?.version,
-    race.room.version + 1,
+  await assert.rejects(
+    race.submit({ url: "https://www.bilibili.com/video/BV1xx411c7mD?p=2" }),
+    { code: "invalid_message" },
   );
+  // The corrected frame reaches arbitration. A duplicate stops before it.
+  const stale = await race.submit({ currentTime: 9 });
+  assert.equal(stale.ignored, true);
+  assert.equal(stale.room?.version, race.room.version);
+  assert.deepEqual(await race.submit(userPause), { room: null, ignored: true });
+  assert.equal((await race.submit({ ...userPause, seq: 3 })).ignored, false);
+});
+
+test("playback conflict: a quiet observation is not proof of ordinary progress", async () => {
+  const race = await playbackRace();
+  await race.advance();
+  race.interleave(() => race.advance({ seq: 3, playbackRate: 1.005 }));
+  assert.equal((await race.submit(userPause)).ignored, true);
+  const winner = await race.store.getRoom(race.room.code);
+  assert.equal(winner?.version, race.room.version + 2);
+  assert.equal(winner?.progressVersion, race.room.version + 1);
+  assert.equal(winner?.playback?.playbackRate, 1.005);
+});
+
+test("playback conflict: the third lost CAS exhausts a control's budget", async () => {
+  const race = await playbackRace();
+  race.interleave(async () => {
+    await race.advance();
+    race.interleave(async () => {
+      await race.advance({ seq: 3 });
+      race.interleave(() => race.advance({ seq: 4 }));
+    });
+  });
+  assert.equal((await race.submit(userPause)).ignored, true);
+  const winner = await race.store.getRoom(race.room.code);
+  assert.equal(winner?.version, race.room.version + 3);
+  assert.equal(winner?.playback?.playState, "playing");
 });
 
 for (const winner of [
