@@ -7,6 +7,7 @@ import {
 import {
   createAppendChain,
   type AppendChainCloseReport,
+  type AppendChainRefusal,
   type AppendChainQuitOutcome,
 } from "./append-chain.js";
 import { shouldIncludeRuntimeEvent } from "./event-visibility.js";
@@ -157,6 +158,14 @@ export type EventStoreCloseReport = AppendChainCloseReport & {
   /** Appends refused because `close()` had already started. */
   closingAppends: number;
 };
+
+// One timestamp per actual rejection, including ties. A count-only member
+// cannot collide with a stream id or be re-created by the startup backfill.
+// Use ZADD's insertion count so a replay of the command is idempotent.
+const COUNT_RATE_LIMITS_LUA = `
+local added = redis.call("ZADD", KEYS[2], unpack(ARGV))
+return redis.call("HINCRBY", KEYS[1], "rate_limited", added)
+`;
 
 const MERGE_LEGACY_COUNTS_LUA = `
 if KEYS[1] == KEYS[2] then
@@ -843,7 +852,51 @@ export async function createRedisEventStore(
     };
   }
 
+  function reportRefusal(reason: AppendChainRefusal): void {
+    // Shutdown is not a fault, and the events it loses are reported by
+    // `onAppendsAbandonedAtShutdown` instead — counting them here would
+    // move a metric nothing can scrape any more (the metrics server is
+    // already closed) and file an orderly close under a failure reason.
+    if (reason === "closing") {
+      closingAppends += 1;
+      // A shutdown-step timeout answers the orchestrator without
+      // cancelling the real producer. If that producer logs only after
+      // this store's own close step returned, there is no later "final"
+      // callback to include it in; publish a cumulative update now.
+      if (closeFinished) {
+        reportCloseAbandonment();
+      }
+    } else {
+      shedAppend(reason);
+    }
+  }
+
+  // Bound the Redis argument list independently of the queue depth. Only
+  // timestamps wait here; there is no second stream or background flush.
+  const countRateLimit = chain.batch<number>(
+    64,
+    async (timestamps) => {
+      const batch = randomUUID();
+      await redis.eval(
+        COUNT_RATE_LIMITS_LUA,
+        2,
+        countsKey,
+        eventWindowIndexKey(windowIndexKeyPrefix, "rate_limited"),
+        ...timestamps.flatMap((ms, index) => [ms, `${batch}:${index}`]),
+      );
+      await pruneEventWindowIndexIfNeeded(
+        "rate_limited",
+        Math.max(...timestamps),
+      );
+    },
+    {
+      onRefused: reportRefusal,
+      onAbandonedAtShutdown: () => {},
+    },
+  );
+
   return {
+    countRateLimit,
     append(input: GlobalEventStoreAppendInput) {
       const timestamp = input.timestamp ?? new Date().toISOString();
       const details = JSON.stringify(input.data);
@@ -880,22 +933,7 @@ export async function createRedisEventStore(
           // does not own; `redis-audit-store` chose the opposite for records
           // that may not go missing quietly.
           onRefused: (reason) => {
-            // Shutdown is not a fault, and the events it loses are reported by
-            // `onAppendsAbandonedAtShutdown` instead — counting them here would
-            // move a metric nothing can scrape any more (the metrics server is
-            // already closed) and file an orderly close under a failure reason.
-            if (reason === "closing") {
-              closingAppends += 1;
-              // A shutdown-step timeout answers the orchestrator without
-              // cancelling the real producer. If that producer logs only after
-              // this store's own close step returned, there is no later "final"
-              // callback to include it in; publish a cumulative update now.
-              if (closeFinished) {
-                reportCloseAbandonment();
-              }
-            } else {
-              shedAppend(reason);
-            }
+            reportRefusal(reason);
             return runtimeEvent;
           },
           onAbandonedAtShutdown: () => runtimeEvent,

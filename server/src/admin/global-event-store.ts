@@ -48,6 +48,11 @@ export type GlobalEventStoreAppendInput = {
 };
 
 export type GlobalEventStore = {
+  /** Count a repeated rejection in totals and exact time windows without
+   * adding another detail row. A batched store returns a promise just once
+   * per write for failure reporting. Reads and close still wait on the chain.
+   * Custom stores can fall back to full appends. */
+  countRateLimit?: (timestampMs: number) => void | Promise<void>;
   append: (
     input: GlobalEventStoreAppendInput,
   ) => RuntimeEvent | Promise<RuntimeEvent>;

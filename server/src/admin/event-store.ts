@@ -119,7 +119,13 @@ export function createEventStore(capacity = 1_000): EventStore {
     pruneWindowEventTimesIfNeeded(latestWindowTimestampMs);
   }
 
+  function count(event: string, timestampMs: number): void {
+    cumulativeCounts.set(event, (cumulativeCounts.get(event) ?? 0) + 1);
+    recordWindowEventTime(event, timestampMs);
+  }
+
   return {
+    countRateLimit: (timestampMs) => count("rate_limited", timestampMs),
     async append(input) {
       const event: RuntimeEvent = {
         id: randomUUID(),
@@ -143,11 +149,7 @@ export function createEventStore(capacity = 1_000): EventStore {
       };
 
       events.push(event);
-      cumulativeCounts.set(
-        event.event,
-        (cumulativeCounts.get(event.event) ?? 0) + 1,
-      );
-      recordWindowEventTime(event.event, eventTime(event));
+      count(event.event, eventTime(event));
       if (events.length > capacity) {
         events.shift();
       }

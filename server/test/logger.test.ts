@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createEventStore } from "../src/admin/event-store.js";
 import type {
   GlobalEventStore,
   GlobalEventStoreAppendInput,
@@ -582,4 +583,49 @@ test("every append failure moves the counter, not just the ones that get a line"
       .length,
     5,
   );
+});
+
+test("repeated rate limits keep exact counts without evicting other details", async () => {
+  const store = createEventStore(6);
+  const lines: string[] = [];
+  const events: string[] = [];
+  const runtime = createInMemoryRuntimeStore();
+  let now = 0;
+  const log = createStructuredLogger({
+    eventStore: store,
+    writeLine: (line) => lines.push(line),
+    metricsCollector: { recordEvent: (event) => events.push(event) },
+    runtimeStore: runtime,
+    diagnosisNow: () => now,
+  });
+  const source = {
+    sessionId: "a",
+    roomCode: "one",
+    messageType: "playback:update",
+    result: "rejected",
+  };
+  log("room_joined", { roomCode: "other" });
+  for (let i = 0; i < 200; i += 1) log("rate_limited", source);
+  log("rate_limited", { ...source, sessionId: "b" });
+  log("rate_limited", { ...source, roomCode: "two" });
+  log("rate_limited", { ...source, messageType: "sync:ping" });
+  now += 1_000;
+  log("rate_limited", source);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(events.filter((event) => event === "rate_limited").length, 204);
+  assert.equal(runtime.getLifetimeEventCounts().rate_limited, 204);
+  assert.deepEqual(await store.totalCountsByEvent(["rate_limited"]), {
+    rate_limited: 204,
+  });
+  assert.deepEqual(
+    await store.countsByEventInWindow(["rate_limited"], 0, Date.now()),
+    { rate_limited: 204 },
+  );
+  assert.equal(lines.length, 6);
+  const details = await store.query({ page: 1, pageSize: 10 });
+  assert.equal(
+    details.items.filter((row) => row.event === "rate_limited").length,
+    5,
+  );
+  assert.ok(details.items.some((row) => row.event === "room_joined"));
 });
