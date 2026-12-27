@@ -206,9 +206,32 @@ export async function connectPair(a, b) {
   );
   await b.send("join-room", { roomCode, joinToken });
   await waitUntil(b.state, (s) => s.roomCode === roomCode, "join");
-  const share = await a.send("share-current-video");
+  // room:joined can precede the first snapshot. Confirm what the owner
+  // sees now and let the background reject any change during its tab read.
+  const { roomState } = await waitUntil(
+    a.state,
+    (s) => s.roomCode === roomCode && s.roomState?.roomCode === roomCode,
+    "owner room snapshot",
+  );
+  const active = await a.send("get-active-video");
+  const videoUrl = active?.payload?.video?.url;
+  if (!active?.ok || !videoUrl)
+    throw Error(active?.error ?? "Cannot read the owner's active video");
+  /** @satisfies {import("../../extension/src/shared/messages").ShareConfirmation} */
+  const confirmation = {
+    roomCode,
+    previousUrl: roomState.sharedVideo?.url ?? null,
+    videoUrl,
+  };
+  const share = await a.send("share-current-video", { confirmation });
   if (!share.ok) throw Error(share.error);
-  await waitUntil(b.state, (s) => s.roomState?.sharedVideo, "shared video");
+  await waitUntil(
+    b.state,
+    (s) =>
+      s.roomState?.roomCode === roomCode &&
+      s.roomState.sharedVideo?.url === videoUrl,
+    "shared video",
+  );
   await sleep(1000);
   await a.page.click("#toggle");
   for (const { page } of [a, b]) {
