@@ -57,6 +57,8 @@ flowchart LR
 
 拖动期间，`gesture-tracker.ts` 记录指针移动，并检查可信事件是否改变了播放位置。`seek-broadcast-controller.ts` 合并中间更新，松手后只处理最新位置。只有确认由用户发起的跳转才能在补发时保留 `explicit-seek`。意图不明时，控制器只采集普通播放状态。新的控制操作、换片或离房会使待发送的更新失效。
 
+`content:playback-update` 的回执告诉页面后台是否已转发操作，房间回传的播放状态才确认操作生效。转发失败时，页面只撤销本次拖动或倍速调整的保护。成员断线时，页面清除待发送的操作和已应用的播放版本，重连后即使房间仍暂停在同一位置，也能重新应用原快照。
+
 ### Popup（`extension/src/popup/`）
 
 本地 UI 状态收敛在 `popup-store.ts`；模板、refs/渲染、动作和 background 端口连接各自独立（`popup-template.ts`、`popup-render.ts`、`popup-actions.ts`、`popup-port.ts`）。

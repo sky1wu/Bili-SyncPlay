@@ -56,6 +56,7 @@ export interface RoomStateApplyController {
   hydrateRoomState(): Promise<void>;
   scheduleHydrationRetry(delayMs?: number): void;
   notifyVideoElementBound(): void;
+  clearDeferredRemotePaused(): void;
   resetHydrationRetry(): void;
   destroy(): void;
 }
@@ -100,6 +101,7 @@ export function createRoomStateApplyController(args: {
     video: HTMLVideoElement | null,
     reason: string,
   ) => void;
+  resetPlaybackDelivery: () => void;
   resetPlaybackSyncState: (reason: string) => void;
   activatePauseHold: (durationMs?: number) => void;
   clearRemoteFollowPlayingWindow: () => void;
@@ -444,6 +446,10 @@ export function createRoomStateApplyController(args: {
     const normalizedSharedUrl = args.normalizeUrl(state.sharedVideo?.url);
     const normalizedCurrentUrl = args.normalizeUrl(currentVideo?.url);
     const normalizedPlaybackUrl = args.normalizeUrl(state.playback?.url);
+    const { pendingLocalIntent } = args.runtimeState;
+    const intentState =
+      pendingLocalIntent?.playState ??
+      args.runtimeState.lastLocalIntentPlayState;
     const decision = decidePlaybackApplication({
       roomState: state,
       currentVideo,
@@ -454,8 +460,9 @@ export function createRoomStateApplyController(args: {
       explicitNonSharedPlaybackUrl:
         args.runtimeState.explicitNonSharedPlaybackUrl,
       now: monotonicNow(),
-      lastLocalIntentAt: args.runtimeState.lastLocalIntentAt,
-      lastLocalIntentPlayState: args.runtimeState.lastLocalIntentPlayState,
+      lastLocalIntentAt:
+        pendingLocalIntent?.at ?? args.runtimeState.lastLocalIntentAt,
+      lastLocalIntentPlayState: intentState,
       localIntentGuardMs: args.localIntentGuardMs,
       lastAppliedVersion: state.playback
         ? (args.lastAppliedVersionByActor.get(state.playback.actorId) ?? null)
@@ -763,12 +770,13 @@ export function createRoomStateApplyController(args: {
     }
 
     if (decision.kind === "ignore-local-guard") {
+      if (pendingLocalIntent) pendingLocalIntent.missedRoomState = true;
       args.acceptInitialRoomStateHydrationIfPending();
       args.logIgnoredRemotePlayback({
         playback: state.playback,
         video,
         result: "local-intent-guard",
-        extra: `seq=${state.playback.seq} localIntent=${args.runtimeState.lastLocalIntentPlayState ?? "none"}`,
+        extra: `seq=${state.playback.seq} localIntent=${intentState ?? "none"}`,
       });
       return;
     }
@@ -776,6 +784,7 @@ export function createRoomStateApplyController(args: {
     const pendingLocalPlaybackOverrideDecision =
       args.getPendingLocalPlaybackOverrideDecision(state.playback);
     if (pendingLocalPlaybackOverrideDecision.shouldIgnore) {
+      if (pendingLocalIntent) pendingLocalIntent.missedRoomState = true;
       args.acceptInitialRoomStateHydrationIfPending();
       args.logIgnoredRemotePlayback({
         playback: state.playback,
@@ -844,6 +853,7 @@ export function createRoomStateApplyController(args: {
         targetShifted: softApplyCancelReason === "target-shifted",
       });
       if (args.runtimeState.pendingPlaybackDrift) {
+        args.acceptInitialRoomStateHydrationIfPending();
         args.rememberRemoteFollowPlayingWindow(state.playback);
         args.logIgnoredRemotePlayback({
           playback: state.playback,
@@ -862,6 +872,7 @@ export function createRoomStateApplyController(args: {
       decision.isSelfPlayback &&
       !args.shouldApplySelfPlayback(video, state.playback)
     ) {
+      args.acceptInitialRoomStateHydrationIfPending();
       if (
         args.shouldLogHeartbeat(
           args.ignoredSelfPlaybackLogState,
@@ -1009,15 +1020,26 @@ export function createRoomStateApplyController(args: {
   }
 
   async function runHydrationCycle(): Promise<void> {
+    const { playbackContextGeneration, playerSessionGeneration } =
+      args.runtimeState;
     const response = await args.requestRoomStateHydration();
-    if (destroyed || response === null) {
-      if (!destroyed) args.runtimeState.hydrationReady = true;
+    if (
+      destroyed ||
+      playbackContextGeneration !==
+        args.runtimeState.playbackContextGeneration ||
+      playerSessionGeneration !== args.runtimeState.playerSessionGeneration
+    )
+      return;
+    if (response === null) {
+      if (!args.runtimeState.activeRoomCode)
+        args.runtimeState.hydrationReady = true;
       return;
     }
     setRoomMembership(
       args.runtimeState,
       response?.roomCode ?? args.runtimeState.activeRoomCode,
       response?.memberId ?? null,
+      args.resetPlaybackDelivery,
     );
 
     if (response?.ok && response.roomState) {
@@ -1068,7 +1090,8 @@ export function createRoomStateApplyController(args: {
         });
       }
       await applyRoomState(response.roomState as RoomState);
-      args.runtimeState.hydrationReady = true;
+      if (!args.runtimeState.deferredRemotePausedState)
+        args.runtimeState.hydrationReady = true;
       return;
     }
 
@@ -1078,7 +1101,7 @@ export function createRoomStateApplyController(args: {
 
     if (!response?.memberId) {
       args.debugLog("Hydrate skipped without member id");
-      args.runtimeState.hydrationReady = true;
+      if (!response.roomCode) args.runtimeState.hydrationReady = true;
       return;
     }
 
@@ -1171,6 +1194,7 @@ export function createRoomStateApplyController(args: {
     hydrateRoomState,
     scheduleHydrationRetry,
     notifyVideoElementBound,
+    clearDeferredRemotePaused,
     resetHydrationRetry,
     destroy,
   };

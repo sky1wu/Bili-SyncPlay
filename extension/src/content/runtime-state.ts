@@ -134,6 +134,13 @@ export interface ContentRuntimeState {
   playerPointer: PlayerPointer | null;
   intendedPlayState: PlaybackState["playState"];
   intendedPlaybackRate: number;
+  // The worker may still be deciding whether to forward a gesture. Keep
+  // that attempt separate so its rejection cannot erase a prior pause.
+  pendingLocalIntent: {
+    at: number;
+    playState: PlaybackState["playState"];
+    missedRoomState: boolean;
+  } | null;
   lastLocalIntentAt: number;
   lastLocalIntentPlayState: PlaybackState["playState"] | null;
   /**
@@ -381,6 +388,7 @@ export function resetUserGestureState(state: ContentRuntimeState): void {
 
 export function invalidatePlaybackContext(state: ContentRuntimeState): void {
   state.playbackContextGeneration += 1;
+  state.pendingLocalIntent = null;
   state.playerPointer = null;
   state.pendingPlaybackDrift = null;
 }
@@ -414,8 +422,21 @@ export function setRoomMembership(
   state: ContentRuntimeState,
   roomCode: string | null,
   memberId: string | null,
+  resetPlaybackDelivery: () => void,
 ): void {
   const roomChanged = state.activeRoomCode !== roomCode;
+  // A same-room reconnect can restore the exact same member and snapshot.
+  // Retire the previous delivery history on loss, before either can return.
+  if (
+    !roomChanged &&
+    roomCode &&
+    state.localMemberId &&
+    state.localMemberId !== memberId
+  ) {
+    resetPlaybackDelivery();
+    state.hydrationReady = false;
+    state.pendingRoomStateHydration = true;
+  }
   if (roomChanged || state.localMemberId !== memberId) {
     state.pendingPlaybackDrift = null;
   }
@@ -443,6 +464,7 @@ export function createContentRuntimeState(): ContentRuntimeState {
     playerPointer: null,
     intendedPlayState: "paused",
     intendedPlaybackRate: 1,
+    pendingLocalIntent: null,
     lastLocalIntentAt: 0,
     lastLocalIntentPlayState: null,
     lastUserGestureAt: GESTURE_NEVER_AT,

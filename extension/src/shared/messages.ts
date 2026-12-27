@@ -138,7 +138,7 @@ export interface ActiveVideoResponse {
   error?: string;
 }
 
-/** `content:playback-update` 的确认。后台只回执,不带载荷。 */
+/** `ok` 表示后台已将这次播放操作转发至连接。房间是否接受仍以服务端回传为准。 */
 export interface PlaybackUpdateAck {
   ok: boolean;
 }

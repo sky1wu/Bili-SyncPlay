@@ -10,6 +10,8 @@ import { installClockStubs } from "./clock-stubs";
 
 /** A wall-clock reading, deliberately nowhere near the tests' monotonic values. */
 const WIRE_UPDATED_AT = 1_700_000_000_000;
+import { createRoomStateController } from "../src/content/room-state-controller";
+import { createToastCoordinatorState } from "../src/content/toast";
 import { createSyncController } from "../src/content/sync-controller";
 
 function installWindowStub() {
@@ -35,7 +37,7 @@ function installWindowStub() {
   };
 }
 
-function createControllerHarness() {
+function createControllerHarness(remotePauseDebounceMs = 0) {
   const runtimeState = createContentRuntimeState();
   const lastAppliedVersionByActor = new Map<
     string,
@@ -43,6 +45,9 @@ function createControllerHarness() {
   >();
   const debugLogs: string[] = [];
   const runtimeMessages: Array<unknown> = [];
+  let hydration: Parameters<
+    typeof createSyncController
+  >[0]["requestRoomStateHydration"] = async () => null;
   let now = 10_000;
   let currentPlaybackVideo: SharedVideo | null = null;
   let sharedVideo: SharedVideo | null = null;
@@ -68,7 +73,7 @@ function createControllerHarness() {
     programmaticApplyWindowMs: 700,
     userGestureGraceMs: 300,
     bufferPauseUpgradeMs: 1_500,
-    remotePauseDebounceMs: 0,
+    remotePauseDebounceMs,
     duplicateBroadcastWindowMs: 1_000,
     nextSeq: () => reserve(),
     markBroadcastAt: () => {},
@@ -84,7 +89,7 @@ function createControllerHarness() {
       }
       return null;
     },
-    requestRoomStateHydration: async () => null,
+    requestRoomStateHydration: () => hydration(),
     getVideoElement: () => videoElement,
     getCurrentPlaybackVideo: async () =>
       currentPlaybackVideoOverride
@@ -101,6 +106,9 @@ function createControllerHarness() {
     controller,
     debugLogs,
     runtimeMessages,
+    setHydration(fn: typeof hydration) {
+      hydration = fn;
+    },
     setReserve(fn: typeof reserve) {
       reserve = fn;
     },
@@ -1643,6 +1651,7 @@ test("sync controller blocks broadcast while post-navigation anchor still matche
   harness.runtimeState.hydrationReady = true;
   harness.runtimeState.pendingRoomStateHydration = false;
   harness.runtimeState.activeRoomCode = "ROOM01";
+  harness.runtimeState.localMemberId = "local-member";
   harness.runtimeState.activeSharedUrl = anchorUrl;
   harness.runtimeState.postNavigationAnchorSharedUrl = anchorUrl;
   harness.runtimeState.postNavigationAnchorSetAt = 19_000;
@@ -1682,6 +1691,7 @@ test("sync controller releases post-navigation anchor after settle timeout for e
   harness.runtimeState.hydrationReady = true;
   harness.runtimeState.pendingRoomStateHydration = false;
   harness.runtimeState.activeRoomCode = "ROOM01";
+  harness.runtimeState.localMemberId = "local-member";
   harness.runtimeState.activeSharedUrl = anchorUrl;
   harness.runtimeState.postNavigationAnchorSharedUrl = anchorUrl;
   harness.runtimeState.postNavigationAnchorSetAt = 18_500;
@@ -1716,6 +1726,7 @@ test("sync controller releases post-navigation anchor and broadcasts once resolv
   harness.runtimeState.hydrationReady = true;
   harness.runtimeState.pendingRoomStateHydration = false;
   harness.runtimeState.activeRoomCode = "ROOM01";
+  harness.runtimeState.localMemberId = "local-member";
   harness.runtimeState.activeSharedUrl = newUrl;
   harness.runtimeState.postNavigationAnchorSharedUrl = anchorUrl;
   harness.runtimeState.postNavigationAnchorSetAt = 20_000;
@@ -2973,8 +2984,8 @@ test("sync controller converges a catch-up instead of stopping at the ignore thr
   }
 });
 
-function createDedupeHarness() {
-  const harness = createControllerHarness();
+function createDedupeHarness(debounceMs = 0) {
+  const harness = createControllerHarness(debounceMs);
   const sharedVideo = {
     videoId: "BV1xx411c7mD",
     url: "https://www.bilibili.com/video/BV1xx411c7mD?p=1",
@@ -3011,8 +3022,8 @@ async function echoOwnState(
   );
 }
 
-function createScrubHarness(playing = false) {
-  const { harness, video, sharedVideo } = createDedupeHarness();
+function createScrubHarness(playing = false, debounceMs = 0) {
+  const { harness, video, sharedVideo } = createDedupeHarness(debounceMs);
   const state = harness.runtimeState;
   state.activeRoomCode = "ROOM01";
   video.paused = !playing;
@@ -3160,6 +3171,328 @@ test("an echo cancels a retry even while it waits for a sequence", async (t) => 
   release(2);
   await new Promise<void>((done) => setImmediate(done));
   assert.equal(sent.length, 1);
+});
+
+function roomStatusFor(harness: ReturnType<typeof createControllerHarness>) {
+  return createRoomStateController({
+    runtimeState: harness.runtimeState,
+    toastState: createToastCoordinatorState(),
+    toastPresenter: { resetMountTarget() {}, show() {}, pin() {} },
+    getSharedVideo: () => null,
+    normalizeUrl: (url) => url ?? null,
+    debugLog() {},
+    resetPlaybackDelivery: harness.controller.resetPlaybackDelivery,
+    resetPlaybackSyncState: harness.controller.resetPlaybackSyncState,
+    scheduleHydrationRetry() {},
+    resetHydrationRetry() {},
+  });
+}
+
+test("an offline seek cannot hide the paused snapshot on same-room rejoin", async (t) => {
+  const { harness, state, video, seek, flush, timers, sent } =
+    createScrubHarness();
+  t.after(timers.restore);
+  const room = roomStatusFor(harness);
+  const status = { roomCode: "ROOM01", memberId: "local-member", rttMs: null };
+  const paused = createRoomState({
+    currentTime: 10,
+    playState: "paused",
+    syncIntent: "explicit-seek",
+  });
+  await harness.controller.applyRoomState(paused);
+  assert.equal(video.currentTime, 10);
+  harness.setNow(22_000);
+  state.lastExplicitUserAction = { kind: "seek", at: 22_000 };
+  video.currentTime = 15;
+  await harness.controller.broadcastPlayback(video, "seeking");
+  assert.ok(state.pendingLocalPlaybackOverride);
+  room.handleSyncStatus({ ...status, connected: true });
+  assert.ok(
+    state.pendingLocalPlaybackOverride,
+    "a status refresh is not a disconnect",
+  );
+  const before = sent.length;
+  room.handleSyncStatus({ ...status, connected: false });
+  await seek(5);
+  room.handleSyncStatus({ ...status, connected: true });
+  await flush();
+  assert.equal(
+    sent.length,
+    before,
+    "offline gestures and prior retries must not be replayed",
+  );
+  assert.equal(state.pendingLocalPlaybackOverride, null);
+  assert.equal(state.lastLocalPlaybackVersion, null);
+  // A paused room can send exactly the same version again. It must still apply.
+  await harness.controller.applyRoomState(paused);
+  assert.equal(video.currentTime, 10);
+});
+
+for (const coalesced of [false, true]) {
+  test(
+    "a rejected attempt that blocked the only pause refreshes the latest state" +
+      (coalesced ? " after a second target is coalesced" : ""),
+    async (t) => {
+      const { harness, video, state, flush, timers } = createScrubHarness();
+      t.after(timers.restore);
+      let finish!: () => void;
+      let reads = 0;
+      harness.setSendPlaybackUpdateOverride(
+        () =>
+          new Promise((resolve) => {
+            finish = () => resolve({ ok: false });
+          }),
+      );
+      const paused = createRoomState({
+        currentTime: 10,
+        playState: "paused",
+        userInitiated: true,
+      });
+      harness.setHydration(async () => {
+        reads++;
+        return {
+          ok: true,
+          roomCode: "ROOM01",
+          memberId: "local-member",
+          roomState: createRoomState({
+            currentTime: 20,
+            playState: "paused",
+            seq: 3,
+            serverTime: 3,
+          }),
+        };
+      });
+      state.lastExplicitUserAction = { kind: "seek", at: 20_000 };
+      video.currentTime = 5;
+      const pending = harness.controller.broadcastPlayback(video, "seeking");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await harness.controller.applyRoomState(paused);
+      assert.equal(video.currentTime, 5);
+      if (coalesced) {
+        video.currentTime = 15;
+        await harness.controller.broadcastPlayback(video, "seeked");
+        harness.setReserve(async () => null);
+      }
+      finish();
+      await pending;
+      await flush();
+      if (coalesced) await flush();
+      assert.equal(reads, 1);
+      assert.equal(video.currentTime, 20);
+    },
+  );
+}
+
+test("a rejected repeat preserves a previously forwarded pause and its original deadline", async () => {
+  const { harness, video } = createDedupeHarness();
+  const state = harness.runtimeState;
+  harness.setSendPlaybackUpdateOverride(async (p) => ({ ok: p.seq === 1 }));
+  await harness.controller.broadcastPlayback(video, "pause");
+  harness.setNow(20_120);
+  await harness.controller.broadcastPlayback(video, "pause");
+  assert.equal(state.lastLocalIntentPlayState, "paused");
+  assert.equal(state.lastLocalIntentAt, 20_000);
+  assert.equal(state.lastLocalPlaybackVersion?.seq, 1);
+});
+
+test("a closed extension port cannot leave unsent seeks behind", async (t) => {
+  const { harness, video, state, timers, flush } = createScrubHarness();
+  t.after(timers.restore);
+  const unavailable = async () => {
+    throw new Error("Port closed");
+  };
+  harness.setSendPlaybackUpdateOverride(unavailable);
+  state.lastExplicitUserAction = { kind: "seek", at: 20_000 };
+  await harness.controller.broadcastPlayback(video, "seeking");
+  assert.equal(state.pendingLocalPlaybackOverride, null);
+  harness.setReserve(unavailable);
+  video.currentTime = 22;
+  await harness.controller.broadcastPlayback(video, "seeking");
+  await flush();
+  assert.equal(state.pendingLocalPlaybackOverride, null);
+  assert.equal(harness.runtimeMessages.length, 1);
+});
+
+test("an unchanged self pause completes rejoin and permits the next gesture", async (t) => {
+  const { harness, state, video, timers, sent } = createScrubHarness();
+  t.after(timers.restore);
+  state.hasReceivedInitialRoomState = true;
+  state.activeSharedByMemberId = "other";
+  video.currentTime = 10;
+  const room = roomStatusFor(harness);
+  const status = { roomCode: "ROOM01", memberId: "local-member", rttMs: null };
+  room.handleSyncStatus({ ...status, connected: false });
+  room.handleSyncStatus({ ...status, connected: true });
+  const snapshot = createRoomState({
+    actorId: "local-member",
+    currentTime: 10,
+    playState: "paused",
+  });
+  if (snapshot.sharedVideo) snapshot.sharedVideo.sharedByMemberId = "other";
+  await harness.controller.applyRoomState(snapshot);
+  assert.equal(state.hydrationReady, true);
+  assert.equal(state.pendingRoomStateHydration, false);
+  harness.setNow(26_000);
+  state.lastExplicitUserAction = { kind: "seek", at: 26_000 };
+  video.currentTime = 20;
+  await harness.controller.broadcastPlayback(video, "seeking");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].currentTime, 20);
+});
+
+test("an online pause is protected while the worker reply is in flight", async () => {
+  const { harness, video } = createDedupeHarness();
+  let finish!: () => void;
+  let plays = 0;
+  video.currentTime = 10;
+  video.play = async () => {
+    plays++;
+    video.paused = false;
+  };
+  harness.setSendPlaybackUpdateOverride(
+    () =>
+      new Promise((resolve) => {
+        finish = () => resolve({ ok: true });
+      }),
+  );
+  const pending = harness.controller.broadcastPlayback(video, "pause");
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  harness.setNow(20_010);
+  await harness.controller.applyRoomState(
+    createRoomState({ currentTime: 10, playState: "playing" }),
+  );
+  finish();
+  await pending;
+  await echoOwnState(harness, { currentTime: 10, playState: "paused" });
+  assert.equal(plays, 0);
+  assert.equal(video.paused, true);
+});
+
+test("a quick rejoin waits for the first applied pause without resetting navigation or autoplay", async (t) => {
+  const { harness, state, video, sent, timers, flush } = createScrubHarness(
+    false,
+    250,
+  );
+  t.after(timers.restore);
+  const room = roomStatusFor(harness);
+  const status = { roomCode: "ROOM01", memberId: "local-member", rttMs: null };
+  state.hasReceivedInitialRoomState = true;
+  state.postNavigationAnchorSharedUrl = state.activeSharedUrl;
+  state.sharedVideoNaturalEndUrl = state.activeSharedUrl;
+  state.sharedVideoNaturalEndAt = 19_900;
+  room.handleSyncStatus({ ...status, connected: false });
+  assert.equal(state.postNavigationAnchorSharedUrl, state.activeSharedUrl);
+  assert.equal(state.sharedVideoNaturalEndUrl, state.activeSharedUrl);
+  assert.equal(state.sharedVideoNaturalEndAt, 19_900);
+  state.postNavigationAnchorSharedUrl = null;
+  state.lastExplicitUserAction = { kind: "seek", at: 20_000 };
+  video.currentTime = 5;
+  room.handleSyncStatus({ ...status, connected: true });
+  await harness.controller.broadcastPlayback(video, "seeking");
+  await harness.controller.applyRoomState(
+    createRoomState({
+      currentTime: 10,
+      playState: "paused",
+      syncIntent: "explicit-seek",
+    }),
+  );
+  assert.equal(video.currentTime, 5);
+  await harness.controller.broadcastPlayback(video, "seeked");
+  await flush();
+  assert.equal(sent.length, 0);
+  assert.equal(video.currentTime, 10);
+  assert.equal(state.lastExplicitUserAction, null);
+  assert.equal(state.hydrationReady, true);
+});
+
+test("a rejected seek releases its local override and retry before a remote pause", async (t) => {
+  const { harness, state, video, flush, timers } = createScrubHarness();
+  t.after(timers.restore);
+  harness.setSendPlaybackUpdateOverride(async () => ({ ok: false }));
+  state.lastExplicitUserAction = { kind: "seek", at: 20_000 };
+  video.currentTime = 5;
+  await harness.controller.broadcastPlayback(video, "seeking");
+  await flush();
+  assert.equal(harness.runtimeMessages.length, 1);
+  assert.equal(state.lastLocalPlaybackVersion, null);
+  assert.equal(state.pendingLocalPlaybackOverride, null);
+  await harness.controller.applyRoomState(
+    createRoomState({
+      currentTime: 10,
+      playState: "paused",
+      syncIntent: "explicit-seek",
+    }),
+  );
+  assert.equal(video.currentTime, 10);
+});
+
+test("no sequence, no reply and negative replies cannot hold an unsent rate change", async () => {
+  for (const failure of ["sequence", "reply", "rejected"]) {
+    const { harness, video } = createDedupeHarness();
+    const state = harness.runtimeState;
+    state.activeRoomCode = "ROOM01";
+    state.lastExplicitUserAction = { kind: "ratechange", at: 20_000 };
+    video.playbackRate = 1.5;
+    if (failure === "sequence") harness.setReserve(async () => null);
+    if (failure === "rejected")
+      harness.setSendPlaybackUpdateOverride(async () => ({ ok: false }));
+    await harness.controller.broadcastPlayback(video, "ratechange");
+    assert.equal(
+      harness.runtimeMessages.length,
+      failure === "sequence" ? 0 : 1,
+    );
+    assert.equal(state.pendingLocalPlaybackOverride, null, failure);
+    assert.equal(state.lastLocalPlaybackVersion, null, failure);
+  }
+});
+
+test("a failed reservation for the trailing seek cannot protect a target that never left the page", async (t) => {
+  const { harness, state, video, seek, flush, timers, sent } =
+    createScrubHarness();
+  t.after(timers.restore);
+  await seek(5);
+  await seek(15);
+  assert.equal(sent.length, 1);
+  assert.equal(state.pendingLocalPlaybackOverride?.targetTime, 15);
+  harness.setReserve(async () => null);
+  await flush();
+  await harness.controller.applyRoomState(
+    createRoomState({
+      currentTime: 20,
+      playState: "paused",
+      syncIntent: "explicit-seek",
+    }),
+  );
+  assert.equal(video.currentTime, 20);
+  assert.equal(state.pendingLocalPlaybackOverride, null);
+});
+
+test("a stale negative playback reply cannot retire a newer coalesced gesture", async (t) => {
+  const { harness, state, video, flush, timers } = createScrubHarness();
+  t.after(timers.restore);
+  let rejectFirst!: () => void;
+  harness.setSendPlaybackUpdateOverride((payload) =>
+    payload.seq === 1
+      ? new Promise((resolve) => {
+          rejectFirst = () => resolve({ ok: false });
+        })
+      : Promise.resolve({ ok: true }),
+  );
+  state.lastExplicitUserAction = { kind: "seek", at: 20_000 };
+  video.currentTime = 5;
+  const first = harness.controller.broadcastPlayback(video, "seeking");
+  await new Promise<void>((done) => setImmediate(done));
+  video.currentTime = 15;
+  await harness.controller.broadcastPlayback(video, "seeking");
+  const newer = state.pendingLocalPlaybackOverride;
+  assert.equal(newer?.targetTime, 15);
+  rejectFirst();
+  await first;
+  assert.equal(state.pendingLocalPlaybackOverride, newer);
+  assert.equal(state.lastLocalPlaybackVersion, null);
+  await flush();
+  assert.equal(harness.runtimeMessages.length, 2);
+  assert.equal(state.pendingLocalPlaybackOverride?.targetTime, 15);
 });
 
 test("late sequence replies cannot roll back a newer dispatch or cross a room reset", async () => {
@@ -3560,6 +3893,7 @@ test("sync controller does not skip a duplicate that would still fix stale local
 
 test("sync controller keeps refreshing the local intent guard while deduping", async () => {
   const { harness, video } = createDedupeHarness();
+  harness.setSendPlaybackUpdateOverride(async () => ({ ok: true }));
 
   await harness.controller.broadcastPlayback(video, "seeked");
   await echoOwnState(harness);

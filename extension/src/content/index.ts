@@ -120,6 +120,7 @@ const roomStateController = createRoomStateController({
   getSharedVideo: () => shareController.getSharedVideo(),
   normalizeUrl,
   debugLog,
+  resetPlaybackDelivery: () => syncController.resetPlaybackDelivery(),
   resetPlaybackSyncState: (reason) =>
     syncController.resetPlaybackSyncState(reason),
   scheduleHydrationRetry: (delayMs) =>

@@ -89,6 +89,7 @@ function createController(overrides: {
     notifyRoomStateToasts: () => {},
     maybeShowSharedVideoToast: () => {},
     cancelActiveSoftApply: () => {},
+    resetPlaybackDelivery: () => {},
     resetPlaybackSyncState: overrides.resetPlaybackSyncState ?? (() => {}),
     activatePauseHold: () => {
       _pauseHoldActivated = true;

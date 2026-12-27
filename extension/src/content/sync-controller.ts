@@ -58,6 +58,7 @@ const DUPLICATE_BROADCAST_TIME_EPSILON_SECONDS = 0.05;
 
 export interface SyncController {
   setPlayerPointer(press: ContentRuntimeState["playerPointer"]): void;
+  resetPlaybackDelivery(): void;
   resetPlaybackSyncState(reason: string): void;
   hasRecentRemoteStopIntent(currentVideoUrl: string): boolean;
   cancelActiveSoftApply(video: HTMLVideoElement | null, reason: string): void;
@@ -352,10 +353,12 @@ export function createSyncController(args: {
     debugLog: args.debugLog,
   });
 
+  // A worker can disappear while a port is waiting for an answer.
+  const reserveSequence = () => args.nextSeq().catch(() => null);
   let lastDispatch: PlaybackDraft | null = null;
   let lastReservedSeq = -1;
   const seeks = createSeekBroadcastController({
-    nextSeq: args.nextSeq,
+    nextSeq: reserveSequence,
     state: args.runtimeState,
     getVideoElement: args.getVideoElement,
     getCurrentPlaybackVideo: args.getCurrentPlaybackVideo,
@@ -371,22 +374,32 @@ export function createSyncController(args: {
       ),
   });
 
-  function resetPlaybackSyncState(reason: string): void {
-    seeks.reset();
+  // A transport interruption retires the old socket's work. The player,
+  // navigation anchor and natural-end evidence still belong to this page.
+  function resetPlaybackDelivery(): void {
     invalidatePlaybackContext(args.runtimeState);
-    softApply.cancelActiveSoftApply(args.getVideoElement(), `reset:${reason}`);
+    seeks.reset();
+    roomStateApplyController.clearDeferredRemotePaused();
     args.lastAppliedVersionByActor.clear();
     clearRemoteFollowPlayingWindow();
     args.runtimeState.suppressedRemotePlayback = null;
     args.runtimeState.recentRemotePlayingIntent = null;
     args.runtimeState.pendingPlaybackApplication = null;
     pendingLocalOverride.clearPendingLocalPlaybackOverride("reset");
+    args.runtimeState.lastLocalPlaybackVersion = null;
+    args.runtimeState.lastLocalIntentPlayState = null;
+    roomConfirmedBroadcast = null;
+    lastDispatch = null;
+  }
+
+  function resetPlaybackSyncState(reason: string): void {
+    resetPlaybackDelivery();
+    softApply.cancelActiveSoftApply(args.getVideoElement(), `reset:${reason}`);
     args.runtimeState.programmaticApplyUntil = 0;
     args.runtimeState.programmaticApplyAt = 0;
     args.runtimeState.programmaticApplyScope = "all";
     args.runtimeState.programmaticApplySignature = null;
     softApply.clearSoftApplyCooldown();
-    args.runtimeState.lastLocalPlaybackVersion = null;
     args.runtimeState.intendedPlaybackRate = 1;
     // The pause classification (`lastBufferSignalAt`, `pauseStartedAt`,
     // `pauseClassifiedAsBuffer`) is deliberately NOT cleared here. It describes
@@ -397,8 +410,6 @@ export function createSyncController(args: {
     // should have corrected the room's `buffering` to `paused` dropped silently
     // on every share (#258). A real navigation still clears it, through
     // `resetUserGestureState`, which is where the element genuinely changes.
-    roomConfirmedBroadcast = null;
-    lastDispatch = null;
     args.runtimeState.lastNonSharedGuardUrl = null;
     args.runtimeState.lastExplicitPlaybackAction = null;
     // Preserve the user's authorization to keep watching a non-shared local video
@@ -532,6 +543,17 @@ export function createSyncController(args: {
   }
 
   function acceptInitialRoomStateHydration(): void {
+    // End callbacks from the offline player only when the new baseline has
+    // actually applied, including a pause that had to wait for debounce.
+    if (
+      !args.runtimeState.hydrationReady &&
+      args.runtimeState.hasReceivedInitialRoomState
+    ) {
+      invalidatePlaybackContext(args.runtimeState);
+      args.runtimeState.lastExplicitUserAction = null;
+      args.runtimeState.explicitSeekOriginPlayState = null;
+    }
+    args.runtimeState.hydrationReady = true;
     args.runtimeState.pendingRoomStateHydration = false;
     args.runtimeState.hasReceivedInitialRoomState = true;
   }
@@ -931,6 +953,8 @@ export function createSyncController(args: {
     validatedSeek?: SeekDelivery,
     reservedSeq?: number,
   ): Promise<void> {
+    const waitingForMember =
+      args.runtimeState.activeRoomCode && !args.runtimeState.localMemberId;
     const playbackContextGeneration =
       args.runtimeState.playbackContextGeneration;
     let now = monotonicNow();
@@ -1611,7 +1635,10 @@ export function createSyncController(args: {
       userGestureGraceMs: args.userGestureGraceMs,
     });
 
+    // Keep local player and navigation bookkeeping active while offline,
+    // but do not let a gesture claim the next snapshot or schedule a retry.
     if (
+      waitingForMember ||
       seeks.isIntermediate(video, eventSource, playState, broadcastPlaybackRate)
     )
       return;
@@ -1656,6 +1683,7 @@ export function createSyncController(args: {
       // remote `playing` from overriding a pause we just made; the repeats a
       // player event emits used to keep pushing it forward, so dropping them
       // silently would shorten the protection.
+      args.runtimeState.pendingLocalIntent = null;
       args.runtimeState.lastLocalIntentAt = now;
       args.runtimeState.lastLocalIntentPlayState = playState;
       logHeartbeatMessage(
@@ -1673,8 +1701,6 @@ export function createSyncController(args: {
     // so writing the temporary catch-up rate here taught the guard to accept it
     // and disarmed it for every subsequent leak (#238).
     args.runtimeState.intendedPlaybackRate = broadcastPlaybackRate;
-    args.runtimeState.lastLocalIntentAt = now;
-    args.runtimeState.lastLocalIntentPlayState = playState;
     const draft = createPlaybackBroadcastPayload({
       currentVideo,
       currentTime: video.currentTime,
@@ -1690,18 +1716,49 @@ export function createSyncController(args: {
       // and this is the only place in the function where the wire one is right.
       updatedAt: Date.now(),
     });
+    const intent: NonNullable<ContentRuntimeState["pendingLocalIntent"]> = {
+      at: now,
+      playState,
+      // Coalescing can replace an unacknowledged target, but a snapshot it
+      // blocked still needs recovery if the replacement also fails.
+      missedRoomState:
+        args.runtimeState.pendingLocalIntent?.missedRoomState ?? false,
+    };
+    args.runtimeState.pendingLocalIntent = intent;
     const override = pendingLocalOverride.rememberPendingLocalPlaybackOverride(
       draft,
       now,
     );
 
+    // A newer drag can already own an unnumbered target. Sequence numbers
+    // cannot identify it until the worker has replied, but object identity can.
+    const releaseDraft = () => {
+      if (
+        override &&
+        args.runtimeState.pendingLocalPlaybackOverride === override
+      ) {
+        pendingLocalOverride.clearPendingLocalPlaybackOverride("not forwarded");
+      }
+      if (args.runtimeState.pendingLocalIntent === intent) {
+        args.runtimeState.pendingLocalIntent = null;
+        // A pause may have been the last frame. Re-read the current room,
+        // never replay a position that a newer frame can supersede.
+        if (intent.missedRoomState)
+          roomStateApplyController.scheduleHydrationRetry(0);
+      }
+    };
     // Sample and coalesce before yielding to the worker. A seek and its
     // waiting event see the same frozen position only until playback resumes.
-    if (seeks.defer(video, draft, eventSource, validatedSeek)) return;
+    if (seeks.defer(video, draft, eventSource, releaseDraft, validatedSeek))
+      return;
     lastDispatch = draft;
+    const discard = () => {
+      seeks.cancel(draft);
+      releaseDraft();
+    };
     const { playerSessionGeneration, programmaticApplyAt, lastForcedPauseAt } =
       args.runtimeState;
-    const seq = reservedSeq ?? (await args.nextSeq());
+    const seq = reservedSeq ?? (await reserveSequence());
     if (
       seq === null ||
       seq <= lastReservedSeq ||
@@ -1711,8 +1768,10 @@ export function createSyncController(args: {
       programmaticApplyAt !== args.runtimeState.programmaticApplyAt ||
       lastForcedPauseAt !== args.runtimeState.lastForcedPauseAt ||
       args.getVideoElement() !== video
-    )
+    ) {
+      discard();
       return;
+    }
     lastReservedSeq = seq;
     // Update only this observation. A newer coalesced target has its own
     // unnumbered draft and must survive the earlier operation's echo.
@@ -1734,13 +1793,16 @@ export function createSyncController(args: {
       );
     }
 
-    const response = await args.sendPlaybackUpdate(payload);
-    if (response === null) {
+    const response = await args.sendPlaybackUpdate(payload).catch(() => null);
+    if (!response?.ok) {
+      discard();
       args.debugLog(
-        `Dropped playback update actor=${payload.actorId} playState=${payload.playState} url=${payload.url} delta=0.00 result=no-response seq=${payload.seq} source=${eventSource} intent=${payload.syncIntent ?? "none"} rate=${payload.playbackRate.toFixed(2)}`,
+        `Dropped playback update actor=${payload.actorId} playState=${payload.playState} url=${payload.url} delta=0.00 result=${response ? "not-forwarded" : "no-response"} seq=${payload.seq} source=${eventSource} intent=${payload.syncIntent ?? "none"} rate=${payload.playbackRate.toFixed(2)}`,
       );
       return;
     }
+    if (args.runtimeState.pendingLocalIntent === intent)
+      args.runtimeState.pendingLocalIntent = null;
     const currentLocalVersion = args.runtimeState.lastLocalPlaybackVersion;
     if (
       playbackContextGeneration !==
@@ -1752,6 +1814,11 @@ export function createSyncController(args: {
         `Ignored stale playback update acknowledgement seq=${payload.seq}`,
       );
       return;
+    }
+    // A rejected repeat must not erase a pause that did make it to the wire.
+    if (now >= args.runtimeState.lastLocalIntentAt) {
+      args.runtimeState.lastLocalIntentAt = now;
+      args.runtimeState.lastLocalIntentPlayState = playState;
     }
     args.runtimeState.lastLocalPlaybackVersion = {
       serverTime: payload.serverTime,
@@ -1820,6 +1887,7 @@ export function createSyncController(args: {
     notifyRoomStateToasts: args.notifyRoomStateToasts,
     maybeShowSharedVideoToast: args.maybeShowSharedVideoToast,
     cancelActiveSoftApply: softApply.cancelActiveSoftApply,
+    resetPlaybackDelivery,
     resetPlaybackSyncState,
     activatePauseHold,
     clearRemoteFollowPlayingWindow,
@@ -1876,6 +1944,7 @@ export function createSyncController(args: {
 
   return {
     setPlayerPointer: seeks.setPlayerPointer,
+    resetPlaybackDelivery,
     resetPlaybackSyncState,
     hasRecentRemoteStopIntent,
     cancelActiveSoftApply: softApply.cancelActiveSoftApply,
