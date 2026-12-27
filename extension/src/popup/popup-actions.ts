@@ -1,6 +1,7 @@
 import {
   isShareCurrentVideoResponse,
   type BackgroundPopupState,
+  type PopupToBackgroundMessage,
 } from "../shared/messages";
 import { getUiLanguage, t } from "../shared/i18n";
 import { areSharedVideoUrlsEqual } from "../shared/url";
@@ -251,10 +252,10 @@ export function bindPopupActions(args: {
   async function handleShareCurrentVideo(): Promise<void> {
     const attempt = ++shareAttempt;
     patchUiState({ localStatusMessage: null });
-    const state = args.getPopupState() ?? (await args.queryState());
-    const { roomCode, serverUrl } = state;
+    const initial = args.getPopupState() ?? (await args.queryState());
+    const { roomCode, serverUrl } = initial;
     const stillCurrent = () => {
-      const current = args.getPopupState() ?? state;
+      const current = args.getPopupState() ?? initial;
       return (
         attempt === shareAttempt &&
         !args.uiStateStore.getState().roomActionPending &&
@@ -284,6 +285,8 @@ export function bindPopupActions(args: {
       return;
     }
 
+    const state = args.getPopupState() ?? initial;
+    if (state.roomCode && !state.roomState) return;
     const currentVideo = activeVideo.payload.video;
     if (!state.roomCode) {
       const shouldCreateRoom = window.confirm(
@@ -313,7 +316,14 @@ export function bindPopupActions(args: {
     // Room snapshots clear the background's connection error. This button
     // has its own reply, so a delayed refresh cannot erase a rejected share.
     const result: unknown = await chrome.runtime
-      .sendMessage({ type: "popup:share-current-video" })
+      .sendMessage({
+        type: "popup:share-current-video",
+        confirmation: {
+          roomCode: state.roomCode,
+          previousUrl: state.roomState?.sharedVideo?.url ?? null,
+          videoUrl: currentVideo.url,
+        },
+      } satisfies PopupToBackgroundMessage)
       .catch(() => undefined);
     if (!stillCurrent()) return;
     if (!isShareCurrentVideoResponse(result)) {

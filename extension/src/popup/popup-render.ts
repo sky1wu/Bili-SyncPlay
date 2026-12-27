@@ -98,9 +98,12 @@ export function renderPopup(args: {
     !args.state.connected,
   );
   args.refs.roomStatus.textContent = args.state.roomCode ?? "-";
-  args.refs.membersStatus.textContent = t("membersCount", {
-    count: args.state.roomState?.members.length ?? 0,
-  });
+  const rejoining = Boolean(args.state.roomCode && !args.state.connected);
+  args.refs.membersStatus.textContent = rejoining
+    ? "-"
+    : t("membersCount", {
+        count: args.state.roomState?.members.length ?? 0,
+      });
   args.refs.debugMemberStatus.textContent =
     args.state.displayName ?? args.state.memberId ?? "-";
   args.refs.retryStatusValue.textContent =
@@ -141,7 +144,10 @@ export function renderPopup(args: {
     serverUrlFocused,
   );
 
-  args.refs.copyRoomButton.disabled = !args.state.roomCode;
+  args.refs.copyRoomButton.disabled = !args.state.roomCode || rejoining;
+  args.refs.shareCurrentVideoButton.disabled = Boolean(
+    args.state.roomCode && !args.state.roomState,
+  );
   args.refs.copyRoomButton.classList.toggle(
     "success-button",
     args.copyRoomSuccess,
@@ -150,7 +156,12 @@ export function renderPopup(args: {
     "success-button",
     args.copyLogsSuccess,
   );
-  args.refs.roomPanelJoined.hidden = !args.state.roomCode;
+  args.refs.roomPanelSession.hidden = !args.state.roomCode;
+  args.refs.roomPanelJoined.hidden = !args.state.roomCode || rejoining;
+  args.refs.roomPanelRejoining.hidden = !rejoining;
+  args.refs.roomPanelRejoining.textContent = rejoining
+    ? t("statusRejoining", { roomCode: args.state.roomCode })
+    : "";
   args.refs.roomPanelIdle.hidden = Boolean(args.state.roomCode);
   applyRoomActionControlState({
     refs: args.refs,
@@ -179,11 +190,13 @@ export function renderPopup(args: {
     !args.state.roomState?.sharedVideo?.url,
   );
 
-  renderMemberList(
-    args.refs.memberList,
-    args.state.roomState?.members ?? [],
-    args.state.memberId,
-  );
+  if (rejoining) args.refs.memberList.replaceChildren();
+  else
+    renderMemberList(
+      args.refs.memberList,
+      args.state.roomState?.members ?? [],
+      args.state.memberId,
+    );
   renderLogs(args.refs.logs, args.state.logs);
 
   if (args.state.pendingJoinRoomCode || args.roomActionPending) {

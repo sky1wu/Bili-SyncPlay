@@ -100,6 +100,7 @@ If a member later browses to a different non-shared video while still in the roo
   - create a room and get an invite string
   - join a room with `roomCode:joinToken`
   - copy and share invites directly from the popup
+  - automatically retry after a disconnect if the room is full or temporarily unavailable. Click `Leave` in the popup to stop retrying.
 - Playback sync
   - share the current page video from the popup
   - the in-page button shows success after the room confirms the share. On older servers it only reports that the request was sent.

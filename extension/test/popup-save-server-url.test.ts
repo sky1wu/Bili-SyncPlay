@@ -20,7 +20,9 @@ const REF_KEYS = [
   "roomStatus",
   "membersStatus",
   "message",
+  "roomPanelSession",
   "roomPanelJoined",
+  "roomPanelRejoining",
   "roomPanelIdle",
   "roomCodeInput",
   "copyRoomButton",
@@ -323,8 +325,8 @@ function shareBindings(share: () => Promise<unknown>) {
   Object.assign(globalThis, {
     chrome: {
       runtime: {
-        async sendMessage({ type }: { type: string }) {
-          if (type === "popup:get-active-video")
+        async sendMessage(message: { type: string }) {
+          if (message.type === "popup:get-active-video")
             return {
               ok: true,
               tabId: 1,
@@ -337,7 +339,14 @@ function shareBindings(share: () => Promise<unknown>) {
                 playback: null,
               },
             };
-          assert.equal(type, "popup:share-current-video");
+          assert.deepEqual(message, {
+            type: "popup:share-current-video",
+            confirmation: {
+              roomCode: "ROOM01",
+              previousUrl: null,
+              videoUrl: "https://www.bilibili.com/video/BV1xx411c7mD",
+            },
+          });
           return share();
         },
       },

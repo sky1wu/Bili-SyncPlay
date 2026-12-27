@@ -4,7 +4,8 @@ import type {
   RoomSessionState,
   ShareState,
 } from "./runtime-state";
-import { validateServerUrl } from "./server-url";
+import { canResumeRoomAt, validateServerUrl } from "./server-url";
+import { retireSocket } from "./socket-lifecycle";
 import { shouldClearPendingLocalShareOnServerUrlChange } from "./room-state";
 
 export function createServerUrlController(args: {
@@ -15,6 +16,8 @@ export function createServerUrlController(args: {
   notifyAll: () => void;
   connect: () => Promise<void>;
   resetReconnectState: () => void;
+  onSocketClosed: () => void;
+  clearCurrentRoomContext: (reason: string) => Promise<void>;
   stopClockSyncTimer: () => void;
   clearPendingLocalShare: (reason: string) => void;
   log: (scope: "background", message: string) => void;
@@ -49,22 +52,31 @@ export function createServerUrlController(args: {
         args.clearPendingLocalShare("server URL changed");
       }
 
+      // Retire the old server's pending probe, handshake and backoff before
+      // yielding to storage, even if its socket has not opened yet.
+      const resume = canResumeRoomAt(
+        args.connectionState.serverUrl,
+        normalized,
+      );
+      args.resetReconnectState();
+      retireSocket(args);
+      const { connectEpoch } = args.connectionState;
       args.connectionState.serverUrl = normalized;
       args.connectionState.lastError = null;
+      if (resume) {
+        args.onSocketClosed();
+      } else {
+        // Clear the old session synchronously, then persist its removal
+        // before publishing the new address to the next worker startup.
+        await args.clearCurrentRoomContext("server endpoint changed");
+        if (args.connectionState.serverUrl !== normalized) return;
+      }
       await args.persistProfileState();
+      if (args.connectionState.connectEpoch !== connectEpoch) return;
       args.log(
         "background",
         `Server URL updated to ${args.connectionState.serverUrl}`,
       );
-
-      if (args.connectionState.socket) {
-        args.resetReconnectState();
-        args.stopClockSyncTimer();
-        const currentSocket = args.connectionState.socket;
-        args.connectionState.socket = null;
-        args.connectionState.connected = false;
-        currentSocket.close();
-      }
 
       if (
         args.roomSessionState.roomCode ||

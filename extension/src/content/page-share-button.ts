@@ -139,6 +139,11 @@ export async function shareCurrentPageVideoFromContent(args: {
     const shareResponse = await args
       .runtimeSendMessage({
         type: "content:share-current-video",
+        confirmation: {
+          roomCode: contextResponse.roomCode,
+          previousUrl: contextResponse.sharedVideo?.url ?? null,
+          videoUrl: payload.video.url,
+        },
       })
       .catch(() => undefined);
     if (!isShareCurrentVideoResponse(shareResponse)) {

@@ -71,6 +71,10 @@ const MESSAGES: Record<"zh" | "en", MessageCatalog> = {
     invalidServerUrl: "服务端地址必须以 ws:// 或 wss:// 开头。",
     serverUrlAdjusted: "服务端地址已调整为 {resolved}，请核对。",
     joinTimeout: "加入房间超时，请重试。",
+    rejoinTimeout: "重新加入房间超时，将自动重试。",
+    statusRejoining: "正在重新加入房间 {roomCode}",
+    shareRoomNotReady: "正在获取房间状态，请稍后再分享。",
+    shareContextChanged: "房间或视频已变化，请重新确认分享。",
     connectionServerUnreachable: "无法连接到同步服务器。",
     connectionHandshakeRejected:
       "服务器可达，但 WebSocket 握手被拒绝。请检查服务端状态，以及反向代理是否已正确转发 WebSocket。",
@@ -185,6 +189,12 @@ const MESSAGES: Record<"zh" | "en", MessageCatalog> = {
     invalidServerUrl: "Server URL must start with ws:// or wss://.",
     serverUrlAdjusted: "Server URL was adjusted to {resolved}; please verify.",
     joinTimeout: "Joining the room timed out. Please try again.",
+    rejoinTimeout: "Rejoining timed out. Retrying automatically.",
+    statusRejoining: "Rejoining room {roomCode}",
+    shareRoomNotReady:
+      "Waiting for the current room state. Please try sharing again shortly.",
+    shareContextChanged:
+      "The room or video changed. Please confirm the share again.",
     connectionServerUnreachable: "Unable to connect to the sync server.",
     connectionHandshakeRejected:
       "The server is reachable, but the WebSocket handshake was rejected. Check the server status and make sure the reverse proxy forwards WebSocket correctly.",

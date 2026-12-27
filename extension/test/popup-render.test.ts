@@ -8,6 +8,8 @@ import {
 } from "../src/popup/popup-render";
 import type { PopupRefs } from "../src/popup/popup-view";
 import { setLocaleForTests } from "../src/shared/i18n";
+import { createPopupStateSnapshot } from "../src/background/popup-bus";
+import { createBackgroundRuntimeState } from "../src/background/runtime-state";
 
 class FakeClassList {
   private readonly classes = new Set<string>();
@@ -79,7 +81,9 @@ function createPopupRefs(): PopupRefs {
     roomStatus: createElement() as unknown as HTMLElement,
     membersStatus: createElement() as unknown as HTMLElement,
     message: createElement() as unknown as HTMLElement,
+    roomPanelSession: createElement() as unknown as HTMLElement,
     roomPanelJoined: createElement() as unknown as HTMLElement,
+    roomPanelRejoining: createElement() as unknown as HTMLElement,
     roomPanelIdle: createElement() as unknown as HTMLElement,
     roomCodeInput: createElement() as unknown as HTMLInputElement,
     copyRoomButton: createElement() as unknown as HTMLButtonElement,
@@ -121,6 +125,80 @@ test("applyRoomActionControlState disables room actions during room transitions"
   assert.equal(refs.joinRoomButton.disabled, true);
   assert.equal(refs.leaveRoomButton.disabled, true);
   assert.equal(refs.roomCodeInput.disabled, true);
+});
+
+test("rejoining hides the cached room during the handshake and backoff but keeps Leave available", (t) => {
+  setLocaleForTests("en-US");
+  const originalDocument = globalThis.document;
+  Object.assign(globalThis, { document: fakeDocument });
+  t.after(() => {
+    Object.assign(globalThis, { document: originalDocument });
+    setLocaleForTests(null);
+  });
+  const refs = createPopupRefs();
+  const state = createBackgroundRuntimeState();
+  state.room.roomCode = "ROOM01";
+  state.room.memberId = "alice";
+  state.room.roomState = {
+    roomCode: "ROOM01",
+    members: [{ id: "alice", name: "Alice" }],
+    sharedVideo: null,
+    playback: null,
+  };
+  function render() {
+    const { payload } = createPopupStateSnapshot({
+      state,
+      retryInMs: 2000,
+      announcement: null,
+    });
+    renderPopup({
+      refs,
+      state: payload,
+      serverUrlDraft: { value: "", dirty: false },
+      roomCodeDraft: "",
+      setRoomCodeDraft: () => {},
+      localStatusMessage: null,
+      roomActionPending: false,
+      lastKnownPendingCreateRoom: false,
+      lastKnownPendingJoinRoomCode: null,
+      lastKnownRoomCode: "ROOM01",
+      copyRoomSuccess: false,
+      copyLogsSuccess: false,
+      sendPopupLog: async () => {},
+    });
+    return payload;
+  }
+  state.connection.connected = true;
+  render();
+  assert.match(refs.memberList.textContent ?? "", /Alice/);
+  for (const open of [true, false]) {
+    state.connection.connected = open;
+    state.room.pendingJoinRequestSent = open;
+    const payload = render();
+    assert.equal(payload.memberId, null);
+    assert.equal(payload.roomState, null);
+    assert.equal(refs.roomPanelSession.hidden, false);
+    assert.equal(refs.roomPanelJoined.hidden, true);
+    assert.equal(refs.roomPanelRejoining.hidden, false);
+    assert.match(
+      refs.roomPanelRejoining.textContent ?? "",
+      /Rejoining room ROOM01/,
+    );
+    assert.equal(refs.serverStatus.classList.contains("is-connected"), false);
+    assert.equal(refs.memberList.children.length, 0);
+    assert.equal(refs.leaveRoomButton.disabled, false);
+    assert.equal(refs.shareCurrentVideoButton.disabled, true);
+  }
+  state.connection.connected = true;
+  state.room.awaitingFreshRoomState = true;
+  assert.equal(render().roomState, null);
+  assert.equal(refs.shareCurrentVideoButton.disabled, true);
+  state.room.awaitingFreshRoomState = false;
+  render();
+  assert.equal(refs.roomPanelJoined.hidden, false);
+  assert.equal(refs.roomPanelRejoining.hidden, true);
+  assert.equal(refs.shareCurrentVideoButton.disabled, false);
+  assert.match(refs.memberList.textContent ?? "", /Alice/);
 });
 
 test("renderPopup updates popup metrics, owner hint, logs, and draft values", async () => {

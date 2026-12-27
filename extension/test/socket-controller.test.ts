@@ -4,6 +4,7 @@ import type { SharedVideo } from "@bili-syncplay/protocol";
 import { createBackgroundRuntimeState } from "../src/background/runtime-state";
 import { createOutgoingMessageController } from "../src/background/outgoing-message-controller";
 import { createSocketController } from "../src/background/socket-controller";
+import { createServerUrlController } from "../src/background/server-url-controller";
 import { setLocaleForTests, t } from "../src/shared/i18n";
 import { installClockStubs } from "./clock-stubs";
 
@@ -620,6 +621,116 @@ test("an admin reset aborts an in-flight reconnect probe instead of opening a gh
   } finally {
     harness?.controller.clearReconnectTimer();
     globals.restore();
+  }
+});
+
+test("rejected rejoins retain backoff across opens, popup reads and late socket events", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const globals = installGlobals();
+  t.after(globals.restore);
+  const h = createHarness();
+  const { room, connection } = h.runtimeState;
+  room.joinToken = "join";
+  room.memberToken = "member";
+  await h.controller.connect();
+  for (const [attempt, delay] of [1000, 2000, 4000].entries()) {
+    const socket = createdSockets[attempt];
+    socket.readyState = FakeWebSocket.OPEN;
+    socket.emit("open", {});
+    assert.equal(connection.reconnectAttempt, attempt);
+    h.controller.retryConnection();
+    assert.equal(socket.closeCalls, 1);
+    assert.equal(connection.connected, false);
+    assert.equal(connection.socket, null);
+    assert.equal(room.memberToken, "member");
+    socket.emit("message", {
+      data: JSON.stringify({
+        type: "room:joined",
+        payload: { roomCode: "ROOM01", memberId: "old", memberToken: "old" },
+      }),
+    });
+    socket.emit("close", closeEvent());
+    assert.deepEqual(h.serverMessages, []);
+    assert.equal(h.closes, 0);
+    t.mock.timers.tick(delay - 1);
+    await Promise.all(Array.from({ length: 8 }, () => h.controller.connect()));
+    assert.equal(createdSockets.length, attempt + 1);
+    t.mock.timers.tick(1);
+    await Promise.resolve();
+    assert.equal(createdSockets.length, attempt + 2);
+  }
+  h.controller.resetReconnectState();
+  assert.equal(connection.reconnectAttempt, 0);
+});
+
+test("switching servers retires the previous rejoin, backoff or probe before profile persistence", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const phase of ["backoff", "probe", "open"] as const) {
+    const globals = installGlobals();
+    try {
+      const h = createHarness({ withProbeFetch: phase === "probe" });
+      const { connection, room, share } = h.runtimeState;
+      room.joinToken = "join";
+      room.memberToken = "member";
+      blockFetch = phase === "probe";
+      const before = h.controller.connect();
+      if (!blockFetch) {
+        await before;
+        createdSockets[0].emit("open", {});
+        if (phase === "backoff") h.controller.retryConnection();
+      }
+      let release!: () => void;
+      const saved = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let cancelled = 0;
+      const controller = createServerUrlController({
+        connectionState: connection,
+        roomSessionState: room,
+        shareState: share,
+        persistProfileState: () => saved,
+        clearCurrentRoomContext: async () =>
+          assert.fail("same endpoint upgrade lost membership"),
+        notifyAll: () => {},
+        connect: h.controller.connect,
+        resetReconnectState: h.controller.resetReconnectState,
+        onSocketClosed: () => {
+          cancelled++;
+        },
+        stopClockSyncTimer: () => {},
+        clearPendingLocalShare: () => {},
+        log: () => {},
+        logInvalidServerUrl: () => {},
+      });
+      const change = controller.updateServerUrl("wss://localhost:9998");
+      assert.equal(connection.socket, null);
+      assert.equal(connection.connectProbe, null);
+      assert.equal(connection.reconnectTimer, null);
+      assert.equal(cancelled, 1);
+      const old = createdSockets[0];
+      old?.emit("message", {
+        data: JSON.stringify({
+          type: "error",
+          payload: { code: "room_full", message: "late" },
+        }),
+      });
+      blockFetch = false;
+      releaseFetch?.();
+      await before;
+      t.mock.timers.tick(10_000);
+      assert.equal(createdSockets.length, phase === "probe" ? 0 : 1);
+      release();
+      await change;
+      const current = createdSockets.at(-1)!;
+      assert.equal(current.url, "wss://localhost:9998");
+      old?.emit("close", closeEvent("Admin closed room"));
+      assert.equal(current.closeCalls, 0);
+      assert.equal(room.memberToken, "member");
+      assert.deepEqual(h.serverMessages, []);
+      assert.deepEqual(h.adminResets, []);
+    } finally {
+      globals.restore();
+    }
   }
 });
 

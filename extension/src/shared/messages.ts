@@ -14,6 +14,14 @@ export interface SharedVideoToastPayload {
   videoUrl: string;
 }
 
+// Bind a manual request to the room and the two videos the user saw.
+// This context stays inside the extension.
+export interface ShareConfirmation {
+  roomCode: string | null;
+  previousUrl: string | null;
+  videoUrl: string;
+}
+
 export type PopupToBackgroundMessage =
   | { type: "popup:create-room" }
   | { type: "popup:join-room"; roomCode: string; joinToken: string }
@@ -21,7 +29,7 @@ export type PopupToBackgroundMessage =
   | { type: "popup:debug-log"; message: string }
   | { type: "popup:get-state" }
   | { type: "popup:get-active-video" }
-  | { type: "popup:share-current-video" }
+  | { type: "popup:share-current-video"; confirmation: ShareConfirmation }
   | { type: "popup:set-server-url"; serverUrl: string }
   | { type: "popup:set-page-share-button-enabled"; enabled: boolean }
   | { type: "popup:open-shared-video" }
@@ -38,7 +46,7 @@ export type ContentToBackgroundMessage =
   | { type: "content:report-user"; payload: { displayName: string } }
   | { type: "content:get-room-state" }
   | { type: "content:get-share-context" }
-  | { type: "content:share-current-video" }
+  | { type: "content:share-current-video"; confirmation: ShareConfirmation }
   | {
       type: "content:auto-share-next-video";
       payload: { previousSharedUrl: string; targetNormalizedUrl: string };

@@ -6,6 +6,10 @@ import { createRoomRefreshController } from "../src/background/room-refresh-cont
 import { createPlaybackSequence } from "../src/background/playback-sequence";
 import { createMessageController } from "../src/background/message-controller";
 import type { RoomState } from "@bili-syncplay/protocol";
+import {
+  isShareContextResponse,
+  isShareCurrentVideoResponse,
+} from "../src/shared/messages";
 
 // Node < 22 has no global WebSocket; production `isSocketWritable` reads
 // `WebSocket.OPEN`. Provide the readyState statics so these unit tests run on
@@ -187,8 +191,10 @@ function createControllerHarness(
       },
     },
     shareController: {
-      async requestManualShare(readVideo) {
+      async requestManualShare(readVideo, validate) {
         const response = await readVideo();
+        const error = response.payload && validate?.(response.payload.video);
+        if (error) return { ok: false, error };
         const result =
           response.ok && response.payload
             ? await this.queueOrSendSharedVideo(
@@ -489,6 +495,78 @@ test("message controller returns share context for content page actions", async 
   });
 });
 
+const confirmation = {
+  roomCode: "ROOM01",
+  previousUrl: null,
+  videoUrl: "https://www.bilibili.com/video/BV199W9zEEcH",
+};
+
+test("manual share refuses an unknown room before and after room:joined", async () => {
+  const h = createControllerHarness();
+  h.roomSessionState.awaitingFreshRoomState = true;
+  for (const pending of [true, false]) {
+    h.roomSessionState.pendingJoinRequestSent = pending;
+    for (const type of [
+      "popup:share-current-video",
+      "content:share-current-video",
+    ] as const) {
+      await h.controller.handleRuntimeMessage(
+        { type, confirmation },
+        createSender({ id: 1 }),
+        (result) =>
+          assert.ok(
+            isShareCurrentVideoResponse(result) && !result.ok && result.error,
+          ),
+      );
+    }
+  }
+  assert.equal(h.calls.getVideoPayloadFromTab.length, 0);
+  assert.equal(h.calls.queueOrSendSharedVideo.length, 0);
+});
+
+test("manual share cannot override a different room or video after confirmation", async () => {
+  for (const change of [
+    "room",
+    "video",
+    "rejoin",
+    "socket",
+    "target",
+  ] as const) {
+    const h = createControllerHarness({
+      onReadTabPayload: () => {
+        const room = h.roomSessionState;
+        if (change === "rejoin") room.awaitingFreshRoomState = true;
+        if (change === "socket")
+          h.connectionState.socket = {
+            readyState: WebSocket.OPEN,
+          } as WebSocket;
+        if (change === "room") room.roomCode = "ROOM02";
+        if (change === "video" && room.roomState)
+          room.roomState.sharedVideo = {
+            url: "https://www.bilibili.com/video/BV1xx411c7mD",
+            videoId: "BV1xx411c7mD",
+            title: "Other",
+          };
+      },
+    });
+    await h.controller.handleRuntimeMessage(
+      {
+        type: "content:share-current-video",
+        confirmation:
+          change === "target"
+            ? {
+                ...confirmation,
+                videoUrl: "https://www.bilibili.com/video/BV1xx411c7mD",
+              }
+            : confirmation,
+      },
+      createSender({ id: 1 }),
+      (result) => assert.partialDeepStrictEqual(result, { ok: false }),
+    );
+    assert.equal(h.calls.queueOrSendSharedVideo.length, 0, change);
+  }
+});
+
 test("message controller shares content page video by reading the sender tab", async () => {
   const harness = createControllerHarness();
   let response: unknown;
@@ -500,6 +578,7 @@ test("message controller shares content page video by reading the sender tab", a
   await harness.controller.handleRuntimeMessage(
     {
       type: "content:share-current-video",
+      confirmation,
     },
     createSender(senderTab),
     (nextResponse) => {
@@ -549,6 +628,7 @@ test("message controller reports content page share read failures", async () => 
   await harness.controller.handleRuntimeMessage(
     {
       type: "content:share-current-video",
+      confirmation,
     },
     createSender({
       id: 456,
@@ -581,6 +661,7 @@ test("message controller reports content page share send failures", async () => 
   await harness.controller.handleRuntimeMessage(
     {
       type: "content:share-current-video",
+      confirmation,
     },
     createSender({
       id: 456,
@@ -1772,6 +1853,66 @@ async function getRoomState(
   );
   return response;
 }
+
+test("a rejoining socket exposes no cached roster or identity and sends no member controls", async () => {
+  const h = createControllerHarness();
+  const room = h.roomSessionState;
+  room.pendingJoinRequestSent = true;
+  room.awaitingFreshRoomState = true;
+  await h.controller.handleRuntimeMessage(
+    { type: "content:report-user", payload: { displayName: "Bob" } },
+    {},
+    () => {},
+  );
+  await h.controller.handleRuntimeMessage(
+    {
+      type: "content:playback-update",
+      payload: {
+        url: "https://www.bilibili.com/video/BV1xx411c7mD",
+        currentTime: 12,
+        playState: "paused",
+        playbackRate: 1,
+        updatedAt: 123,
+        serverTime: 0,
+        actorId: "local",
+        seq: 1,
+      },
+    },
+    createSender({ id: 123 }),
+    () => {},
+  );
+  await h.controller.handleRuntimeMessage(
+    { type: "content:get-share-context" },
+    {},
+    (value) => {
+      assert.ok(isShareContextResponse(value) && value.error);
+      assert.partialDeepStrictEqual(value, {
+        ok: false,
+        roomCode: "ROOM01",
+        memberCount: null,
+        sharedVideo: null,
+      });
+    },
+  );
+  assert.deepEqual(await getRoomState(h), {
+    ok: false,
+    memberId: null,
+    roomCode: "ROOM01",
+  });
+  assert.equal(h.calls.persistProfileState, 1);
+  assert.deepEqual(h.calls.sendToServer, []);
+  room.pendingJoinRequestSent = false;
+  assert.deepEqual(await getRoomState(h), {
+    ok: false,
+    memberId: "member-1",
+    roomCode: "ROOM01",
+  });
+  assert.equal(
+    h.syncRequests().length,
+    1,
+    "accepted membership may request fresh state",
+  );
+});
 
 test("eight tabs share a refresh and each gets the cached state immediately", async () => {
   const cached = createControllerHarness();

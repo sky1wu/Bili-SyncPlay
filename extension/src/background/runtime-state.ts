@@ -111,6 +111,33 @@ export interface RoomSessionState {
   pendingSharedPlayback: PlaybackState | null;
 }
 
+// A stored room is a reconnect target. Its previous identity becomes live
+// only once the new socket receives room:joined. A fresh roster follows in
+// room:state, so even an accepted rejoin must not expose the old snapshot.
+export function getRoomSessionView(
+  connection: Pick<ConnectionState, "connected">,
+  room: Pick<
+    RoomSessionState,
+    | "roomCode"
+    | "memberId"
+    | "roomState"
+    | "pendingJoinRequestSent"
+    | "awaitingFreshRoomState"
+  >,
+) {
+  // A manual join has no previous membership to restore. The popup still
+  // reports the transport status alongside its separate pending-join controls.
+  const connected =
+    connection.connected && (!room.roomCode || !room.pendingJoinRequestSent);
+  return {
+    connected,
+    roomCode: room.roomCode,
+    memberId: connected ? room.memberId : null,
+    roomState:
+      connected && !room.awaitingFreshRoomState ? room.roomState : null,
+  };
+}
+
 export interface ShareState {
   sharedTabId: number | null;
   lastOpenedSharedUrl: string | null;

@@ -12,10 +12,12 @@ import {
   getReconnectDelayMs,
 } from "./socket-manager";
 import { validateServerUrl } from "./server-url";
+import { retireSocket } from "./socket-lifecycle";
 
 export interface SocketController {
   connect(): Promise<void>;
   scheduleReconnect(): void;
+  retryConnection(): void;
   clearReconnectTimer(): void;
   getRetryInMs(): number | null;
   resetReconnectState(): void;
@@ -64,6 +66,9 @@ export function createSocketController(args: {
   const monotonicNow = () => args.getMonotonicNow?.() ?? performance.now();
 
   async function connect(): Promise<void> {
+    // Popup reads, content hydration and the watchdog can all nudge connect().
+    // Only the scheduled retry or a new room/server action releases backoff.
+    if (args.connectionState.reconnectTimer !== null) return;
     if (
       args.connectionState.socket &&
       (args.connectionState.socket.readyState === WebSocket.OPEN ||
@@ -85,7 +90,6 @@ export function createSocketController(args: {
       return;
     }
 
-    clearReconnectTimer();
     args.log("background", `Connecting to ${serverUrlResult.normalizedUrl}`);
     const probe = openSocketWithProbe(serverUrlResult.normalizedUrl);
     args.connectionState.connectProbe = probe;
@@ -270,10 +274,12 @@ export function createSocketController(args: {
       args.connectionState.connected = true;
       args.connectionState.lastError = null;
       args.connectionState.serverRestarting = false;
-      args.connectionState.reconnectAttempt = 0;
-      args.connectionState.reconnectDeadlineMs = null;
-      args.log("background", "Socket connected");
-      args.onOpen();
+      // An open transport has not yet recovered a stored room. Keep its
+      // backoff until room:joined, and arm the join before logging publishes
+      // the first popup snapshot for this connection.
+      clearReconnectTimer();
+      if (!args.roomSessionState.roomCode)
+        args.connectionState.reconnectAttempt = 0;
       if (args.roomSessionState.pendingCreateRoom) {
         // Establishing/re-establishing a session: the cached room state is not
         // authoritative until the server replies with a fresh `room:state`.
@@ -294,7 +300,6 @@ export function createSocketController(args: {
         args.roomSessionState.pendingJoinToken &&
         !args.roomSessionState.pendingJoinRequestSent
       ) {
-        args.roomSessionState.awaitingFreshRoomState = true;
         args.sendJoinRequest(
           args.roomSessionState.pendingJoinRoomCode,
           args.roomSessionState.pendingJoinToken,
@@ -303,12 +308,13 @@ export function createSocketController(args: {
         args.roomSessionState.roomCode &&
         args.roomSessionState.joinToken
       ) {
-        args.roomSessionState.awaitingFreshRoomState = true;
         args.sendJoinRequest(
           args.roomSessionState.roomCode,
           args.roomSessionState.joinToken,
         );
       }
+      args.log("background", "Socket connected");
+      args.onOpen();
       args.syncClock();
       args.startClockSyncTimer();
       args.notifyAll();
@@ -341,34 +347,15 @@ export function createSocketController(args: {
         `Socket closed code=${event.code} clean=${event.wasClean}${closeReason}`,
       );
 
-      // Admin session resets are authoritative server actions: honour them even
-      // for a superseded socket so a kicked / disconnected / closed-room session
-      // is torn down rather than silently rejoined by the replacement.
-      if (event.reason && ADMIN_SESSION_RESET_REASONS.has(event.reason)) {
-        args.stopClockSyncTimer();
-        // Tear down the *live* connection. When this admin close arrived on a
-        // socket that a CLOSING-window reconnect had already replaced, the
-        // replacement is the live socket and may have rejoined; closing it stops
-        // the kicked session from lingering as a ghost connection. Null the ref
-        // before closing so the replacement's own close event is treated as
-        // superseded and cannot schedule a reconnect (`onAdminSessionReset` then
-        // clears the room context, which also resets the reconnect state).
-        const liveSocket = args.connectionState.socket;
-        args.connectionState.socket = null;
-        args.connectionState.connected = false;
-        // Abort any in-flight connect probe: when this admin close arrived while
-        // a CLOSING-window reconnect was still awaiting connection-check /
-        // healthcheck (the replacement socket is not created yet, so closing
-        // `liveSocket` cannot reach it), the resuming probe would otherwise open
-        // a room-less ghost connection and clear this reset's `lastError`. Also
-        // null `connectProbe`: the aborted probe will short-circuit, but leaving
-        // its promise in place would make a later create/join reuse it (and
-        // never open a connection).
-        args.connectionState.connectEpoch += 1;
-        args.connectionState.connectProbe = null;
-        if (liveSocket && liveSocket !== socket) {
-          liveSocket.close();
-        }
+      // An admin close also retires a replacement socket (or its pending
+      // probe) for this session. A deliberate teardown, e.g. a server switch,
+      // already retired this epoch and the old server no longer has authority.
+      if (
+        !isProbeAborted() &&
+        event.reason &&
+        ADMIN_SESSION_RESET_REASONS.has(event.reason)
+      ) {
+        retireSocket(args, socket);
         args.onAdminSessionReset(
           args.formatAdminSessionResetReason(event.reason),
         );
@@ -407,6 +394,7 @@ export function createSocketController(args: {
       }
 
       args.connectionState.connected = false;
+      args.connectionState.socket = null;
       if (
         event.code === CLOSE_CODE_GOING_AWAY &&
         event.reason === SERVER_SHUTDOWN_CLOSE_REASON
@@ -463,6 +451,11 @@ export function createSocketController(args: {
     });
   }
 
+  function retryConnection(): void {
+    retireSocket(args);
+    scheduleReconnect();
+  }
+
   function scheduleReconnect(): void {
     if (
       !shouldScheduleReconnect({
@@ -515,6 +508,7 @@ export function createSocketController(args: {
   return {
     connect,
     scheduleReconnect,
+    retryConnection,
     clearReconnectTimer,
     getRetryInMs,
     resetReconnectState,
