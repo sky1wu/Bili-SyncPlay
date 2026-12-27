@@ -37,8 +37,7 @@ export function pendingDriftAfterSample(args: {
 }): PendingPlaybackDrift | null {
   const { state, video, playback, now, correctionBaseRate } = args;
   if (
-    state.pendingRoomStateHydration ||
-    !state.hasReceivedInitialRoomState ||
+    state.playbackPhase !== "ready" ||
     state.pendingPlaybackApplication ||
     state.intendedPlayState !== "playing" ||
     playback.playState !== "playing" ||

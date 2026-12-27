@@ -6,6 +6,7 @@ import {
   validateRestart,
   dispose,
   sourceLine,
+  contentObservationLines,
   until,
 } from "./spike/runtime.mjs";
 
@@ -17,6 +18,26 @@ test("observation points reject missing or ambiguous bundle lines", () => {
     /Expected one/,
   );
 });
+
+test("the hydration logpoint follows successful reads across changes to the guard", () => {
+  const send = "return await chrome.runtime.sendMessage(message)";
+  const event = 'debugLog("Hydrate room state success for " + code)';
+  for (const guard of [
+    "if (response?.ok && response.roomState) {",
+    "if (response.ok && response.roomState) {",
+    "if (ready) {",
+  ]) {
+    assert.deepEqual(
+      contentObservationLines([send, guard, event, "}"].join("\n")),
+      { send: 0, hydrated: 2 },
+    );
+    assert.throws(
+      () => contentObservationLines([send, guard, "}"].join("\n")),
+      /Expected one/,
+    );
+  }
+});
+
 test("startup waits fail when no worker appears", async () => {
   await assert.rejects(
     until(() => false, "worker", 1),

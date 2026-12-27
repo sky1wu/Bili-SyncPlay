@@ -1,3 +1,8 @@
+import { establishPlayback } from "./playback-session-fixture";
+import {
+  awaitingPlayback,
+  needsInitialSnapshot,
+} from "../src/content/playback-session";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { RoomState, SharedVideo } from "@bili-syncplay/protocol";
@@ -59,7 +64,6 @@ function createController(overrides: {
     title: "Video",
   };
   let _pauseHoldActivated = false;
-  let _acceptedHydration = false;
   const logs: string[] = [];
   const lastAppliedVersionByActor = new Map<
     string,
@@ -97,13 +101,6 @@ function createController(overrides: {
       _pauseHoldActivated = true;
     },
     clearRemoteFollowPlayingWindow: () => {},
-    acceptInitialRoomStateHydration: () => {
-      _acceptedHydration = true;
-    },
-    acceptInitialRoomStateHydrationIfPending: () => {},
-    markInitialRoomStateReceived: () => {
-      runtimeState.hasReceivedInitialRoomState = true;
-    },
     logIgnoredRemotePlayback: () => {},
     getPendingLocalPlaybackOverrideDecision: () => ({ shouldIgnore: false }),
     shouldCancelActiveSoftApplyForPlayback: () => null,
@@ -128,7 +125,7 @@ function createController(overrides: {
       return _pauseHoldActivated;
     },
     get acceptedHydration() {
-      return _acceptedHydration;
+      return runtimeState.playbackPhase === "ready";
     },
     logs,
   };
@@ -138,7 +135,7 @@ test("suppresses autoplay for empty room when intendedPlayState is paused", asyn
   const video = createStubVideo(false);
   const harness = createController({ video, now: 10_000 });
 
-  harness.runtimeState.pendingRoomStateHydration = true;
+  harness.runtimeState.playbackPhase = "loading";
   harness.runtimeState.intendedPlayState = "paused";
 
   await harness.controller.applyRoomState(createEmptyRoomState());
@@ -154,7 +151,7 @@ test("does not suppress playback for empty room when intendedPlayState is playin
   const video = createStubVideo(false);
   const harness = createController({ video, now: 10_000 });
 
-  harness.runtimeState.pendingRoomStateHydration = true;
+  harness.runtimeState.playbackPhase = "loading";
   harness.runtimeState.intendedPlayState = "playing";
 
   await harness.controller.applyRoomState(createEmptyRoomState());
@@ -173,7 +170,7 @@ test("suppresses autoplay for empty room after navigation resets gesture state",
     userGestureGraceMs: 1_200,
   });
 
-  harness.runtimeState.pendingRoomStateHydration = true;
+  harness.runtimeState.playbackPhase = "loading";
   harness.runtimeState.intendedPlayState = "paused";
   harness.runtimeState.lastUserGestureAt = 0;
   harness.runtimeState.lastExplicitPlaybackAction = null;
@@ -198,7 +195,7 @@ test("suppresses autoplay on a page younger than the gesture grace", async () =>
     userGestureGraceMs: 1_200,
   });
 
-  harness.runtimeState.pendingRoomStateHydration = true;
+  harness.runtimeState.playbackPhase = "loading";
   harness.runtimeState.intendedPlayState = "paused";
 
   await harness.controller.applyRoomState(createEmptyRoomState());
@@ -214,7 +211,7 @@ test("skips pauseVideo when a recent user gesture is within the grace window", a
     userGestureGraceMs: 1_200,
   });
 
-  harness.runtimeState.pendingRoomStateHydration = true;
+  harness.runtimeState.playbackPhase = "loading";
   harness.runtimeState.intendedPlayState = "paused";
   harness.runtimeState.lastUserGestureAt = 9_500;
 
@@ -307,7 +304,7 @@ test("syncs the cached shared url and sharer when the page bridge has no current
   harness.runtimeState.activeSharedUrl =
     "https://www.bilibili.com/bangumi/play/ep1111111";
   harness.runtimeState.activeSharedByMemberId = "member-1";
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
 
   await harness.controller.applyRoomState({
     roomCode: "ROOM01",
@@ -357,7 +354,7 @@ test("clears the pending auto-share target once the room confirms it", async () 
   // Our chain's in-flight target is the video the room is now confirming.
   harness.runtimeState.pendingAutoShareTargetUrl =
     "https://www.bilibili.com/bangumi/play/ep1231523";
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
 
   await harness.controller.applyRoomState({
     roomCode: "ROOM01",
@@ -394,7 +391,7 @@ test("keeps the pending auto-share target while the room is still catching up th
   // The chain already advanced to C while the room is only now confirming B.
   harness.runtimeState.pendingAutoShareTargetUrl =
     "https://www.bilibili.com/bangumi/play/ep_C";
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
 
   await harness.controller.applyRoomState({
     roomCode: "ROOM01",
@@ -435,7 +432,7 @@ test("clears the pending auto-share target when another member takes over the sh
     "https://www.bilibili.com/bangumi/play/ep1111111";
   harness.runtimeState.pendingAutoShareTargetUrl =
     "https://www.bilibili.com/bangumi/play/ep_C";
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
 
   await harness.controller.applyRoomState({
     roomCode: "ROOM01",
@@ -475,7 +472,7 @@ test("clears the resolved bare-route anchor when another member re-shares the sa
     "https://www.bilibili.com/festival/MyMuji";
   harness.runtimeState.resolvedSharedVideoUrl =
     "https://www.bilibili.com/video/BVa?cid=1";
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
 
   await harness.controller.applyRoomState({
     roomCode: "ROOM01",
@@ -516,7 +513,7 @@ test("keeps the resolved bare-route anchor when the same member re-applies the s
     "https://www.bilibili.com/festival/MyMuji";
   harness.runtimeState.resolvedSharedVideoUrl =
     "https://www.bilibili.com/video/BVa?cid=1";
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
 
   await harness.controller.applyRoomState({
     roomCode: "ROOM01",
@@ -555,7 +552,7 @@ test("pauses video when gesture age exactly equals the grace window boundary", a
     userGestureGraceMs: 1_200,
   });
 
-  harness.runtimeState.pendingRoomStateHydration = true;
+  harness.runtimeState.playbackPhase = "loading";
   harness.runtimeState.intendedPlayState = "paused";
   harness.runtimeState.lastUserGestureAt = 8_800;
 
@@ -641,7 +638,7 @@ test("ignores non-shared paused room state without debouncing or pausing", async
       },
     });
     harness.runtimeState.localMemberId = "local-member";
-    harness.runtimeState.pendingRoomStateHydration = true;
+    harness.runtimeState.playbackPhase = "loading";
 
     await harness.controller.applyRoomState(
       createRoomStateWithPlayback({
@@ -699,7 +696,7 @@ test("does not pre-pause non-shared video during paused room hydration", async (
     assert.equal(video.paused, false);
     assert.equal(harness.runtimeState.deferredRemotePausedState, null);
     assert.equal(win.scheduled.length, 0);
-    assert.equal(harness.runtimeState.hydrationReady, true);
+    assert.equal(harness.runtimeState.playbackPhase, "ready");
   } finally {
     win.restore();
   }
@@ -736,7 +733,7 @@ test("pauses during hydration when unstable shared url mismatch follows a recent
       },
     });
     harness.runtimeState.localMemberId = "local-member";
-    harness.runtimeState.pendingRoomStateHydration = true;
+    harness.runtimeState.playbackPhase = "loading";
     harness.runtimeState.lastUserGestureAt = 29_500;
 
     await harness.controller.applyRoomState(roomState);
@@ -774,7 +771,7 @@ test("hydrates paused room state while page bridge is not ready", async () => {
         roomCode: "ROOM01",
       }),
     });
-    harness.runtimeState.pendingRoomStateHydration = true;
+    harness.runtimeState.playbackPhase = "loading";
     harness.runtimeState.lastUserGestureAt = 29_500;
 
     await harness.controller.hydrateRoomState();
@@ -783,8 +780,8 @@ test("hydrates paused room state while page bridge is not ready", async () => {
     assert.equal(harness.runtimeState.lastForcedPauseAt, 30_000);
     assert.equal(harness.pauseHoldActivated, true);
     assert.equal(harness.acceptedHydration, false);
-    assert.equal(harness.runtimeState.pendingRoomStateHydration, true);
-    assert.equal(harness.runtimeState.hydrationReady, true);
+    assert.equal(awaitingPlayback(harness.runtimeState.playbackPhase), true);
+    assert.equal(harness.runtimeState.playbackPhase, "resolving");
     assert.equal(
       harness.runtimeState.activeSharedUrl,
       "https://www.bilibili.com/video/BV1xx411c7mD?p=1",
@@ -885,7 +882,7 @@ test("clears stale sync state when hydration switches shared video before page b
     // playback sync state.
     harness.runtimeState.activeSharedUrl =
       "https://www.bilibili.com/video/BVold?p=1";
-    harness.runtimeState.pendingRoomStateHydration = true;
+    harness.runtimeState.playbackPhase = "loading";
     harness.runtimeState.lastUserGestureAt = 0;
 
     await harness.controller.hydrateRoomState();
@@ -901,7 +898,7 @@ test("clears stale sync state when hydration switches shared video before page b
     );
     assert.equal(video.paused, true);
     assert.equal(harness.runtimeState.intendedPlayState, "paused");
-    assert.equal(harness.runtimeState.pendingRoomStateHydration, true);
+    assert.equal(awaitingPlayback(harness.runtimeState.playbackPhase), true);
   } finally {
     win.restore();
   }
@@ -961,8 +958,7 @@ test("deferring initial paused marks room state received but keeps hydration pen
     harness.runtimeState.localMemberId = "local-member";
     // Simulate the in-room navigation / initial-hydration state: we are still
     // waiting to apply the first room state and have not marked it received.
-    harness.runtimeState.pendingRoomStateHydration = true;
-    harness.runtimeState.hasReceivedInitialRoomState = false;
+    harness.runtimeState.playbackPhase = "loading";
 
     await harness.controller.applyRoomState(
       createRoomStateWithPlayback({
@@ -979,19 +975,10 @@ test("deferring initial paused marks room state received but keeps hydration pen
       true,
       "paused room state should be captured for deferred apply",
     );
-    // The retry loop that floods the server with `sync:request` is gated on
-    // `hasReceivedInitialRoomState`; deferring must flip it so retries stop.
     assert.equal(
-      harness.runtimeState.hasReceivedInitialRoomState,
-      true,
-      "initial room state must be marked received once deferred",
-    );
-    // But hydration is not finished until the deferred snapshot applies, so the
-    // longer initial pause hold / protection must still be armed.
-    assert.equal(
-      harness.runtimeState.pendingRoomStateHydration,
-      true,
-      "pending hydration must stay true until the deferred snapshot applies",
+      needsInitialSnapshot(harness.runtimeState),
+      false,
+      "a pause already waiting on its timer needs no bootstrap retry",
     );
   } finally {
     win.restore();
@@ -1008,7 +995,7 @@ test("drops deferred paused when matching playing arrives within debounce window
       remotePauseDebounceMs: 250,
     });
     harness.runtimeState.localMemberId = "local-member";
-    harness.runtimeState.hydrationReady = true;
+    harness.runtimeState.playbackPhase = "resolving";
     harness.runtimeState.activeSharedUrl =
       "https://www.bilibili.com/video/BV1xx411c7mD?p=1";
 
@@ -1059,7 +1046,7 @@ test("drops deferred paused when a newer-versioned state arrives even if t-delta
       remotePauseDebounceMs: 250,
     });
     harness.runtimeState.localMemberId = "local-member";
-    harness.runtimeState.hydrationReady = true;
+    harness.runtimeState.playbackPhase = "resolving";
 
     await harness.controller.applyRoomState(
       createRoomStateWithPlayback({
@@ -1515,7 +1502,7 @@ test("backs off consecutive hydration retries instead of re-arming a flat delay"
         roomCode: "ROOM01",
       }),
     });
-    harness.runtimeState.pendingRoomStateHydration = true;
+    harness.runtimeState.playbackPhase = "loading";
     harness.runtimeState.lastUserGestureAt = 29_500;
 
     // Six consecutive cycles that each re-arm the retry (the page bridge never
@@ -1566,7 +1553,7 @@ test("resets hydration retry backoff once a cycle completes without retrying", a
               roomCode: "ROOM01",
             },
     });
-    harness.runtimeState.pendingRoomStateHydration = true;
+    harness.runtimeState.playbackPhase = "loading";
     harness.runtimeState.lastUserGestureAt = 29_500;
 
     const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -1626,7 +1613,7 @@ test("video element binding ends the hydration wait instead of a retry timer", a
         };
       },
     });
-    harness.runtimeState.pendingRoomStateHydration = true;
+    harness.runtimeState.playbackPhase = "loading";
     harness.runtimeState.lastUserGestureAt = 29_500;
 
     await harness.controller.hydrateRoomState();
@@ -1712,7 +1699,7 @@ test("a rebind storm cannot starve hydration by resetting the timer", async () =
         };
       },
     });
-    harness.runtimeState.pendingRoomStateHydration = true;
+    harness.runtimeState.playbackPhase = "loading";
     harness.runtimeState.lastUserGestureAt = 0;
 
     const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -1801,7 +1788,7 @@ test("a video binding after a long wait hydrates promptly, not at the ceiling", 
         roomCode: "ROOM01",
       }),
     });
-    harness.runtimeState.pendingRoomStateHydration = true;
+    harness.runtimeState.playbackPhase = "loading";
     harness.runtimeState.lastUserGestureAt = 29_500;
 
     const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -1868,7 +1855,7 @@ test("resetting hydration retry frees the timer slot for the new room", async ()
         roomCode: "ROOM01",
       }),
     });
-    harness.runtimeState.pendingRoomStateHydration = true;
+    harness.runtimeState.playbackPhase = "loading";
     harness.runtimeState.lastUserGestureAt = 29_500;
 
     await harness.controller.hydrateRoomState();
@@ -1918,7 +1905,7 @@ test("an externally driven hydration drops the previous page's backoff", async (
         roomCode: "ROOM01",
       }),
     });
-    harness.runtimeState.pendingRoomStateHydration = true;
+    harness.runtimeState.playbackPhase = "loading";
     harness.runtimeState.lastUserGestureAt = 29_500;
 
     const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -1976,7 +1963,7 @@ test("the retry deadline is compared on a monotonic clock", async () => {
         roomCode: "ROOM01",
       }),
     });
-    harness.runtimeState.pendingRoomStateHydration = true;
+    harness.runtimeState.playbackPhase = "loading";
     harness.runtimeState.lastUserGestureAt = 0;
 
     const settle = () => new Promise((resolve) => setTimeout(resolve, 0));

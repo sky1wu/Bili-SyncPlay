@@ -1,3 +1,4 @@
+import type { PlaybackPhase } from "./playback-session";
 import type { PlayerPointer } from "./gesture-tracker";
 import type { PlaybackState, RoomState } from "@bili-syncplay/protocol";
 import type { PendingPlaybackDrift } from "./playback-drift-filter";
@@ -100,9 +101,7 @@ export interface ContentRuntimeState {
   activeSharedUrl: string | null;
   activeSharedByMemberId: string | null;
   activeRoomCode: string | null;
-  hydrationReady: boolean;
-  hasReceivedInitialRoomState: boolean;
-  pendingRoomStateHydration: boolean;
+  playbackPhase: PlaybackPhase;
   /**
    * Invalidates delayed work that captured an older ROOM playback context —
    * anything decided from the room's shared video, such as a queued load-pause
@@ -417,46 +416,6 @@ export function invalidatePlayerSession(state: ContentRuntimeState): void {
   state.pauseClassifiedAsBuffer = false;
 }
 
-// A returning member already received a baseline on this page. Playback
-// delivery is closed until the new connection restores it.
-export function isRestoringPlayback(state: ContentRuntimeState): boolean {
-  return (
-    state.pendingRoomStateHydration &&
-    state.hasReceivedInitialRoomState &&
-    !state.hydrationReady
-  );
-}
-
-/** Update the membership identity and end element-local work on every change. */
-export function setRoomMembership(
-  state: ContentRuntimeState,
-  roomCode: string | null,
-  memberId: string | null,
-  resetPlaybackDelivery: () => void,
-): void {
-  const roomChanged = state.activeRoomCode !== roomCode;
-  // A same-room reconnect can restore the exact same member and snapshot.
-  // Retire the previous delivery history on loss, before either can return.
-  if (
-    !roomChanged &&
-    roomCode &&
-    state.localMemberId &&
-    state.localMemberId !== memberId
-  ) {
-    resetPlaybackDelivery();
-    state.hydrationReady = false;
-    state.pendingRoomStateHydration = true;
-  }
-  if (roomChanged || state.localMemberId !== memberId) {
-    state.pendingPlaybackDrift = null;
-  }
-  state.activeRoomCode = roomCode;
-  state.localMemberId = memberId;
-  if (roomChanged) {
-    invalidatePlayerSession(state);
-  }
-}
-
 export function createContentRuntimeState(): ContentRuntimeState {
   return {
     localMemberId: null,
@@ -466,9 +425,7 @@ export function createContentRuntimeState(): ContentRuntimeState {
     activeSharedUrl: null,
     activeSharedByMemberId: null,
     activeRoomCode: null,
-    hydrationReady: false,
-    hasReceivedInitialRoomState: false,
-    pendingRoomStateHydration: true,
+    playbackPhase: "loading",
     playbackContextGeneration: 0,
     playerSessionGeneration: 0,
     playerPointer: null,

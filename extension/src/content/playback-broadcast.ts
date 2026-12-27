@@ -7,19 +7,6 @@ export type PlaybackDraft = Omit<PlaybackState, "seq"> & { seq: number | null };
 
 const EXPLICIT_SEEK_BROADCAST_GRACE_MS = 2_500;
 
-export function shouldSkipBroadcastWhileHydrating(args: {
-  pendingRoomStateHydration: boolean;
-  now: number;
-  lastUserGestureAt: number;
-  userGestureGraceMs: number;
-}): boolean {
-  if (!args.pendingRoomStateHydration) {
-    return false;
-  }
-
-  return args.now - args.lastUserGestureAt >= args.userGestureGraceMs;
-}
-
 export function shouldPauseForNonSharedBroadcast(args: {
   activeRoomCode: string | null;
   activeSharedUrl: string | null;

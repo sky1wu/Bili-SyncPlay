@@ -1,3 +1,7 @@
+import {
+  establishPlayback,
+  assertWaitingForFirstSnapshot,
+} from "./playback-session-fixture";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { SharedVideo } from "@bili-syncplay/protocol";
@@ -418,7 +422,7 @@ test("playback binding controller keeps seek-triggered autoplay blocked through 
   const url = "https://www.bilibili.com/video/BVshared?p=1";
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = url;
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.intendedPlayState = "paused";
   runtimeState.lastUserGestureAt = 1_000;
   dom.video.paused = true;
@@ -607,7 +611,6 @@ test("playback binding controller keeps hydration pause guard when shared url is
   const dom = installDomStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM42";
-  runtimeState.pendingRoomStateHydration = true;
   runtimeState.activeSharedUrl = null;
   runtimeState.lastUserGestureAt = 1_000;
   let pausedByGuard = 0;
@@ -690,9 +693,7 @@ test("playback binding controller keeps hydration guard after direct room switch
   runtimeState.lastNonSharedGuardUrl = currentUrl;
   runtimeState.postNavigationAnchorSharedUrl = staleSharedUrl;
   runtimeState.postNavigationAnchorSetAt = 1_000;
-  runtimeState.pendingRoomStateHydration = false;
-  runtimeState.hasReceivedInitialRoomState = true;
-  runtimeState.hydrationReady = true;
+  establishPlayback(runtimeState);
   runtimeState.lastUserGestureAt = 1_000;
   let pausedByGuard = 0;
   const originalSetTimeout = globalThis.window.setTimeout;
@@ -772,9 +773,7 @@ test("playback binding controller keeps hydration guard after direct room switch
     assert.equal(runtimeState.lastNonSharedGuardUrl, null);
     assert.equal(runtimeState.postNavigationAnchorSharedUrl, null);
     assert.equal(runtimeState.postNavigationAnchorSetAt, 0);
-    assert.equal(runtimeState.pendingRoomStateHydration, true);
-    assert.equal(runtimeState.hasReceivedInitialRoomState, false);
-    assert.equal(runtimeState.hydrationReady, false);
+    assertWaitingForFirstSnapshot(runtimeState);
     assert.deepEqual(hydrationRetries, [150]);
     assert.equal(pausedByGuard, 1);
   } finally {
@@ -788,7 +787,6 @@ test("playback binding controller keeps hydration pause guard for unstable festi
   const dom = installDomStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM42";
-  runtimeState.pendingRoomStateHydration = true;
   runtimeState.activeSharedUrl =
     "https://www.bilibili.com/video/BVfestival?cid=123";
   runtimeState.lastUserGestureAt = 1_000;
@@ -851,7 +849,7 @@ test("playback binding controller reapplies pause hold for unstable identity aft
   const dom = installDomStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM42";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl =
     "https://www.bilibili.com/video/BVfestival?cid=123";
   runtimeState.intendedPlayState = "paused";
@@ -921,7 +919,7 @@ test("playback binding controller reapplies pause hold for unstable room shared 
   const dom = installDomStub();
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM42";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.activeSharedUrl =
     "https://www.bilibili.com/bangumi/play/ss73077";
   runtimeState.intendedPlayState = "paused";
@@ -1111,7 +1109,7 @@ test("playback binding controller holds a page-load autoplay authorized only by 
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVshared?p=1";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   // Load-paused arrival on the resolved non-shared page: hold + marker armed.
   runtimeState.intendedPlayState = "paused";
   runtimeState.pauseHoldUntil = 25_000;
@@ -1207,7 +1205,7 @@ test("playback binding controller still holds the delayed autoplay when the only
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVshared?p=1";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.intendedPlayState = "paused";
   runtimeState.pauseHoldUntil = 0;
   runtimeState.nonSharerAutoplayHoldUrl =
@@ -1285,7 +1283,7 @@ test("playback binding controller holds a seek-triggered non-shared autoplay, th
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVshared?p=1";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.intendedPlayState = "paused";
   runtimeState.nonSharerAutoplayHoldUrl =
     "https://www.bilibili.com/video/BVother?p=1";
@@ -1380,7 +1378,7 @@ test("playback binding controller allows explicit play on a non-shared page", as
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVshared?p=1";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   // A genuine play press inside the player authorizes the non-shared playback.
   runtimeState.lastUserGestureAt = 1_000;
   runtimeState.lastUserGestureInPlayerAt = 1_000;
@@ -1438,7 +1436,7 @@ test("playback binding controller suppresses auto-resumed non-shared broadcast a
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVshared?p=1";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.lastUserGestureAt = 1_000;
   let now = 1_050;
   let pausedByGuard = 0;
@@ -1514,7 +1512,7 @@ test("playback binding controller pauses delayed non-sharer autoplay into a non-
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVshared?p=1";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   // The navigation controller armed a pause hold and recorded a paused intent
   // when it detected the non-sharer's player autoplaying into the next episode.
   // It also flagged the target page as a non-sharer autoplay page.
@@ -1589,7 +1587,7 @@ test("playback binding controller pauses delayed non-sharer autoplay even after 
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVshared?p=1";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.intendedPlayState = "paused";
   runtimeState.nonSharerAutoplayHoldUrl =
     "https://www.bilibili.com/video/BVnext?p=1";
@@ -1663,7 +1661,7 @@ test("playback binding controller lets the user watch an explicitly opened local
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVshared?p=1";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   // The room video is paused; the user manually navigated to a local video, so
   // the navigation controller recorded it as explicit local playback. The
   // navigation cleared lastUserGestureAt, so there is no recent gesture now.
@@ -1733,7 +1731,7 @@ test("playback binding controller pauses an unmarked non-shared page reached by 
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVshared?p=1";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   // The user opened a different local video via a new tab / address bar / bookmark.
   // The content script reloaded, so there was no in-SPA navigation event to arm a
   // non-sharer autoplay marker (nonSharerAutoplayHoldUrl stays null) and no recent
@@ -1812,7 +1810,7 @@ test("playback binding controller pauses a non-shared video even when room inten
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVshared?p=1";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   // The room's own playing intent leaked onto this non-shared page. It must STILL
   // be held — the page is not the shared video — so the pause is not gated on
   // intendedPlayState.
@@ -1878,7 +1876,7 @@ test("playback binding controller periodic tick pauses a non-shared video alread
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVshared?p=1";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.intendedPlayState = "paused";
   let pausedByGuard = 0;
   let intervalCallback: (() => void) | null = null;
@@ -1960,7 +1958,7 @@ test("playback binding controller holds a play while the page bridge is resolvin
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVshared?p=1";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   // A non-shared arrival armed the pause hold (load paused) and recorded the
   // target as a non-sharer autoplay hold. The page bridge has not produced
   // `currentVideo` yet, so the context still looks "unconfirmed".
@@ -2061,7 +2059,7 @@ test("playback binding controller stops force-pausing an unresolved non-shared p
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVshared?p=1";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.intendedPlayState = "paused";
   // The pause hold has already expired and the page bridge has STILL not resolved
   // a current video (e.g. the bridge is stuck or failed). Holding forever would
@@ -2130,7 +2128,7 @@ test("playback binding controller does not re-pause an authorized non-shared pla
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVshared?p=1";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.intendedPlayState = "paused";
   // Load-paused arrival: hold armed and the target marked as a non-sharer
   // autoplay hold.
@@ -2230,7 +2228,7 @@ test("playback binding controller preserves the explicit non-shared authorizatio
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVshared?p=1";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.intendedPlayState = "playing";
   // The user explicitly authorized this non-shared video earlier.
   runtimeState.explicitNonSharedPlaybackUrl =
@@ -2300,7 +2298,7 @@ test("playback binding controller re-pauses a pre-pause stale gesture while the 
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVshared?p=1";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.intendedPlayState = "paused";
   runtimeState.pauseHoldUntil = 25_000;
   runtimeState.nonSharerAutoplayHoldUrl =
@@ -2370,7 +2368,7 @@ test("playback binding controller still holds an unsolicited autoplay while the 
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVshared?p=1";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.intendedPlayState = "paused";
   runtimeState.pauseHoldUntil = 25_000;
   // The navigation reset zeroed the gesture, so the page-load autoplay carries
@@ -2434,7 +2432,7 @@ test("playback binding controller allows manual play on non-shared page after au
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVshared?p=1";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.lastUserGestureAt = 1_000;
   let now = 1_050;
   let pausedByGuard = 0;
@@ -2523,7 +2521,7 @@ test("playback binding controller suppresses non-shared autoplay replayed after 
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVshared?p=1";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.intendedPlayState = "paused";
   runtimeState.lastUserGestureAt = 1_000;
   runtimeState.lastForcedPauseAt = 1_050;
@@ -3413,7 +3411,7 @@ test("playback binding controller suppresses the natural-end pause for a non-sha
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVshared";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   // The local member is NOT the sharer, so its end-of-video pause must not be
   // broadcast (it would flip the room to paused and disrupt the sharer's
   // autoplay-next advance).
@@ -3487,7 +3485,7 @@ test("playback binding controller suppresses the natural-end pause broadcast for
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVshared";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   // The local member IS the sharer. Its own end-of-video pause must not be
   // broadcast (it would relay a misleading "paused"/"jumped to 0:00" against the
   // old video before the auto-share of the next video lands) — but unlike a
@@ -3575,7 +3573,7 @@ test("playback binding controller records a sharer natural end from the async ep
   const sharedEpisodeUrl = "https://www.bilibili.com/bangumi/play/ep249469";
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = sharedEpisodeUrl;
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.localMemberId = "member-1";
   runtimeState.activeSharedByMemberId = "member-1";
   runtimeState.intendedPlayState = "playing";
@@ -3826,7 +3824,7 @@ test("playback binding controller resolves a festival natural end before normali
   const sharedVideoUrl = "https://www.bilibili.com/video/BV1xx411c7mD";
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = sharedVideoUrl;
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.localMemberId = "member-1";
   runtimeState.activeSharedByMemberId = "member-1";
   let currentPlaybackReads = 0;
@@ -3888,7 +3886,7 @@ test("playback binding controller keeps the address-bar episode authoritative at
   const sharedEpisodeUrl = "https://www.bilibili.com/bangumi/play/ep249469";
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = sharedEpisodeUrl;
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.localMemberId = "member-1";
   runtimeState.activeSharedByMemberId = "member-1";
   runtimeState.intendedPlayState = "playing";
@@ -4177,7 +4175,7 @@ test("playback binding controller flushes the sharer's terminal paused state whe
   const sharedUrl = "https://www.bilibili.com/video/BVshared";
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = sharedUrl;
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.localMemberId = "member-1";
   runtimeState.activeSharedByMemberId = "member-1";
   runtimeState.intendedPlayState = "playing";
@@ -4257,7 +4255,7 @@ test("playback binding controller does not flush a sharer end state once autopla
   const sharedUrl = "https://www.bilibili.com/video/BVshared";
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = sharedUrl;
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.localMemberId = "member-1";
   runtimeState.activeSharedByMemberId = "member-1";
   runtimeState.intendedPlayState = "playing";
@@ -4327,7 +4325,7 @@ test("playback binding controller does not arm sharer end suppression for a non-
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVshared";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.localMemberId = "member-2";
   runtimeState.activeSharedByMemberId = "member-1";
   runtimeState.intendedPlayState = "playing";
@@ -5759,7 +5757,7 @@ test("playback binding controller re-pauses a remote-stopped video on a page you
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVshared?p=1";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.intendedPlayState = "paused";
   // No gesture has EVER been recorded: the background just pointed this tab at
   // the room's new shared video (`chrome.tabs.update`), so the document is fresh
@@ -5831,7 +5829,7 @@ test("playback binding controller drops a queued pause from an older playback co
   const sharedUrl = "https://www.bilibili.com/video/BVshared?p=1";
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = sharedUrl;
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   runtimeState.intendedPlayState = "paused";
   let pauseCalls = 0;
   let queuedPause: (() => void) | null = null;
@@ -5902,7 +5900,7 @@ test("playback binding controller drops a queued load-pause once the url gets au
   const runtimeState = createContentRuntimeState();
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = "https://www.bilibili.com/video/BVshared?p=1";
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   const nonSharedUrl = "https://www.bilibili.com/video/BVother?p=1";
   let pauseCalls = 0;
   let queuedPause: (() => void) | null = null;
@@ -5977,7 +5975,7 @@ test("playback binding controller drops a queued load-pause after navigation cle
   const nonSharedUrl = "https://www.bilibili.com/video/BVother?p=1";
   runtimeState.activeRoomCode = "ROOM42";
   runtimeState.activeSharedUrl = sharedUrl;
-  runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(runtimeState);
   let currentVideo = {
     videoId: "BVother:p1",
     url: nonSharedUrl,

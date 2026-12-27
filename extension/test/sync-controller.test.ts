@@ -1,3 +1,4 @@
+import { establishPlayback } from "./playback-session-fixture";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type {
@@ -225,8 +226,7 @@ test("sync controller drops a broadcast whose video resolution outlives its play
     resolveCurrentVideo = resolve;
   });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.setSharedVideo(sharedVideo);
   harness.setVideoElement(video);
   harness.setCurrentPlaybackVideoOverride(() => pendingCurrentVideo);
@@ -259,8 +259,7 @@ test("sync controller broadcasts an authoritative bangumi episode over a season 
   };
   const video = createVideo({ paused: false, currentTime: 12 });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.setSharedVideo(seasonFallback);
   harness.setCurrentPlaybackVideo(resolvedEpisode);
   harness.setVideoElement(video);
@@ -289,8 +288,7 @@ test("sync controller does not reacquire identity for a confirmed natural end", 
   const video = createVideo({ paused: true, currentTime: 120 });
   let currentPlaybackReads = 0;
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.activeRoomCode = "ROOM42";
   harness.runtimeState.activeSharedUrl = confirmedEpisode.url;
   harness.runtimeState.localMemberId = "member-1";
@@ -327,8 +325,7 @@ test("sync controller does not apply a mutable navigation identity gate to a con
   };
   const video = createVideo({ paused: true, currentTime: 120 });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.activeRoomCode = "ROOM42";
   harness.runtimeState.activeSharedUrl = confirmedEpisode.url;
   harness.runtimeState.localMemberId = "member-1";
@@ -365,8 +362,7 @@ test("sync controller keeps a newer local version when acknowledgements arrive o
     (response: { ok: boolean }) => void
   >();
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.setSharedVideo(sharedVideo);
   harness.setCurrentPlaybackVideo(sharedVideo);
   harness.setVideoElement(video);
@@ -417,8 +413,7 @@ test("sync controller invalidates a queued remote-stop pause on playback reset",
     },
   });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.activeRoomCode = "ROOM01";
   harness.runtimeState.activeSharedUrl = sharedVideo.url;
   harness.runtimeState.intendedPlayState = "paused";
@@ -457,7 +452,7 @@ test("sync controller accepts empty room hydration and clears active shared url"
   const harness = createControllerHarness();
   harness.runtimeState.activeSharedUrl =
     "https://www.bilibili.com/video/BV1xx411c7mD";
-  harness.runtimeState.pendingRoomStateHydration = true;
+  harness.runtimeState.playbackPhase = "loading";
 
   await harness.controller.applyRoomState({
     roomCode: "ROOM01",
@@ -467,8 +462,7 @@ test("sync controller accepts empty room hydration and clears active shared url"
   });
 
   assert.equal(harness.runtimeState.activeSharedUrl, null);
-  assert.equal(harness.runtimeState.pendingRoomStateHydration, false);
-  assert.equal(harness.runtimeState.hasReceivedInitialRoomState, true);
+  assert.equal(harness.runtimeState.playbackPhase, "ready");
 });
 
 test("sync controller schedules hydration retry when room exists but initial room state is still unavailable", async () => {
@@ -522,7 +516,7 @@ test("sync controller schedules hydration retry when room exists but initial roo
       ),
       true,
     );
-    assert.equal(harness.runtimeState.hydrationReady, false);
+    assert.equal(harness.runtimeState.playbackPhase, "loading");
   } finally {
     windowHarness.restore();
   }
@@ -540,7 +534,7 @@ test("sync controller suppresses follow-up local broadcast after applying a late
     currentTime: 24.1,
   });
 
-  harness.runtimeState.hydrationReady = true;
+  harness.runtimeState.playbackPhase = "resolving";
   harness.setSharedVideo(sharedVideo);
   harness.setCurrentPlaybackVideo(sharedVideo);
   harness.setVideoElement(video);
@@ -577,8 +571,7 @@ test("sync controller uses rate-only reconcile for medium playing drift", async 
     playbackRate: 1,
   });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.setSharedVideo(sharedVideo);
   harness.setCurrentPlaybackVideo(sharedVideo);
   harness.setVideoElement(video);
@@ -661,8 +654,7 @@ test("sync controller does not downgrade explicit seek under rate-only threshold
     playbackRate: 1,
   });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.setSharedVideo(sharedVideo);
   harness.setCurrentPlaybackVideo(sharedVideo);
   harness.setVideoElement(video);
@@ -706,8 +698,7 @@ test("sync controller logs reconcile decisions for soft apply and ignore paths",
     playbackRate: 1,
   });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.setSharedVideo(sharedVideo);
   harness.setCurrentPlaybackVideo(sharedVideo);
   harness.setVideoElement(video);
@@ -779,8 +770,7 @@ test("sync controller suppresses the waiting event chain triggered by soft apply
     playbackRate: 1,
   });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.setSharedVideo(sharedVideo);
   harness.setCurrentPlaybackVideo(sharedVideo);
   harness.setVideoElement(video);
@@ -828,7 +818,7 @@ test("sync controller keeps the remote follow window through buffering and suppr
     currentTime: 24.05,
   });
 
-  harness.runtimeState.hydrationReady = true;
+  harness.runtimeState.playbackPhase = "resolving";
   harness.setSharedVideo(sharedVideo);
   harness.setCurrentPlaybackVideo(sharedVideo);
   harness.setVideoElement(video);
@@ -872,9 +862,7 @@ test("sync controller does not force-pause local playback after remote buffering
     },
   });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
-  harness.runtimeState.hasReceivedInitialRoomState = true;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.localMemberId = "local-member";
   harness.runtimeState.activeRoomCode = "ROOM01";
   harness.setSharedVideo(sharedVideo);
@@ -924,7 +912,7 @@ test("sync controller allows explicit user seek inside the silence window", asyn
     currentTime: 36.1,
   });
 
-  harness.runtimeState.hydrationReady = true;
+  harness.runtimeState.playbackPhase = "resolving";
   harness.runtimeState.localMemberId = "local-member";
   harness.setSharedVideo(sharedVideo);
   harness.setCurrentPlaybackVideo(sharedVideo);
@@ -980,9 +968,7 @@ function createSeekFromBufferingHarness() {
     title: "Video",
   };
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.hasReceivedInitialRoomState = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.localMemberId = "local-member";
   harness.setSharedVideo(sharedVideo);
   harness.setCurrentPlaybackVideo(sharedVideo);
@@ -1093,8 +1079,7 @@ test("sync controller does not treat a seek as explicit after a forced pause inv
     currentTime: 30,
   });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.localMemberId = "local-member";
   harness.runtimeState.lastExplicitUserAction = {
     kind: "seek",
@@ -1150,8 +1135,7 @@ test("sync controller marks explicit user ratechange with explicit-ratechange in
     playbackRate: 1.5,
   });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.localMemberId = "local-member";
   harness.setSharedVideo(sharedVideo);
   harness.setCurrentPlaybackVideo(sharedVideo);
@@ -1194,7 +1178,7 @@ test("sync controller ignores remote explicit seek while local explicit seek is 
     playbackRate: 1,
   });
 
-  harness.runtimeState.hydrationReady = true;
+  harness.runtimeState.playbackPhase = "resolving";
   harness.runtimeState.localMemberId = "local-member";
   harness.runtimeState.activeSharedUrl = sharedVideo.url;
   harness.runtimeState.pendingLocalPlaybackOverride = {
@@ -1254,8 +1238,7 @@ test("sync controller suppresses repeated apply during the soft-apply cooldown w
     playbackRate: 1,
   });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.setSharedVideo(sharedVideo);
   harness.setCurrentPlaybackVideo(sharedVideo);
   harness.setVideoElement(video);
@@ -1336,8 +1319,7 @@ test("sync controller does not arm cooldown when soft apply times out", async ()
     playbackRate: 1,
   });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.setSharedVideo(sharedVideo);
   harness.setCurrentPlaybackVideo(sharedVideo);
   harness.setVideoElement(video);
@@ -1420,8 +1402,7 @@ test("sync controller cooldown still allows remote pause and resume control", as
     video.paused = false;
   };
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.setSharedVideo(sharedVideo);
   harness.setCurrentPlaybackVideo(sharedVideo);
   harness.setVideoElement(video);
@@ -1500,8 +1481,7 @@ test("sync controller cooldown does not suppress explicit seek or explicit ratec
     playbackRate: 1,
   });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.setSharedVideo(sharedVideo);
   harness.setCurrentPlaybackVideo(sharedVideo);
   harness.setVideoElement(video);
@@ -1578,8 +1558,7 @@ test("sync controller avoids repeated correction loops after a short 2x buffer",
     playbackRate: 2,
   });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.setSharedVideo(sharedVideo);
   harness.setCurrentPlaybackVideo(sharedVideo);
   harness.setVideoElement(video);
@@ -1648,8 +1627,7 @@ test("sync controller blocks broadcast while post-navigation anchor still matche
   };
   const video = createVideo({ paused: true, currentTime: 0.22 });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.activeRoomCode = "ROOM01";
   harness.runtimeState.localMemberId = "local-member";
   harness.runtimeState.activeSharedUrl = anchorUrl;
@@ -1688,8 +1666,7 @@ test("sync controller releases post-navigation anchor after settle timeout for e
   };
   const video = createVideo({ paused: false, currentTime: 8 });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.activeRoomCode = "ROOM01";
   harness.runtimeState.localMemberId = "local-member";
   harness.runtimeState.activeSharedUrl = anchorUrl;
@@ -1723,8 +1700,7 @@ test("sync controller releases post-navigation anchor and broadcasts once resolv
   };
   const video = createVideo({ paused: false, currentTime: 5 });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.activeRoomCode = "ROOM01";
   harness.runtimeState.localMemberId = "local-member";
   harness.runtimeState.activeSharedUrl = newUrl;
@@ -1755,8 +1731,7 @@ test("sync controller suppresses broadcast while sharer end-of-video marker matc
   };
   const video = createVideo({ paused: false, currentTime: 0 });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.activeRoomCode = "ROOM01";
   harness.runtimeState.activeSharedUrl = sharedUrl;
   harness.runtimeState.localMemberId = "local-member";
@@ -1798,8 +1773,7 @@ test("sync controller releases sharer end-of-video marker after timeout", async 
   };
   const video = createVideo({ paused: false, currentTime: 0 });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.activeRoomCode = "ROOM01";
   harness.runtimeState.activeSharedUrl = sharedUrl;
   harness.runtimeState.localMemberId = "local-member";
@@ -1831,8 +1805,7 @@ test("sync controller releases sharer end-of-video marker on a fresh user replay
   };
   const video = createVideo({ paused: false, currentTime: 0 });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.activeRoomCode = "ROOM01";
   harness.runtimeState.activeSharedUrl = sharedUrl;
   harness.runtimeState.localMemberId = "local-member";
@@ -1865,8 +1838,7 @@ test("sync controller keeps suppressing when a stale gesture predates the end-of
   };
   const video = createVideo({ paused: false, currentTime: 0 });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.activeRoomCode = "ROOM01";
   harness.runtimeState.activeSharedUrl = sharedUrl;
   harness.runtimeState.localMemberId = "local-member";
@@ -1900,8 +1872,7 @@ test("sync controller releases end-of-video suppression once the local member is
   };
   const video = createVideo({ paused: false, currentTime: 5 });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.activeRoomCode = "ROOM01";
   harness.runtimeState.activeSharedUrl = sharedUrl;
   harness.runtimeState.localMemberId = "local-member";
@@ -1936,8 +1907,7 @@ test("sync controller releases sharer end-of-video marker once the resolved url 
   };
   const video = createVideo({ paused: false, currentTime: 3 });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.activeRoomCode = "ROOM01";
   // The room has not confirmed the next share yet, so activeSharedUrl is still
   // the old video; the resolved page url already moved to the next episode.
@@ -1974,8 +1944,7 @@ test("sync controller broadcasts buffering when active pause is classified as bu
     currentTime: 40,
   });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.localMemberId = "local-member";
   harness.runtimeState.intendedPlayState = "paused";
   harness.runtimeState.pauseStartedAt = 20_000;
@@ -2043,8 +2012,7 @@ test("sync controller broadcasts paused once buffer-pause upgrade window elapses
     currentTime: 40,
   });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.localMemberId = "local-member";
   harness.runtimeState.intendedPlayState = "paused";
   harness.runtimeState.pauseStartedAt = 20_000;
@@ -2114,8 +2082,7 @@ test("sync controller reports paused for a paused video whose last broadcast was
   };
   const video = createVideo({ paused: true, readyState: 4, currentTime: 40 });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.localMemberId = "local-member";
   harness.runtimeState.intendedPlayState = "buffering";
   harness.runtimeState.pauseStartedAt = 20_000;
@@ -2185,9 +2152,7 @@ test("sync controller suppresses the echo of a remote buffering applied to an al
   };
   const video = createVideo({ paused: true, readyState: 4, currentTime: 40 });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
-  harness.runtimeState.hasReceivedInitialRoomState = true;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.localMemberId = "local-member";
   harness.runtimeState.activeRoomCode = "ROOM01";
   harness.runtimeState.activeSharedUrl = sharedVideo.url;
@@ -2226,8 +2191,7 @@ test("sync controller suppresses local end-pause broadcasts from non-sharer auto
     duration: 120,
   });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.activeRoomCode = "ROOM01";
   harness.runtimeState.activeSharedUrl = sharedVideo.url;
   harness.runtimeState.localMemberId = "member-2";
@@ -2264,8 +2228,7 @@ test("sync controller tags broadcast with userInitiated:true on a fresh user pau
     currentTime: 40,
   });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.localMemberId = "local-member";
   harness.runtimeState.intendedPlayState = "paused";
   // Fresh user pause gesture: postdates lastForcedPauseAt and well within
@@ -2344,8 +2307,7 @@ test("sync controller omits userInitiated when a pause is buffer-induced", async
     currentTime: 40,
   });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.localMemberId = "local-member";
   harness.runtimeState.intendedPlayState = "paused";
   harness.runtimeState.pauseStartedAt = 20_000;
@@ -2418,8 +2380,7 @@ test("sync controller omits userInitiated on buffer-pause upgrade re-broadcast",
     currentTime: 40,
   });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.localMemberId = "local-member";
   harness.runtimeState.intendedPlayState = "paused";
   harness.runtimeState.pauseStartedAt = 20_000;
@@ -2538,9 +2499,7 @@ test("sync controller abandons a rate-only catch-up to broadcast a real stall wi
     playbackRate: 1,
   });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
-  harness.runtimeState.hasReceivedInitialRoomState = true;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.localMemberId = "local-member";
   harness.setSharedVideo(sharedVideo);
   harness.setCurrentPlaybackVideo(sharedVideo);
@@ -2619,9 +2578,7 @@ test("programmatic apply signature stores the normalized url for mismatched (fes
     playbackRate: 1,
   });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
-  harness.runtimeState.hasReceivedInitialRoomState = true;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.localMemberId = "local-member";
 
   harness.controller = createSyncController({
@@ -2695,7 +2652,7 @@ async function startContinuousPlayback() {
   harness.setSharedVideo(shared);
   harness.setCurrentPlaybackVideo(shared);
   harness.runtimeState.localMemberId = "local-member";
-  harness.runtimeState.hydrationReady = true;
+  harness.runtimeState.playbackPhase = "resolving";
   const video = createVideo({ duration: 2000 });
   harness.setVideoElement(video);
   async function receive(
@@ -2896,7 +2853,7 @@ test("drift confirmation never blocks controls, hydration or forward catch-up", 
   assert.equal(video.currentTime, 23.2);
   await receive(5, 3000, 23.2, 21.8);
   assert.equal(video.currentTime, 21.8);
-  runtimeState.pendingRoomStateHydration = true;
+  runtimeState.playbackPhase = "loading";
   await receive(6, 5000, 23.8, 22.4);
   assert.equal(video.currentTime, 22.4);
   await receive(7, 7000, 24.4, 25.8);
@@ -2917,8 +2874,7 @@ test("sync controller converges a catch-up instead of stopping at the ignore thr
     playbackRate: 1,
   });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.setSharedVideo(sharedVideo);
   harness.setCurrentPlaybackVideo(sharedVideo);
   harness.setVideoElement(video);
@@ -2991,8 +2947,7 @@ function createDedupeHarness(debounceMs = 0) {
     url: "https://www.bilibili.com/video/BV1xx411c7mD?p=1",
     title: "Video",
   };
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.localMemberId = "local-member";
   harness.runtimeState.activeSharedUrl = sharedVideo.url;
   harness.runtimeState.intendedPlayState = "paused";
@@ -3173,7 +3128,10 @@ test("an echo cancels a retry even while it waits for a sequence", async (t) => 
   assert.equal(sent.length, 1);
 });
 
-function roomStatusFor(harness: ReturnType<typeof createControllerHarness>) {
+function roomStatusFor(
+  harness: ReturnType<typeof createControllerHarness>,
+  scheduleHydrationRetry: (delay?: number) => void = () => {},
+) {
   return createRoomStateController({
     runtimeState: harness.runtimeState,
     toastState: createToastCoordinatorState(),
@@ -3183,10 +3141,200 @@ function roomStatusFor(harness: ReturnType<typeof createControllerHarness>) {
     debugLog() {},
     resetPlaybackDelivery: harness.controller.resetPlaybackDelivery,
     resetPlaybackSyncState: harness.controller.resetPlaybackSyncState,
-    scheduleHydrationRetry() {},
+    scheduleHydrationRetry,
     resetHydrationRetry() {},
   });
 }
+
+for (const cancel of [false, true]) {
+  test(
+    "a deferred pause preserves gesture admission while resolving a page" +
+      (cancel ? " after a superseding frame" : ""),
+    async (t) => {
+      const h = createControllerHarness(250);
+      const timers = installWindowStub();
+      t.after(timers.restore);
+      const video = createVideo({ paused: false, currentTime: 1 });
+      const sample = (seq: number, playState: PlaybackState["playState"]) =>
+        createRoomState({
+          playState,
+          currentTime: seq === 1 ? 1 : seq === 2 ? 3 : 18,
+          seq,
+          serverTime: seq,
+        });
+      const first = sample(1, "playing");
+      const status = {
+        roomCode: "ROOM01",
+        memberId: "local-member",
+        connected: true,
+        rttMs: null,
+      };
+      h.setHydration(async () => ({ ok: true, ...status, roomState: first }));
+      h.setVideoElement(video);
+      h.setCurrentPlaybackVideo(first.sharedVideo);
+      h.setSendPlaybackUpdateOverride(async () => ({ ok: true }));
+      await h.controller.hydrateRoomState();
+      h.setSharedVideo(first.sharedVideo);
+      const state = h.runtimeState;
+      assert.equal(state.playbackPhase, "resolving");
+      await h.controller.applyRoomState(sample(2, "paused"));
+      assert.ok(state.deferredRemotePausedState);
+      if (cancel) {
+        h.setSharedVideo(null);
+        await h.controller.applyRoomState(sample(3, "playing"));
+        assert.equal(state.deferredRemotePausedState, null);
+        h.setSharedVideo(first.sharedVideo);
+      }
+      const retries: number[] = [];
+      roomStatusFor(h, (delay) => retries.push(delay ?? 0)).handleSyncStatus(
+        status,
+      );
+      assert.deepEqual(retries, cancel ? [150] : []);
+      video.currentTime = 16;
+      state.lastUserGestureAt = state.lastUserGestureInPlayerAt = 10_000;
+      state.lastExplicitUserAction = { kind: "seek", at: 10_000 };
+      await h.controller.broadcastPlayback(video, "seeking");
+      assert.ok(h.runtimeMessages.length > 0);
+      assert.equal(state.pendingLocalPlaybackOverride?.targetTime, 16);
+    },
+  );
+}
+
+test("starting an empty room preserves local playback without sending pre-join actions", async () => {
+  const h = createControllerHarness();
+  const shared = createRoomState().sharedVideo;
+  let pauses = 0;
+  const video = createVideo({
+    paused: false,
+    playbackRate: 1.25,
+    pause() {
+      pauses++;
+    },
+  });
+  h.setCurrentPlaybackVideo(shared);
+  h.setSharedVideo(shared);
+  h.setVideoElement(video);
+  h.setHydration(async () => ({ ok: false, roomCode: null, memberId: null }));
+  await h.controller.hydrateRoomState();
+  let reservations = 0;
+  h.setReserve(async () => ++reservations);
+  await h.controller.broadcastPlayback(video, "playing");
+  assert.equal(reservations, 0);
+  assert.equal(h.runtimeMessages.length, 0);
+  h.setNow(35_000);
+  const roomState = {
+    roomCode: "ROOM01",
+    members: [],
+    sharedVideo: null,
+    playback: null,
+  };
+  h.setHydration(async () => ({
+    ok: true,
+    roomCode: "ROOM01",
+    memberId: "one",
+    roomState,
+  }));
+  await h.controller.hydrateRoomState();
+  assert.equal(pauses, 0);
+  assert.equal(h.runtimeState.intendedPlayState, "playing");
+});
+
+test("leaving the room keeps local pause and rate changes local", async () => {
+  const h = createControllerHarness();
+  const page = createRoomState().sharedVideo;
+  const video = createVideo({ paused: false });
+  h.setSharedVideo(page);
+  h.setCurrentPlaybackVideo(page);
+  h.setVideoElement(video);
+  const room = roomStatusFor(h);
+  room.handleSyncStatus({
+    roomCode: "ROOM01",
+    memberId: "one",
+    connected: true,
+    rttMs: null,
+  });
+  room.handleSyncStatus({
+    roomCode: null,
+    memberId: null,
+    connected: false,
+    rttMs: null,
+  });
+  await h.controller.broadcastPlayback(video, "playing");
+  assert.equal(h.runtimeState.intendedPlayState, "playing");
+  video.paused = true;
+  video.playbackRate = 1.25;
+  await h.controller.broadcastPlayback(video, "pause");
+  await h.controller.broadcastPlayback(video, "ratechange");
+  assert.equal(h.runtimeState.intendedPlayState, "paused");
+  assert.equal(h.runtimeState.intendedPlaybackRate, 1.25);
+  assert.equal(h.runtimeState.pendingLocalIntent, null);
+  assert.equal(h.runtimeMessages.length, 0);
+});
+
+test("a second startup pause remains subject to flicker filtering without implying a reconnect", async (t) => {
+  const timers = installWindowStub();
+  t.after(timers.restore);
+  const h = createControllerHarness(250);
+  const state = h.runtimeState;
+  state.localMemberId = "local-member";
+  state.activeRoomCode = "ROOM01";
+  const video = createVideo({ paused: false, currentTime: 10 });
+  const sample = (seq: number) =>
+    createRoomState({
+      currentTime: 10,
+      playState: "paused",
+      seq,
+      serverTime: seq,
+    });
+  state.activeSharedUrl = sample(1).sharedVideo?.url ?? null;
+  h.setVideoElement(video);
+  h.setSharedVideo(sample(1).sharedVideo);
+  await h.controller.applyRoomState(sample(1));
+  assert.equal(state.deferredRemotePausedState?.playback?.seq, 1);
+  await h.controller.applyRoomState(sample(2));
+  assert.equal(state.deferredRemotePausedState?.playback?.seq, 2);
+  await h.controller.applyRoomState(
+    createRoomState({
+      currentTime: 10,
+      playState: "playing",
+      seq: 3,
+      serverTime: 3,
+    }),
+  );
+  assert.equal(state.deferredRemotePausedState, null);
+  assert.equal(video.paused, false);
+});
+
+test("a completed hydration continuation cannot reopen playback across a disconnect", async (t) => {
+  const { harness, state, video, sent, timers } = createScrubHarness();
+  t.after(timers.restore);
+  const status = { roomCode: "ROOM01", memberId: "local-member", rttMs: null };
+  const room = roomStatusFor(harness);
+  const snapshot = createRoomState({
+    currentTime: 10,
+    playState: "paused",
+    syncIntent: "explicit-seek",
+  });
+  await harness.controller.applyRoomState(snapshot);
+  harness.setHydration(async () => ({
+    roomState: snapshot,
+    ok: true,
+    ...status,
+  }));
+  const reading = harness.controller.hydrateRoomState();
+  await Promise.resolve();
+  room.handleSyncStatus({ ...status, connected: false });
+  await reading;
+  room.handleSyncStatus({ ...status, connected: true });
+  harness.setNow(21_000);
+  state.lastUserGestureAt = 21_000;
+  state.lastExplicitUserAction = { kind: "seek", at: 21_000 };
+  video.currentTime = 15;
+  await harness.controller.broadcastPlayback(video, "seeking");
+  assert.equal(sent.length, 0);
+  await harness.controller.applyRoomState(snapshot);
+  assert.equal(video.currentTime, 10);
+});
 
 test("an offline seek cannot hide the paused snapshot on same-room rejoin", async (t) => {
   const { harness, state, video, seek, flush, timers, sent } =
@@ -3316,7 +3464,7 @@ test("a closed extension port cannot leave unsent seeks behind", async (t) => {
 test("an unchanged self pause completes rejoin and permits the next gesture", async (t) => {
   const { harness, state, video, timers, sent } = createScrubHarness();
   t.after(timers.restore);
-  state.hasReceivedInitialRoomState = true;
+  establishPlayback(state);
   state.activeSharedByMemberId = "other";
   video.currentTime = 10;
   const room = roomStatusFor(harness);
@@ -3330,8 +3478,7 @@ test("an unchanged self pause completes rejoin and permits the next gesture", as
   });
   if (snapshot.sharedVideo) snapshot.sharedVideo.sharedByMemberId = "other";
   await harness.controller.applyRoomState(snapshot);
-  assert.equal(state.hydrationReady, true);
-  assert.equal(state.pendingRoomStateHydration, false);
+  assert.equal(state.playbackPhase, "ready");
   harness.setNow(26_000);
   state.lastExplicitUserAction = { kind: "seek", at: 26_000 };
   video.currentTime = 20;
@@ -3380,7 +3527,7 @@ for (const readyState of [0, 1, 4]) {
       t.after(timers.restore);
       video.currentTime = 0;
       video.readyState = readyState;
-      state.hasReceivedInitialRoomState = true;
+      establishPlayback(state);
       const pause = (seq: number, position: number) =>
         harness.controller.applyRoomState(
           createRoomState({
@@ -3424,7 +3571,7 @@ test("the first play after a reconnect can follow a paused baseline immediately"
   t.after(timers.restore);
   const room = roomStatusFor(harness);
   const status = { roomCode: "ROOM01", memberId: "local-member", rttMs: null };
-  state.hasReceivedInitialRoomState = true;
+  establishPlayback(state);
   video.currentTime = 5;
   room.handleSyncStatus({ ...status, connected: false });
   room.handleSyncStatus({ ...status, connected: true });
@@ -3447,7 +3594,7 @@ test("the first play after a reconnect can follow a paused baseline immediately"
   assert.equal(sent[0]?.playState, "playing");
   await flush();
   assert.equal(video.paused, false);
-  assert.equal(state.pendingRoomStateHydration, false);
+  assert.equal(state.playbackPhase, "ready");
 });
 
 test("a restored pause cannot borrow an offline gesture to authorize autoplay", async (t) => {
@@ -3458,7 +3605,7 @@ test("a restored pause cannot borrow an offline gesture to authorize autoplay", 
   t.after(timers.restore);
   const room = roomStatusFor(harness);
   const status = { roomCode: "ROOM01", memberId: "local-member", rttMs: null };
-  state.hasReceivedInitialRoomState = true;
+  establishPlayback(state);
   video.currentTime = 5;
   video.pause = () => {
     video.paused = true;
@@ -3475,7 +3622,7 @@ test("a restored pause cannot borrow an offline gesture to authorize autoplay", 
     }),
   );
   assert.equal(state.lastUserGestureAt, 19_900, "navigation retains its veto");
-  assert.equal(state.hydrationReady, true);
+  assert.equal(state.playbackPhase, "ready");
   harness.setNow(20_110);
   video.paused = false;
   await harness.controller.broadcastPlayback(video, "playing");
@@ -3492,7 +3639,7 @@ test("a quick rejoin waits for the first applied pause without resetting navigat
   t.after(timers.restore);
   const room = roomStatusFor(harness);
   const status = { roomCode: "ROOM01", memberId: "local-member", rttMs: null };
-  state.hasReceivedInitialRoomState = true;
+  establishPlayback(state);
   state.postNavigationAnchorSharedUrl = state.activeSharedUrl;
   state.sharedVideoNaturalEndUrl = state.activeSharedUrl;
   state.sharedVideoNaturalEndAt = 19_900;
@@ -3518,7 +3665,7 @@ test("a quick rejoin waits for the first applied pause without resetting navigat
   assert.equal(sent.length, 0);
   assert.equal(video.currentTime, 10);
   assert.equal(state.lastExplicitUserAction, null);
-  assert.equal(state.hydrationReady, true);
+  assert.equal(state.playbackPhase, "ready");
 });
 
 test("a rejected seek releases its local override and retry before a remote pause", async (t) => {
@@ -4038,8 +4185,7 @@ test("a lagging buffering snapshot does not strip the soft-apply cooldown", asyn
     playbackRate: 1,
   });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.localMemberId = "local-member";
   harness.runtimeState.activeSharedUrl = sharedVideo.url;
   harness.setSharedVideo(sharedVideo);
@@ -4085,8 +4231,7 @@ test("a buffering apply that actually wrote the rate still clears the cooldown",
     playbackRate: 1,
   });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.localMemberId = "local-member";
   harness.runtimeState.activeSharedUrl = sharedVideo.url;
   harness.setSharedVideo(sharedVideo);
@@ -4128,8 +4273,7 @@ test("sync controller keeps userInitiated on a pause that cancelled a rate catch
     currentTime: 40,
   });
 
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.localMemberId = "local-member";
   harness.runtimeState.intendedPlayState = "paused";
   harness.runtimeState.lastUserGestureAt = 20_350;
@@ -4240,8 +4384,7 @@ async function createActiveCatchUpHarness() {
     url: "https://www.bilibili.com/video/BV1xx411c7mD?p=1",
     title: "Video",
   };
-  harness.runtimeState.hydrationReady = true;
-  harness.runtimeState.pendingRoomStateHydration = false;
+  establishPlayback(harness.runtimeState);
   harness.runtimeState.localMemberId = "local-member";
   harness.runtimeState.activeSharedUrl = sharedVideo.url;
   harness.setSharedVideo(sharedVideo);

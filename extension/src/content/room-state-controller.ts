@@ -1,7 +1,11 @@
 import type { RoomState, SharedVideo } from "@bili-syncplay/protocol";
 import type { SharedVideoToastPayload } from "../shared/messages";
 import type { ContentRuntimeState } from "./runtime-state";
-import { setRoomMembership } from "./runtime-state";
+import {
+  awaitingPlayback,
+  needsInitialSnapshot,
+  setRoomMembership,
+} from "./playback-session";
 import type { ToastCoordinatorState } from "./toast";
 import {
   createToastPresenter,
@@ -58,7 +62,9 @@ export function createRoomStateController(args: {
       previousState: args.toastState.lastRoomState,
       nextState: state,
       localMemberId: args.runtimeState.localMemberId,
-      pendingRoomStateHydration: args.runtimeState.pendingRoomStateHydration,
+      pendingRoomStateHydration: awaitingPlayback(
+        args.runtimeState.playbackPhase,
+      ),
       isCurrentPageShowingSharedVideo: isCurrentPageShowingSharedVideo(state),
       now,
       elapsedSincePreviousStateMs:
@@ -94,83 +100,33 @@ export function createRoomStateController(args: {
     }
   }
 
-  function clearRoomScopedSharedVideoState(): void {
-    args.runtimeState.activeSharedUrl = null;
-    args.runtimeState.activeSharedByMemberId = null;
-    args.runtimeState.pendingAutoShareTargetUrl = null;
-    args.runtimeState.resolvedSharedVideoUrl = null;
-    args.runtimeState.explicitNonSharedPlaybackUrl = null;
-    args.runtimeState.suppressedLocalEndPauseUrl = null;
-    args.runtimeState.suppressedLocalEndPauseUntil = 0;
-    args.runtimeState.sharedVideoNaturalEndUrl = null;
-    args.runtimeState.sharedVideoNaturalEndAt = 0;
-    args.runtimeState.nonSharerAutoplayHoldUrl = null;
-    args.runtimeState.lastNonSharedGuardUrl = null;
-    args.runtimeState.postNavigationAnchorSharedUrl = null;
-    args.runtimeState.postNavigationAnchorSetAt = 0;
-  }
-
   function handleSyncStatus(payload: {
     roomCode: string | null;
     connected: boolean;
     memberId: string | null;
     rttMs: number | null;
   }): void {
-    const previousRoomCode = args.runtimeState.activeRoomCode;
     if (!payload.connected) args.runtimeState.pendingPlaybackDrift = null;
     setRoomMembership(
       args.runtimeState,
       payload.roomCode,
       payload.connected ? payload.memberId : null,
-      args.resetPlaybackDelivery,
+      args,
     );
     args.runtimeState.rttMs = payload.rttMs;
-    const roomChanged = Boolean(
-      previousRoomCode &&
-      payload.roomCode &&
-      previousRoomCode !== payload.roomCode,
-    );
-
-    if (roomChanged) {
-      args.resetPlaybackSyncState(
-        `room changed ${previousRoomCode} -> ${payload.roomCode}`,
-      );
-      // The hydration retry's backoff streaks measure how long the *previous*
-      // room's wait had been failing. Carrying them over would either stretch
-      // the 150ms bootstrap retry below to the ceiling, or have the old room's
-      // still-armed timer refuse it outright via the single-timer guard.
-      args.resetHydrationRetry();
+    if (
+      !payload.roomCode ||
+      args.toastState.lastRoomState?.roomCode !== payload.roomCode
+    )
       args.toastState.lastRoomState = null;
-      args.runtimeState.hasReceivedInitialRoomState = false;
-      args.runtimeState.pendingRoomStateHydration = true;
-      clearRoomScopedSharedVideoState();
-    }
+    if (!payload.roomCode) lastWaitingRoomStateLogRoomCode = null;
 
-    if (payload.roomCode && !args.runtimeState.hasReceivedInitialRoomState) {
-      args.runtimeState.pendingRoomStateHydration = true;
-      args.runtimeState.hydrationReady = false;
+    if (payload.roomCode && needsInitialSnapshot(args.runtimeState)) {
       if (lastWaitingRoomStateLogRoomCode !== payload.roomCode) {
         args.debugLog(`Waiting for initial room state of ${payload.roomCode}`);
         lastWaitingRoomStateLogRoomCode = payload.roomCode;
       }
       args.scheduleHydrationRetry(150);
-    }
-
-    if (!payload.roomCode) {
-      if (previousRoomCode) {
-        args.resetPlaybackSyncState(`room cleared from ${previousRoomCode}`);
-      }
-      // Leaving is the other half of a room switch, and the common one:
-      // `roomChanged` above needs both codes non-null, but leaving then joining
-      // reports `ROOM01 -> null -> ROOM02`, so neither call satisfies it and the
-      // retry state would survive into the new room untouched.
-      args.resetHydrationRetry();
-      clearRoomScopedSharedVideoState();
-      args.toastState.lastRoomState = null;
-      args.runtimeState.pendingRoomStateHydration = false;
-      args.runtimeState.hasReceivedInitialRoomState = false;
-      args.runtimeState.hydrationReady = false;
-      lastWaitingRoomStateLogRoomCode = null;
     }
   }
 

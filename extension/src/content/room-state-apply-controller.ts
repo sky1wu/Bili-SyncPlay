@@ -14,11 +14,13 @@ import {
   createProgrammaticPlaybackSignature,
   forcePauseVideo,
 } from "./player-binding";
+import type { ContentRuntimeState } from "./runtime-state";
 import {
-  isRestoringPlayback,
+  awaitingPlayback,
   setRoomMembership,
-  type ContentRuntimeState,
-} from "./runtime-state";
+  transitionPlayback,
+  type SnapshotOutcome,
+} from "./playback-session";
 
 /**
  * Ceiling for the exponential hydration-retry backoff.
@@ -109,9 +111,6 @@ export function createRoomStateApplyController(args: {
   resetPlaybackSyncState: (reason: string) => void;
   activatePauseHold: (durationMs?: number) => void;
   clearRemoteFollowPlayingWindow: () => void;
-  acceptInitialRoomStateHydration: () => void;
-  acceptInitialRoomStateHydrationIfPending: () => void;
-  markInitialRoomStateReceived: () => void;
   logIgnoredRemotePlayback: (argsForLog: {
     playback: PlaybackState;
     video: HTMLVideoElement;
@@ -446,6 +445,20 @@ export function createRoomStateApplyController(args: {
     shareToast: SharedVideoToastPayload | null = null,
     fromDebounce = false,
   ): Promise<void> {
+    // Commit exactly one phase transition synchronously. A deferred pause
+    // goes through this boundary again when its own timer actually delivers it.
+    if (!destroyed)
+      transitionPlayback(
+        args.runtimeState,
+        processRoomState(state, shareToast, fromDebounce),
+      );
+  }
+
+  function processRoomState(
+    state: RoomState,
+    shareToast: SharedVideoToastPayload | null,
+    fromDebounce: boolean,
+  ): SnapshotOutcome {
     const currentVideo = args.getSharedVideo();
     const normalizedSharedUrl = args.normalizeUrl(state.sharedVideo?.url);
     const normalizedCurrentUrl = args.normalizeUrl(currentVideo?.url);
@@ -460,7 +473,9 @@ export function createRoomStateApplyController(args: {
       normalizedSharedUrl,
       normalizedCurrentUrl,
       normalizedPlaybackUrl,
-      pendingRoomStateHydration: args.runtimeState.pendingRoomStateHydration,
+      pendingRoomStateHydration: awaitingPlayback(
+        args.runtimeState.playbackPhase,
+      ),
       explicitNonSharedPlaybackUrl:
         args.runtimeState.explicitNonSharedPlaybackUrl,
       now: monotonicNow(),
@@ -546,7 +561,7 @@ export function createRoomStateApplyController(args: {
       video && !video.paused && canApplyPlaybackImmediately(video);
     const filterTransientPause =
       canInterruptPlayback &&
-      !isRestoringPlayback(args.runtimeState) &&
+      args.runtimeState.playbackPhase !== "restoring" &&
       state.playback?.userInitiated !== true;
 
     // An existing deferred pause survived the ordering check above, so an
@@ -582,7 +597,7 @@ export function createRoomStateApplyController(args: {
           args.debugLog(
             `Dropped incoming paused seq=${state.playback.seq} (older than deferred seq=${existingDeferredPlayback.seq})`,
           );
-          return;
+          return "pause-deferred";
         }
       }
       if (args.runtimeState.deferredRemotePausedTimerId !== null) {
@@ -626,15 +641,8 @@ export function createRoomStateApplyController(args: {
       args.debugLog(
         `Deferred remote paused url=${deferredPlayback.url} seq=${deferredPlayback.seq} for ${remotePauseDebounceMs}ms`,
       );
-      // The room's initial state is now known (we are merely debouncing the
-      // paused frame). Mark it received so `handleSyncStatus` stops re-arming a
-      // 150ms hydrate retry: otherwise each retry re-enters here and resets this
-      // 250ms defer timer (150ms < 250ms), so it never fires, hydration never
-      // completes, and the retry loop floods the server with `sync:request`
-      // until it rate-limits us. `pendingRoomStateHydration` is deliberately
-      // left true — it clears only when the deferred snapshot fires and applies.
-      args.markInitialRoomStateReceived();
-      return;
+      // Stop page bootstrap retries without accepting this pause yet.
+      return "pause-deferred";
     }
 
     args.notifyRoomStateToasts(state);
@@ -670,9 +678,8 @@ export function createRoomStateApplyController(args: {
       if (decision.acceptedHydration) {
         args.debugLog(`Accepted empty room state for ${state.roomCode}`);
         maybeSuppressAutoplayForEmptyRoom(state.roomCode);
-        args.acceptInitialRoomStateHydration();
       }
-      return;
+      return "applied";
     }
 
     if (decision.kind === "no-current-video") {
@@ -692,7 +699,7 @@ export function createRoomStateApplyController(args: {
         state.sharedVideo?.sharedByMemberId,
       );
       if (
-        args.runtimeState.pendingRoomStateHydration &&
+        awaitingPlayback(args.runtimeState.playbackPhase) &&
         state.playback &&
         normalizedSharedUrl &&
         shouldPreserveInitialPauseProtection({
@@ -714,7 +721,7 @@ export function createRoomStateApplyController(args: {
         });
         scheduleHydrationRetry();
       }
-      return;
+      return "player-unavailable";
     }
 
     switchActiveSharedUrlWithReset(
@@ -749,10 +756,7 @@ export function createRoomStateApplyController(args: {
           `Ignored room state for ${state.sharedVideo?.url ?? "none"} on current page ${currentVideo?.url ?? "none"}`,
         );
       }
-      if (decision.acceptedHydration) {
-        args.acceptInitialRoomStateHydration();
-      }
-      return;
+      return "applied";
     }
 
     if (!video) {
@@ -761,26 +765,26 @@ export function createRoomStateApplyController(args: {
         `Deferred room state because video element is not ready for ${state.sharedVideo.url}`,
       );
       scheduleHydrationRetry();
-      return;
+      return "player-unavailable";
     }
 
     if (decision.kind === "ignore-local-guard") {
       if (pendingLocalIntent) pendingLocalIntent.missedRoomState = true;
-      args.acceptInitialRoomStateHydrationIfPending();
+
       args.logIgnoredRemotePlayback({
         playback: state.playback,
         video,
         result: "local-intent-guard",
         extra: `seq=${state.playback.seq} localIntent=${intentState ?? "none"}`,
       });
-      return;
+      return "applied";
     }
 
     const pendingLocalPlaybackOverrideDecision =
       args.getPendingLocalPlaybackOverrideDecision(state.playback);
     if (pendingLocalPlaybackOverrideDecision.shouldIgnore) {
       if (pendingLocalIntent) pendingLocalIntent.missedRoomState = true;
-      args.acceptInitialRoomStateHydrationIfPending();
+
       args.logIgnoredRemotePlayback({
         playback: state.playback,
         video,
@@ -789,22 +793,20 @@ export function createRoomStateApplyController(args: {
           "pending-local-playback-override",
         extra: pendingLocalPlaybackOverrideDecision.extra,
       });
-      return;
+      return "applied";
     }
 
     if (decision.kind === "ignore-stale-playback") {
-      args.acceptInitialRoomStateHydrationIfPending();
       args.logIgnoredRemotePlayback({
         playback: state.playback,
         video,
         result: "stale-playback",
         extra: `seq=${state.playback.seq}`,
       });
-      return;
+      return "applied";
     }
 
     if (decision.kind === "ignore-self-playback-version") {
-      args.acceptInitialRoomStateHydrationIfPending();
       if (
         args.shouldLogHeartbeat(
           args.ignoredSelfPlaybackLogState,
@@ -823,7 +825,7 @@ export function createRoomStateApplyController(args: {
           })}`,
         );
       }
-      return;
+      return "applied";
     }
 
     // Consume the version even when the position is suspect. Hydration or a
@@ -848,7 +850,6 @@ export function createRoomStateApplyController(args: {
         targetShifted: softApplyCancelReason === "target-shifted",
       });
       if (args.runtimeState.pendingPlaybackDrift) {
-        args.acceptInitialRoomStateHydrationIfPending();
         args.rememberRemoteFollowPlayingWindow(state.playback);
         args.logIgnoredRemotePlayback({
           playback: state.playback,
@@ -856,7 +857,7 @@ export function createRoomStateApplyController(args: {
           result: "awaiting-drift-confirmation",
           extra: `seq=${state.playback.seq}`,
         });
-        return;
+        return "applied";
       }
     }
     if (softApplyCancelReason) {
@@ -867,7 +868,6 @@ export function createRoomStateApplyController(args: {
       decision.isSelfPlayback &&
       !args.shouldApplySelfPlayback(video, state.playback)
     ) {
-      args.acceptInitialRoomStateHydrationIfPending();
       if (
         args.shouldLogHeartbeat(
           args.ignoredSelfPlaybackLogState,
@@ -886,7 +886,7 @@ export function createRoomStateApplyController(args: {
           })}`,
         );
       }
-      return;
+      return "applied";
     }
 
     if (
@@ -896,7 +896,6 @@ export function createRoomStateApplyController(args: {
         decision.isSelfPlayback,
       )
     ) {
-      args.acceptInitialRoomStateHydrationIfPending();
       args.rememberRemoteFollowPlayingWindow(state.playback);
       args.runtimeState.intendedPlayState = state.playback.playState;
       args.runtimeState.intendedPlaybackRate = state.playback.playbackRate;
@@ -906,11 +905,10 @@ export function createRoomStateApplyController(args: {
         result: "within-threshold-noop",
         extra: `seq=${state.playback.seq}`,
       });
-      return;
+      return "applied";
     }
 
     if (args.shouldSuppressRemotePlaybackByCooldown(video, state.playback)) {
-      args.acceptInitialRoomStateHydrationIfPending();
       args.runtimeState.intendedPlayState = state.playback.playState;
       args.runtimeState.intendedPlaybackRate = state.playback.playbackRate;
       args.logIgnoredRemotePlayback({
@@ -919,7 +917,7 @@ export function createRoomStateApplyController(args: {
         result: "cooldown-suppress",
         extra: `seq=${state.playback.seq} cooldownUntil=${args.runtimeState.softApplyCooldownUntil}`,
       });
-      return;
+      return "applied";
     }
 
     args.rememberRemotePlaybackForSuppression(state.playback);
@@ -929,8 +927,7 @@ export function createRoomStateApplyController(args: {
     ) {
       args.clearRemoteFollowPlayingWindow();
       args.activatePauseHold(
-        args.runtimeState.pendingRoomStateHydration ||
-          !args.runtimeState.hasReceivedInitialRoomState
+        args.runtimeState.playbackPhase !== "ready"
           ? args.initialRoomStatePauseHoldMs
           : args.pauseHoldMs,
       );
@@ -966,7 +963,7 @@ export function createRoomStateApplyController(args: {
       );
     }
 
-    args.acceptInitialRoomStateHydration();
+    return "applied";
   }
 
   /**
@@ -1025,19 +1022,21 @@ export function createRoomStateApplyController(args: {
       playerSessionGeneration !== args.runtimeState.playerSessionGeneration
     )
       return;
-    if (response === null) {
-      if (!args.runtimeState.activeRoomCode)
-        args.runtimeState.hydrationReady = true;
-      return;
-    }
+    if (response === null) return;
     setRoomMembership(
       args.runtimeState,
-      response?.roomCode ?? args.runtimeState.activeRoomCode,
-      response?.memberId ?? null,
-      args.resetPlaybackDelivery,
+      response.roomCode === undefined
+        ? args.runtimeState.activeRoomCode
+        : response.roomCode,
+      response.memberId ?? null,
+      {
+        resetPlaybackDelivery: args.resetPlaybackDelivery,
+        resetPlaybackSyncState: args.resetPlaybackSyncState,
+        resetHydrationRetry,
+      },
     );
 
-    if (response?.ok && response.roomState) {
+    if (response.ok && response.roomState) {
       args.debugLog(
         `Hydrate room state success for ${response.roomState.roomCode}`,
       );
@@ -1084,19 +1083,13 @@ export function createRoomStateApplyController(args: {
           getMonotonicNow: monotonicNow,
         });
       }
-      await applyRoomState(response.roomState as RoomState);
-      if (!args.runtimeState.deferredRemotePausedState)
-        args.runtimeState.hydrationReady = true;
-      return;
+      // The apply path owns the transition. A continuation after it awaits
+      // may already belong to a disconnected or replaced membership.
+      return applyRoomState(response.roomState);
     }
 
-    if (!response?.roomCode) {
-      args.runtimeState.pendingRoomStateHydration = false;
-    }
-
-    if (!response?.memberId) {
+    if (!response.memberId) {
       args.debugLog("Hydrate skipped without member id");
-      if (!response.roomCode) args.runtimeState.hydrationReady = true;
       return;
     }
 

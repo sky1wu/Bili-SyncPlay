@@ -1,3 +1,4 @@
+import { establishPlayback } from "./playback-session-fixture";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { RoomState } from "@bili-syncplay/protocol";
@@ -213,7 +214,7 @@ test("switching rooms clears the previous room's hydration backoff", () => {
   );
   assert.deepEqual(harness.hydrationRetries, [150]);
 
-  harness.runtimeState.hasReceivedInitialRoomState = true;
+  establishPlayback(harness.runtimeState);
   harness.controller.handleSyncStatus({
     roomCode: "ROOM02",
     connected: true,
@@ -319,7 +320,7 @@ test("switching rooms clears the shared video's natural-end marker", () => {
     rttMs: 10,
   });
   seedNaturalEndMarker(harness.runtimeState);
-  harness.runtimeState.hasReceivedInitialRoomState = true;
+  establishPlayback(harness.runtimeState);
 
   harness.controller.handleSyncStatus({
     roomCode: "ROOM02",
