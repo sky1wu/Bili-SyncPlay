@@ -716,6 +716,8 @@ Firefox 的 `.xpi` 与 ZIP 内容完全相同，均未签名。GitHub Release �
 
 ## 自动化 GitHub Release
 
+发布后的商店送审、凭据配置、验收和故障恢复见[商店自动送审与低峰部署](./operations/release-automation.zh-CN.md)。
+
 `v*` 标签会触发两个 GitHub Actions 工作流：
 
 - `release.yml` 构建双浏览器目标，并创建 GitHub Release，附带 Chrome/Edge zip 与 Firefox zip + xpi

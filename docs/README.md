@@ -18,6 +18,7 @@ This directory keeps project documentation that is useful after the first README
 
 ## Operations / 运维
 
+- [Release automation](./operations/release-automation.md) / [商店自动送审与低峰部署](./operations/release-automation.zh-CN.md)
 - [Server deployment guide](./operations/deployment.md) / [服务器部署指南](./operations/deployment.zh-CN.md)
 - [Multi-node deployment and global admin](./operations/multi-node.md) / [多节点部署与全局管理面](./operations/multi-node.zh-CN.md)
 - [Multi-node operations runbook](./runbook/multi-node-operations.md) / [多节点运维 Runbook](./runbook/multi-node-operations.zh-CN.md)

@@ -709,6 +709,8 @@ For persistent installation in Firefox Release or Beta, [obtain Mozilla's signat
 
 ## Automated GitHub Release
 
+See [store submission and off-peak systemd deployment](./operations/release-automation.md) for post-release delivery, credentials, verification and recovery.
+
 Two GitHub Actions workflows trigger on `v*` tags:
 
 - `release.yml` builds both browser targets and creates a GitHub Release with the Chrome/Edge zip and the Firefox zip + xpi attached

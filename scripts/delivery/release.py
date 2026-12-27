@@ -1,0 +1,117 @@
+"""Release identity and bounded HTTP for the delivery workflows and the systemd host."""
+
+import json
+import re
+from dataclasses import dataclass
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+REPO = "sky1wu/Bili-SyncPlay"
+API = "https://api.github.com/repos/" + REPO
+TAG = re.compile(r"v(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}")
+SHA = re.compile("[a-f0-9]{40}")
+
+
+class DeliveryError(Exception):
+    """Only static labels and status codes are safe for a public Actions log."""
+
+
+def require(ok, message):
+    if not ok:
+        raise DeliveryError(message)
+
+
+def numbers(tag):
+    require(isinstance(tag, str) and TAG.fullmatch(tag), "invalid stable tag")
+    parts = tuple(int(n) for n in tag[1:].split("."))
+    require(0 < max(parts) <= 65535, "invalid version")
+    return parts
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def request(
+    method,
+    url,
+    *,
+    headers=None,
+    data=None,
+    codes=(200,),
+    label="API",
+    timeout=30,
+    headers_only=False,
+):
+    """Never forward credentials on redirects or retry a possibly accepted write."""
+    headers = {"User-Agent": "Bili-SyncPlay-release", **(headers or {})}
+    if isinstance(data, dict):
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(data).encode()
+    req = Request(url, data, headers, method=method)
+    try:
+        try:
+            response = build_opener(NoRedirect()).open(req, timeout=timeout)
+        except HTTPError as exc:
+            response = exc
+        with response:
+            require(response.status in codes, f"{label} HTTP {response.status}")
+            if headers_only or response.status == 404:
+                return None, response.headers
+            body = response.read(2_000_001)
+            require(len(body) <= 2_000_000, f"{label} response too large")
+            return json.loads(body) if body.strip() else {}, response.headers
+    except DeliveryError:
+        raise
+    except Exception:
+        raise DeliveryError(f"{label} transport or response error") from None
+
+
+def github(path, token="", *, body=None, codes=(200,)):
+    headers = {"Accept": "application/vnd.github+json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    return request(
+        "GET" if body is None else "POST",
+        API + path,
+        headers=headers,
+        data=body,
+        codes=codes,
+        label="GitHub",
+    )[0]
+
+
+@dataclass(frozen=True)
+class Release:
+    tag: str
+    sha: str
+    assets: list
+
+    @property
+    def version(self):
+        return self.tag[1:]
+
+
+def latest(token="", *, expected_tag="", expected_sha=""):
+    """A mutable release title or target_commitish is not a commit identity."""
+    data = github("/releases/latest", token)
+    tag = data["tag_name"]
+    numbers(tag)
+    require(
+        not data["draft"] and not data["prerelease"] and data["published_at"],
+        "release is not stable",
+    )
+    require(not expected_tag or tag == expected_tag, "not the latest release")
+    obj = github("/git/ref/tags/" + tag, token)["object"]
+    if obj["type"] == "tag":
+        require(SHA.fullmatch(obj["sha"]), "invalid annotated tag")
+        obj = github("/git/tags/" + obj["sha"], token)["object"]
+    sha = obj["sha"]
+    require(obj["type"] == "commit" and SHA.fullmatch(sha), "invalid tag commit")
+    require(not expected_sha or sha == expected_sha, "release commit changed")
+    # GitHub includes the file diffs on page one only. Ancestry needs just the
+    # merge base, which is present even on an empty second page.
+    comparison = github(f"/compare/{sha}...main?per_page=1&page=2", token)
+    require(comparison["merge_base_commit"]["sha"] == sha, "tag is outside main")
+    return Release(tag, sha, data["assets"])
