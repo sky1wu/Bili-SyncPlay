@@ -12,7 +12,7 @@ import {
 import { createContentRuntimeState } from "../src/content/runtime-state";
 
 const permissions = {
-  idle: [false, false, "before-hydration", "before-hydration"],
+  idle: [false, false, "local", "local"],
   loading: [true, true, "before-hydration", "before-hydration"],
   resolving: [true, true, "hydration-gate", "gesture"],
   deferred: [true, false, "before-hydration", "before-hydration"],

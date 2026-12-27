@@ -63,14 +63,14 @@ The reply to `content:playback-update` tells the page whether the worker forward
 
 `playback-session.ts` owns transitions for membership notifications, page reads, navigation and snapshot outcomes. Each pass through `room-state-apply-controller.ts` commits one outcome synchronously. If the player or room changes during a read, its continuation cannot reopen playback delivery.
 
-| Phase       | Entry                                                             | Outbound playback                                   |
-| ----------- | ----------------------------------------------------------------- | --------------------------------------------------- |
-| `idle`      | The page knows there is no room                                   | Closed                                              |
-| `loading`   | Initial load or a new room, waiting for state                     | Closed                                              |
-| `resolving` | In-room navigation or waiting for the video                       | Only a recent gesture can proceed to validation     |
-| `deferred`  | The pause timer owns the first snapshot                           | Closed. Status updates do not rearm bootstrap reads |
-| `restoring` | Membership interrupted, waiting for the new connection's snapshot | Closed. Discard offline player gestures on recovery |
-| `ready`     | The page processed a snapshot, including a no-op                  | Proceed to playback validation                      |
+| Phase       | Entry                                                             | Outbound playback                                     |
+| ----------- | ----------------------------------------------------------------- | ----------------------------------------------------- |
+| `idle`      | The page knows there is no room                                   | Track local intent only, without a sequence or a send |
+| `loading`   | Initial load or a new room, waiting for state                     | Closed                                                |
+| `resolving` | In-room navigation or waiting for the video                       | Only a recent gesture can proceed to validation       |
+| `deferred`  | The pause timer owns the first snapshot                           | Closed. Status updates do not rearm bootstrap reads   |
+| `restoring` | Membership interrupted, waiting for the new connection's snapshot | Closed. Discard offline player gestures on recovery   |
+| `ready`     | The page processed a snapshot, including a no-op                  | Proceed to playback validation                        |
 
 A same-room reconnect preserves navigation and natural-end evidence. Leaving or switching rooms retires room-scoped state and the retry history. The background still validates membership, the socket and the shared tab before forwarding.
 

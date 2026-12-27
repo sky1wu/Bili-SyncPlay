@@ -3143,6 +3143,77 @@ function roomStatusFor(harness: ReturnType<typeof createControllerHarness>) {
   });
 }
 
+test("starting an empty room preserves local playback without sending pre-join actions", async () => {
+  const h = createControllerHarness();
+  const shared = createRoomState().sharedVideo;
+  let pauses = 0;
+  const video = createVideo({
+    paused: false,
+    playbackRate: 1.25,
+    pause() {
+      pauses++;
+    },
+  });
+  h.setCurrentPlaybackVideo(shared);
+  h.setSharedVideo(shared);
+  h.setVideoElement(video);
+  h.setHydration(async () => ({ ok: false, roomCode: null, memberId: null }));
+  await h.controller.hydrateRoomState();
+  let reservations = 0;
+  h.setReserve(async () => ++reservations);
+  await h.controller.broadcastPlayback(video, "playing");
+  assert.equal(reservations, 0);
+  assert.equal(h.runtimeMessages.length, 0);
+  h.setNow(35_000);
+  const roomState = {
+    roomCode: "ROOM01",
+    members: [],
+    sharedVideo: null,
+    playback: null,
+  };
+  h.setHydration(async () => ({
+    ok: true,
+    roomCode: "ROOM01",
+    memberId: "one",
+    roomState,
+  }));
+  await h.controller.hydrateRoomState();
+  assert.equal(pauses, 0);
+  assert.equal(h.runtimeState.intendedPlayState, "playing");
+});
+
+test("leaving the room keeps local pause and rate changes local", async () => {
+  const h = createControllerHarness();
+  const page = createRoomState().sharedVideo;
+  const video = createVideo({ paused: false });
+  h.setSharedVideo(page);
+  h.setCurrentPlaybackVideo(page);
+  h.setVideoElement(video);
+  const room = roomStatusFor(h);
+  room.handleSyncStatus({
+    roomCode: "ROOM01",
+    memberId: "one",
+    connected: true,
+    rttMs: null,
+  });
+  room.handleSyncStatus({
+    roomCode: null,
+    memberId: null,
+    connected: false,
+    rttMs: null,
+  });
+  await h.controller.broadcastPlayback(video, "playing");
+  assert.equal(h.runtimeState.intendedPlayState, "playing");
+  video.paused = true;
+  video.playbackRate = 1.25;
+  await h.controller.broadcastPlayback(video, "pause");
+  await h.controller.broadcastPlayback(video, "ratechange");
+  assert.equal(h.runtimeState.intendedPlayState, "paused");
+  assert.equal(h.runtimeState.intendedPlaybackRate, 1.25);
+  assert.equal(h.runtimeState.pendingLocalIntent, null);
+  assert.equal(h.runtimeMessages.length, 0);
+});
+
 test("a second startup pause remains subject to flicker filtering without implying a reconnect", async (t) => {
   const timers = installWindowStub();
   t.after(timers.restore);

@@ -927,6 +927,15 @@ export function createSyncController(args: {
       args.runtimeState.playbackPhase,
       now - args.runtimeState.lastUserGestureAt < args.userGestureGraceMs,
     );
+    if (permission === "local") {
+      // Creating a room later must distinguish an ongoing local watch from
+      // autoplay. There is no membership to reserve a sequence or send for.
+      if (args.getVideoElement() === video) {
+        args.runtimeState.intendedPlayState = reportedPlayState(video, now);
+        args.runtimeState.intendedPlaybackRate = video.playbackRate;
+      }
+      return;
+    }
     if (permission === "before-hydration" || permission === "hydration-gate") {
       args.debugLog(
         permission === "before-hydration"

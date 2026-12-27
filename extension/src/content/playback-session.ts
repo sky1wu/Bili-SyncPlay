@@ -76,7 +76,8 @@ export function needsInitialSnapshot(phase: PlaybackPhase): boolean {
 export function playbackPermission(
   phase: PlaybackPhase,
   recentGesture: boolean,
-): "before-hydration" | "hydration-gate" | "gesture" | "open" {
+): "local" | "before-hydration" | "hydration-gate" | "gesture" | "open" {
+  if (phase === "idle") return "local";
   if (phase === "ready") return "open";
   if (phase === "resolving")
     return recentGesture ? "gesture" : "hydration-gate";
