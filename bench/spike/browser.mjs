@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { chromium } from "@playwright/test";
 import { browserHome } from "./server.mjs";
 import { observe } from "./devtools.mjs";
-import { sourceLine, until } from "./runtime.mjs";
+import { contentObservationLines, until } from "./runtime.mjs";
 
 export const videoUrl = "https://www.bilibili.com/video/BV1xx411c7mD/";
 export async function launch(home, dist, ca, headed, clean) {
@@ -194,19 +194,17 @@ export async function observeContent(client, dist) {
     if (args[0]?.value === "m0:content")
       signals.push({ label: args[1].value, at: performance.now() });
   });
-  const source = await readFile(dist + "/content.js", "utf8");
+  const lines = contentObservationLines(
+    await readFile(dist + "/content.js", "utf8"),
+  );
   await session.send("Debugger.setBreakpointByUrl", {
     url: client.origin + "/content.js",
-    lineNumber: sourceLine(
-      source,
-      "return await chrome.runtime.sendMessage(message)",
-    ),
+    lineNumber: lines.send,
     condition: '(console.debug("m0:content",message.type),false)',
   });
   await session.send("Debugger.setBreakpointByUrl", {
     url: client.origin + "/content.js",
-    lineNumber:
-      sourceLine(source, "if (response?.ok && response.roomState) {") + 1,
+    lineNumber: lines.hydrated,
     condition: '(console.debug("m0:content","hydrated"),false)',
   });
   return signals;

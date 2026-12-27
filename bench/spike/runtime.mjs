@@ -77,6 +77,18 @@ export function sourceLine(source, needle) {
   return line;
 }
 
+// Observe the successful read itself. The condition guarding it can change
+// spelling or span several lines without changing what the test must prove.
+export function contentObservationLines(source) {
+  return {
+    send: sourceLine(
+      source,
+      "return await chrome.runtime.sendMessage(message)",
+    ),
+    hydrated: sourceLine(source, "Hydrate room state success for "),
+  };
+}
+
 export function validateRestart({
   target,
   current,
