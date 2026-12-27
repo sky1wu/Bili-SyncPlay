@@ -667,6 +667,8 @@ Chrome-side debugging tips:
 
 ## Build a Release Package
 
+On a release branch, choose a three-part version `X.Y.Z` valid for npm and both browser targets. Each component is an integer from 0 to 65535, with no leading zeros. The version cannot be `0.0.0` or include a suffix such as `-rc.1`. Invalid input stops before any files change. Packaging also checks that the root package, extension package and built manifest agree before replacing any archive.
+
 Update the workspace version first:
 
 ```bash

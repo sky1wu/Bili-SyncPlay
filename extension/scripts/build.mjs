@@ -1,4 +1,5 @@
 import { build } from "esbuild";
+import { requireManifestVersion } from "./manifest-version.mjs";
 import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,12 +19,13 @@ const defaultServerUrl = resolveDefaultServerUrl(
   process.env.BILI_SYNCPLAY_DEFAULT_SERVER_URL,
 );
 
+const rootPackage = JSON.parse(await readFile(packageJsonPath, "utf8"));
+const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+manifest.version = requireManifestVersion(rootPackage.version);
+
 await rm(distDir, { recursive: true, force: true });
 await mkdir(distDir, { recursive: true });
 
-const rootPackage = JSON.parse(await readFile(packageJsonPath, "utf8"));
-const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-manifest.version = rootPackage.version;
 if (targetBrowser === "firefox") {
   // Firefox 必需 add-on ID；manifest.key 是 Chrome 专属，对 Firefox 无意义。
   delete manifest.key;
