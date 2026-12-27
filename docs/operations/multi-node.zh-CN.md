@@ -210,6 +210,7 @@ node server/dist/global-admin-index.js
 
   关服前看到 `HLEN=0` 同样**不是**安全的回滚屏障：关服流程先停 reaper、后停 reconciler。应先排空流量并停止全部本版本 Room Node 与 Global Admin，再检查哈希；只有所有进程退出后观察到的零才稳定。若仍有 claim，启动一台不接流量的本版本 Room Node，等待成功 reaper sweep 直至哈希归零，再将它完整停止并于退出后复查；若复查仍非零就重复或中止回滚。随后执行上面的旧索引重建并启动旧版本。旧版本会忽略两把交接键；请保留其备份，删除会丢失尚未完成的清理 claim。
 
+- `bsp:announcement` 存放当前公告，过期后自动删除。上线前按[部署指南](./deployment.zh-CN.md)核对房间节点和管理接口的读写权限。
 - `bsp:runtime:*`：共享 session、房间成员、被踢 token 与节点心跳
 - `bsp:admin:session:*`：共享管理员 Bearer 会话
 - `bsp:events`：运行事件流

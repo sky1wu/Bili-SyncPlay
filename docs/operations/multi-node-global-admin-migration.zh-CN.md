@@ -36,6 +36,7 @@
 当前会使用这些键族：
 
 - `bsp:room:*`、`bsp:rooms-by-expiry`、`bsp:room-index-orphans`、`bsp:room-index-orphans-queue`（`bsp:room-index` 与 `bsp:room-expiry` 已不再写入或读取；Room Node 与 Global Admin 都要有两把孤儿交接键的读写 ACL，备份、监控与回滚注意事项见 `multi-node.zh-CN.md`）
+- `bsp:announcement` 存放当前公告，过期后自动删除。上线前按[部署指南](./deployment.zh-CN.md)核对房间节点和管理接口的读写权限。
 - `bsp:runtime:*`
 - `bsp:admin:session:*`
 - `bsp:events`

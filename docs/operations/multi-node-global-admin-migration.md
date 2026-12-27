@@ -33,6 +33,7 @@ Recommended role split:
 Key families used by the rollout:
 
 - `bsp:room:*`, `bsp:rooms-by-expiry`, `bsp:room-index-orphans`, `bsp:room-index-orphans-queue` (`bsp:room-index` and `bsp:room-expiry` are no longer written or read; grant room nodes and global-admin read/write ACL access to both orphan handoff keys, and see the backup, monitoring, and rollback note in `multi-node.md`)
+- `bsp:announcement` stores the current notice with a TTL. Check [read and write access](./deployment.md) for room nodes and the admin API before rollout.
 - `bsp:runtime:*`
 - `bsp:admin:session:*`
 - `bsp:events`

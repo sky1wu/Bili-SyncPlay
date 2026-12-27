@@ -155,6 +155,21 @@ the default namespace, include `bsp:rooms-by-expiry` and
 make bootstrap reconciliation, room listing, or expiry sweeps fail even on a
 single-node deployment.
 
+With a Redis room store, check the announcement key separately before upgrading.
+The default key is `bsp:announcement`. Replace `bsp` with your `REDIS_NAMESPACE`.
+An ACL for `bsp:room:*` does not cover it. The following permissions apply to
+this key in addition to the existing room permissions.
+
+- Every room node polls the key, even when no announcement is active. Its Redis
+  identity needs to run the read script (`EVAL`, `GET`, `PTTL`).
+- A process serving the announcement management API also needs the read script.
+  To publish and withdraw, its Redis identity must also be able to run the
+  write scripts (`SET` with `PX`, and `DEL`). This includes single-node servers
+  providing these operations.
+
+See [announcement checks](../runbook/multi-node-operations.md#announcement-checks)
+for the poll signals and a staging check.
+
 Expected startup log:
 
 ```text
