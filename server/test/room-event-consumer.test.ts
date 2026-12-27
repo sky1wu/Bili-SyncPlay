@@ -891,3 +891,100 @@ test("room event consumer leaves failure log level inferred", async () => {
     { event: "room_event_consume_failed", level: undefined },
   ]);
 });
+
+for (const type of ["room_state_updated", "room_member_left"] as const) {
+  test(`${type} pins every full-state recipient before the shared read`, async () => {
+    const bus = createInMemoryRoomEventBus();
+    const recycled = createSession("recycled", "ROOM01", 1);
+    const reseated = createSession("reseated", "ROOM01", 1);
+    const current = createSession("current", "ROOM01", 1);
+    const modern = createSession("modern", "ROOM01", 8);
+    const sessions = [recycled, reseated, current, modern];
+    for (const session of sessions) session.deliveryId = "original";
+    const deliveries: Array<[string, string, number | undefined]> = [];
+    let reads = 0;
+    const consumer = await createRoomEventConsumer({
+      roomEventBus: bus,
+      now: () => 10_100,
+      listLocalSessionsByRoom: () => sessions,
+      async getRoomStateByCode(roomCode) {
+        reads++;
+        // Both sockets still name ROOM01. One entered a replacement room,
+        // the other holds a different membership in this same room.
+        recycled.deliveryId = "replacement";
+        reseated.memberToken = "replacement-token";
+        return {
+          roomCode,
+          roomVersion: 2,
+          playback: PLAYING_SNAPSHOT,
+          sharedVideo: null,
+          members: [],
+        };
+      },
+      send(socket, message) {
+        const recipient = sessions.find((entry) => entry.socket === socket);
+        assert.ok(recipient);
+        deliveries.push([
+          recipient.id,
+          message.type,
+          message.type === "room:state"
+            ? message.payload.playbackAgeMs
+            : undefined,
+        ]);
+      },
+    });
+    try {
+      await bus.publish({
+        type,
+        roomCode: "ROOM01",
+        sourceInstanceId: "node-a",
+        emittedAt: 9_000,
+        memberId: "other",
+        displayName: "Other",
+      });
+    } finally {
+      await consumer.close();
+    }
+    assert.equal(reads, 1);
+    assert.deepEqual(deliveries.sort(), [
+      ["current", "room:state", 2_100],
+      [
+        "modern",
+        type === "room_state_updated" ? "room:state" : "room:member-left",
+        type === "room_state_updated" ? 2_100 : undefined,
+      ],
+    ]);
+  });
+}
+
+test("a failed v1 fallback never suppresses the v2-v8 leave delta", async () => {
+  const bus = createInMemoryRoomEventBus();
+  const sessions = Array.from({ length: 8 }, (_, i) =>
+    createSession("member-" + (i + 1), "ROOM01", i + 1),
+  );
+  const delivered: number[] = [];
+  const consumer = await createRoomEventConsumer({
+    roomEventBus: bus,
+    listLocalSessionsByRoom: () => sessions,
+    async getRoomStateByCode() {
+      throw new Error("read failed");
+    },
+    send(socket, message) {
+      if (message.type === "room:member-left")
+        delivered.push(sessions.findIndex((s) => s.socket === socket) + 1);
+    },
+  });
+  try {
+    await bus.publish({
+      type: "room_member_left",
+      roomCode: "ROOM01",
+      memberId: "other",
+      displayName: "Other",
+      sourceInstanceId: "node-a",
+      emittedAt: 9_000,
+    });
+  } finally {
+    await consumer.close();
+  }
+  assert.deepEqual(delivered, [2, 3, 4, 5, 6, 7, 8]);
+});

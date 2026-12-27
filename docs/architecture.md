@@ -94,6 +94,8 @@ When the runtime uses Redis, the existing message-slot script checks the member-
 | Both on the same Redis URL              | The room compare-and-set script checks both member hashes in the runtime's namespace before writing, even if the request has timed out.                                  |
 | Mixed providers or different Redis URLs | Each store checks its own state. There is no atomic check spanning them. A change in membership after the final check in one store cannot cancel a command in the other. |
 
+A departing socket only produces a member-left delta if the shared view confirms the seat has no successor. A room switch preserves that verdict even if the new join fails. An uncertain departure requests a full state once the session index is clean. Full-state delivery pins the local socket, room instance and membership before the read and checks them again at send time, including the v1 member-event fallback.
+
 ### Playback updates
 
 `message-handler.ts` applies one token bucket to all `playback:update` messages and broadcasts only committed updates. `room-service.ts` authenticates the member, claims the member/session/sequence tuple in that room for 10 seconds and validates the shared URL. A retry keeps the same claim. A commit or deliberate ignore consumes it. Validation and storage errors release it on a best-effort basis.

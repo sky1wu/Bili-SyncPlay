@@ -210,6 +210,11 @@ export type RoomServiceRuntimeStore = ActiveRoomRegistry &
  */
 export type LeaveRoomReason = "client-request" | "disconnect";
 
+// A room switch can fail after the leave has already committed. Deliver its
+// outcome immediately so both success and failure use the same evidence.
+export type PreviousRoomNotice = "member-left" | "resync-only" | "gone";
+export type ReportPreviousRoom = (notice: PreviousRoomNotice) => void;
+
 /**
  * What one expiry sweep did, counted. The two are reported apart because only
  * the first is a reclaimed room — see `ExpiredRoomSweep` in `room-store`.
@@ -311,6 +316,7 @@ export function createRoomService(options: {
   createRoomForSession: (
     session: Session,
     displayName?: string,
+    reportPreviousRoom?: ReportPreviousRoom,
   ) => Promise<{ room: PersistedRoom; memberToken: string }>;
   joinRoomForSession: (
     session: Session,
@@ -318,6 +324,7 @@ export function createRoomService(options: {
     joinToken: string,
     displayName?: string,
     previousMemberToken?: string,
+    reportPreviousRoom?: ReportPreviousRoom,
   ) => Promise<{ room: PersistedRoom; memberToken: string }>;
   leaveRoomForSession: (
     session: Session,
@@ -325,6 +332,7 @@ export function createRoomService(options: {
   ) => Promise<{
     room: PersistedRoom | null;
     notifyRoom?: boolean;
+    /** The shared view confirms the removed socket has no successor. */
     memberRemoved?: boolean;
     /**
      * The caller owes the room a full `room:state` on top of the
@@ -1960,6 +1968,11 @@ export function createRoomService(options: {
         ([memberId, member]) =>
           memberId !== leavingMemberId || member.id !== session.id,
       );
+      // A local removal can be just the old socket of a member who
+      // reconnected on another node. Only a readable shared view can
+      // distinguish a departure from a replacement.
+      const replaced = remainingMembers.some(([id]) => id === leavingMemberId);
+      const memberRemoved = removal.removed && sharedView.readable && !replaced;
       // Unknown counts as non-empty. That can strand a genuinely empty room
       // without an `expiresAt`, which is the trade this file already makes in
       // the catch below: an orphan is recoverable, an erased live room is not.
@@ -1986,6 +1999,7 @@ export function createRoomService(options: {
       const needsRoomStateResync =
         !roomEmpty &&
         (!sharedRoom ||
+          (replaced && removal.removed) ||
           !memberRemovalConfirmed ||
           sharedVideoOwnerChangedOnLeave({
             sharedByMemberId: persistedRoom.sharedVideo?.sharedByMemberId,
@@ -2011,7 +2025,7 @@ export function createRoomService(options: {
         });
         return {
           room: persistedRoom,
-          memberRemoved: removal.removed,
+          memberRemoved,
           needsRoomStateResync,
         };
       }
@@ -2171,7 +2185,7 @@ export function createRoomService(options: {
 
       return {
         room: updatedRoom ?? persistedRoom,
-        memberRemoved: removal.removed,
+        memberRemoved,
       };
     } catch (error) {
       const reason =
@@ -2265,7 +2279,8 @@ export function createRoomService(options: {
         return {
           room: null,
           notifyRoom: true,
-          memberRemoved: removal.removed,
+          // We could not confirm whether another socket holds this seat.
+          memberRemoved: false,
           // We never got far enough to run the election, so whether this member
           // held the share is unknowable here. Ask for the full state anyway:
           // over-sending costs one broadcast, while staying silent leaves every
@@ -2286,6 +2301,19 @@ export function createRoomService(options: {
         { roomCode, reason },
       );
     }
+  }
+
+  async function leaveForRoomSwitch(
+    session: Session,
+    report?: ReportPreviousRoom,
+  ): Promise<void> {
+    if (!session.roomCode) return;
+    const result = await leaveCurrentRoom(session);
+    if (!result.room && !result.notifyRoom) {
+      report?.("gone");
+      return;
+    }
+    report?.(result.memberRemoved ? "member-left" : "resync-only");
   }
 
   return {
@@ -2315,9 +2343,9 @@ export function createRoomService(options: {
         "request",
       );
     },
-    async createRoomForSession(session, displayName) {
+    async createRoomForSession(session, displayName, reportPreviousRoom) {
       setSessionDisplayName(session, displayName);
-      await leaveCurrentRoom(session);
+      await leaveForRoomSwitch(session, reportPreviousRoom);
 
       const createdAt = now();
       let room: PersistedRoom | null = null;
@@ -2495,9 +2523,10 @@ export function createRoomService(options: {
       joinToken,
       displayName,
       previousMemberToken,
+      reportPreviousRoom,
     ) {
       setSessionDisplayName(session, displayName);
-      await leaveCurrentRoom(session);
+      await leaveForRoomSwitch(session, reportPreviousRoom);
 
       return withRoomJoinLock(roomCode, async (lock) => {
         const joined = await persistJoinedRoom({

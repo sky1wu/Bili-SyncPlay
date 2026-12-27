@@ -457,3 +457,93 @@ test("only a room store on the runtime's Redis database can use its member keys"
     null,
   );
 });
+
+for (const mode of [
+  "disconnect",
+  "leave",
+  "create",
+  "rejected join",
+  "local reconnect",
+] as const) {
+  test(`an observer sees no departure when the replaced socket ends by ${mode}`, async (t) => {
+    if (!redisUrl) return t.skip("REDIS_URL is not configured.");
+    const kit = await createMultiNodeTestKit(redisUrl);
+    t.after(() => kit.closeAll());
+    const a = await kit.startRoomNode("node-a");
+    const b = await kit.startRoomNode("node-b");
+    const first = await connectClient(a.wsUrl);
+    const current = await connectClient(
+      mode === "local reconnect" ? a.wsUrl : b.wsUrl,
+    );
+    const observer = await connectClient(b.wsUrl);
+    const old = createMessageCollector(first);
+    const fresh = createMessageCollector(current);
+    const third = createMessageCollector(observer);
+    const hello = { displayName: "Alice", protocolVersion: PROTOCOL_VERSION };
+    try {
+      first.send(JSON.stringify({ type: "room:create", payload: hello }));
+      const created = await old.next("room:created");
+      assert.ok(isServerMessage(created) && created.type === "room:created");
+      const { roomCode, memberId, joinToken, memberToken } = created.payload;
+      await old.next("room:state");
+      const invite = { ...hello, roomCode, joinToken };
+      observer.send(
+        JSON.stringify({
+          type: "room:join",
+          payload: { ...invite, displayName: "Observer" },
+        }),
+      );
+      await third.next("room:joined");
+      await third.next("room:state");
+      current.send(
+        JSON.stringify({
+          type: "room:join",
+          payload: { ...invite, memberToken, displayName: "Reconnected" },
+        }),
+      );
+      const joined = await fresh.next("room:joined");
+      assert.ok(isServerMessage(joined) && joined.type === "room:joined");
+      assert.equal(joined.payload.memberId, memberId);
+      await fresh.next("room:state");
+      await third.next("room:member-joined");
+      switch (mode) {
+        case "disconnect":
+        case "local reconnect":
+          await closeClient(first);
+          break;
+        case "leave":
+          first.send(
+            JSON.stringify({ type: "room:leave", payload: { memberToken } }),
+          );
+          break;
+        case "create":
+          first.send(JSON.stringify({ type: "room:create", payload: hello }));
+          await old.next("room:created");
+          break;
+        case "rejected join":
+          first.send(
+            JSON.stringify({
+              type: "room:join",
+              payload: { ...invite, joinToken: randomUUID() },
+            }),
+          );
+          await old.next("error");
+          break;
+      }
+      assert.equal(await third.maybeNext("room:member-left", 150), null);
+      // The replacement's own real departure must still remove exactly this seat.
+      current.send(
+        JSON.stringify({ type: "room:leave", payload: { memberToken } }),
+      );
+      const left = await third.next("room:member-left");
+      assert.deepEqual(left.payload, {
+        roomCode,
+        member: { id: memberId, name: "Reconnected" },
+      });
+    } finally {
+      await closeClient(first);
+      await closeClient(current);
+      await closeClient(observer);
+    }
+  });
+}

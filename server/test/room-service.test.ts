@@ -3353,8 +3353,7 @@ test("cross-node concurrent joins respect capacity via shared admission lock", a
       flush: async () => {
         await Promise.allSettled(pendingSharedWrites.splice(0));
       },
-      tryClaimMessageSlot: (roomCode, key, token, expiresAt) =>
-        shared.tryClaimMessageSlot(roomCode, key, token, expiresAt),
+      tryClaimMessageSlot: shared.tryClaimMessageSlot,
       releaseMessageSlot: (roomCode, key, token) =>
         shared.releaseMessageSlot(roomCode, key, token),
       acquireRoomLock: (roomCode, key, token, expiresAt) =>
@@ -6754,6 +6753,7 @@ test("leave does not schedule expiry when the shared room still has members", as
 
   assert.equal(local.getRoom(created.room.code)?.members.size, 0);
   assert.equal(shared.getRoom(created.room.code)?.members.size, 1);
+  assert.equal(result.memberRemoved, false);
   // Trusting this node's local emptiness wrote an `expiresAt` over the one the
   // reconnect had just cleared, so the reaper deleted a room with members in it.
   assert.equal(result.room?.expiresAt, null);
@@ -6989,6 +6989,7 @@ test("an unreadable shared member view still asks for a resync", async () => {
   sharedViewFails = true;
   const leave = await service.leaveRoomForSession(guest, "client-request");
 
+  assert.equal(leave.memberRemoved, false);
   assert.equal(leave.needsRoomStateResync, true);
 });
 
