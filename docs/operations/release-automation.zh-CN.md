@@ -20,6 +20,8 @@
 
 ### 排查授权失败
 
+在 **Actions → Submit browser stores → Run workflow** 选择 `main`、最新正式标签、对应商店及 `check`。该任务只有仓库内容读取权限，读取所选商店的环境密钥，不上传扩展、不创建送审回执。它会检查字段格式、空白、额外引号和常见错位。Chrome 还会换取令牌并读取扩展状态。Edge 和 Firefox 只查格式，不能据此确认平台已授权。检查实际发布包继续使用不接触凭据的 `verify`。
+
 - Chrome 在换取令牌时出现 `refresh grant rejected`，检查刷新令牌是否过期、被撤销或由其他 OAuth 客户端签发。用同一客户端重新授权并更新 `refreshToken`。`OAuth client rejected` 时核对 `clientId` 和 `clientSecret` 的配对。
 - Edge 在上传时出现 `client ID rejected` 或 `API key rejected`，核对 Partner Center 的 API 客户端 ID 和同一账户生成的有效密钥。`apiKey` 只填密钥值，工作流会添加 `ApiKey` 前缀。产品相关错误请核对该账户中的产品 GUID。
 - 工作流仅显示预定义的错误类别。单独一个 HTTP 状态码无法确定失效的字段。请在商店后台核实请求状态后，按下文步骤仅重试受影响的商店。

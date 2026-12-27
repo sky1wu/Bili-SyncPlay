@@ -34,7 +34,18 @@ def poll(read, tries=60, interval=5):
     raise DeliveryError("operation still pending; check the store before retrying")
 
 
-def chrome(auth, version, archive, source=None):
+CHROME_API = "https://chromewebstore.googleapis.com"
+
+
+def chrome_status(item, headers):
+    state = request(
+        "GET", CHROME_API + item + ":fetchStatus", headers=headers, label="Chrome status"
+    )[0]
+    require(state["itemId"] == CHROME_ID and not state.get("takenDown"), "Chrome item unavailable")
+    return state
+
+
+def chrome_access(auth):
     publisher = auth["publisherId"]
     require(re.fullmatch(r"[a-zA-Z0-9_-]+", publisher), "invalid Chrome publisher ID")
     form = urlencode(
@@ -60,19 +71,12 @@ def chrome(auth, version, archive, source=None):
         },
     )[0]["access_token"]
     headers = {"Authorization": "Bearer " + token}
-    api = "https://chromewebstore.googleapis.com"
     item = f"/v2/publishers/{publisher}/items/{CHROME_ID}"
+    return headers, item, chrome_status(item, headers)
 
-    def status():
-        state = request("GET", api + item + ":fetchStatus", headers=headers, label="Chrome status")[
-            0
-        ]
-        require(
-            state["itemId"] == CHROME_ID and not state.get("takenDown"), "Chrome item unavailable"
-        )
-        return state
 
-    state = status()
+def chrome(auth, version, archive, source=None):
+    headers, item, state = chrome_access(auth)
     submitted = state.get("submittedItemRevisionStatus", {})
     published = state.get("publishedItemRevisionStatus", {})
     for rev in (published, submitted):
@@ -87,7 +91,7 @@ def chrome(auth, version, archive, source=None):
     require(state.get("lastAsyncUploadState") != "IN_PROGRESS", "another Chrome upload is pending")
     result = request(
         "POST",
-        api + "/upload" + item + ":upload",
+        CHROME_API + "/upload" + item + ":upload",
         headers={**headers, "Content-Type": "application/zip"},
         data=archive,
         label="Chrome upload",
@@ -97,7 +101,7 @@ def chrome(auth, version, archive, source=None):
     if upload == "IN_PROGRESS":
 
         def progress():
-            current = status().get("lastAsyncUploadState")
+            current = chrome_status(item, headers).get("lastAsyncUploadState")
             return None if current == "IN_PROGRESS" else current or "UNKNOWN"
 
         upload = poll(progress)
@@ -106,7 +110,7 @@ def chrome(auth, version, archive, source=None):
     require(upload == "SUCCEEDED", "Chrome upload failed")
     published = request(
         "POST",
-        api + item + ":publish",
+        CHROME_API + item + ":publish",
         headers=headers,
         data={"publishType": "DEFAULT_PUBLISH"},
         label="Chrome submit",

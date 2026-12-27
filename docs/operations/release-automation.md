@@ -20,6 +20,8 @@ These workflows update existing listings. On an automatic run an unconfigured st
 
 ### Troubleshooting authorization
 
+In **Actions → Submit browser stores → Run workflow**, choose `main`, the latest stable tag, the store and `check`. This job has read-only repository access and uses that store’s environment secret. It checks field formats, whitespace, extra quotes and common mix-ups without uploading a package or creating a receipt. Chrome also exchanges the refresh token and reads the item status. Edge and Firefox checks only validate the format, leaving authorization unconfirmed. Use `verify` to test the packages without credentials.
+
 - For Chrome `refresh grant rejected`, check whether the refresh token expired, was revoked or belongs to another OAuth client. Reauthorize with the same client and update `refreshToken`. For `OAuth client rejected`, check the `clientId` and `clientSecret` pair.
 - For Edge `client ID rejected` or `API key rejected`, match the API client ID to an active key from the same Partner Center account. Enter just the key in `apiKey`. The workflow adds the `ApiKey` prefix. For product errors check the product GUID in that account.
 - The workflow prints only predefined categories. An HTTP status alone cannot identify the invalid field. Check the submission in the store dashboard before retrying only that store.

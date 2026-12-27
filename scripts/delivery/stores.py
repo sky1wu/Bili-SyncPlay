@@ -2,10 +2,11 @@
 
 import json
 import os
+import re
 import sys
 from urllib.parse import urlencode
 
-from providers import chrome, edge, firefox
+from providers import chrome, chrome_access, edge, firefox
 from release import REPO, DeliveryError, github, latest, numbers, require
 
 from packages import firefox_source, package
@@ -29,7 +30,7 @@ def plan(event, manual, tag, selection, mode):
         )
         tag, mode, selection = run["head_branch"], "automatic", "all"
     else:
-        require(mode in ("verify", "submit", "retry"), "invalid action")
+        require(mode in ("verify", "check", "submit", "retry"), "invalid action")
     numbers(tag)
     require(
         selection in STORES or (selection == "all" and mode != "retry"),
@@ -58,18 +59,7 @@ def previous(token, release, store):
     return states[0]["state"] if states else "unknown"
 
 
-def submit(store, mode, release, token, credentials):
-    require(
-        store in STORES and mode in ("automatic", "submit", "retry", "verify"), "invalid selection"
-    )
-    if mode == "automatic" and not credentials:
-        return "not configured; skipped"
-    archive, digest = package(release, store)
-    source = firefox_source(release, archive) if store == "firefox" else None
-    if mode == "verify":
-        return f"verified package sha256={digest}" + (" and source" if source else "")
-
-    publish, required = STORES[store]
+def read_credentials(credentials, required):
     require(credentials, "missing store credentials")
     try:
         auth = json.loads(credentials)
@@ -85,6 +75,63 @@ def submit(store, mode, release, token, credentials):
         ),
         "incomplete store credentials",
     )
+    return auth
+
+
+def check_credentials(store, auth):
+    # All diagnostics are fixed strings. Never print values, lengths or hashes.
+    for key in STORES[store][1]:
+        value = auth[key]
+        require(
+            value.isascii() and value.isprintable() and not any(c.isspace() for c in value),
+            f"check {key} for whitespace or formatting",
+        )
+        require(
+            value[0] not in ("'", '"') and value[-1] not in ("'", '"'),
+            f"check {key} for extra quotes",
+        )
+    if store == "chrome":
+        require(auth["clientId"].endswith(".apps.googleusercontent.com"), "check Chrome clientId")
+        require(
+            not auth["clientSecret"].startswith(("1/", "ya29.", "4/")), "check Chrome clientSecret"
+        )
+        require(
+            not auth["refreshToken"].startswith(("ya29.", "4/", "GOCSPX-", "1%2F")),
+            "check Chrome refreshToken",
+        )
+        chrome_access(auth)
+        return "OAuth exchange and Chrome item access verified"
+    if store == "edge":
+        require(
+            re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", auth["productId"], re.I),
+            "check Edge productId GUID",
+        )
+        require(
+            auth["clientId"] != auth["productId"]
+            and auth["clientId"] != auth["apiKey"]
+            and not re.fullmatch(r"[a-p]{32}", auth["clientId"]),
+            "check Edge clientId",
+        )
+        require(auth["apiKey"] != auth["productId"], "check Edge apiKey")
+    return "credential format checked; authorization requires a store operation"
+
+
+def submit(store, mode, release, token, credentials):
+    require(
+        store in STORES and mode in ("automatic", "submit", "retry", "verify", "check"),
+        "invalid selection",
+    )
+    if mode == "automatic" and not credentials:
+        return "not configured; skipped"
+    publish, required = STORES[store]
+    if mode == "check":
+        return check_credentials(store, read_credentials(credentials, required))
+    archive, digest = package(release, store)
+    source = firefox_source(release, archive) if store == "firefox" else None
+    if mode == "verify":
+        return f"verified package sha256={digest}" + (" and source" if source else "")
+
+    auth = read_credentials(credentials, required)
 
     # Persist an attempt *before* the first write. If the runner disappears,
     # an operator checks the vendor console before selecting retry for one store.
