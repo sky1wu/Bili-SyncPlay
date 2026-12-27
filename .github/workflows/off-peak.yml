@@ -1,0 +1,45 @@
+name: Off-peak systemd deployment
+
+on:
+  schedule:
+    # UTC. The systemd host enforces the actual time and connection limits.
+    - cron: "7,22,37,52 0,1 * * *"
+  workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        description: Probe only, stage without restarting, or deploy under both host checks
+        required: true
+        default: probe
+        options: [probe, stage, deploy]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-systemd
+  cancel-in-progress: false
+
+jobs:
+  upgrade:
+    if: >-
+      github.repository == 'sky1wu/Bili-SyncPlay' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || vars.BSP_AUTO_DEPLOY == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    environment:
+      name: server-production
+      deployment: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Resolve stable release and request restricted operation
+        env:
+          OPERATION: ${{ github.event_name == 'schedule' && 'deploy' || inputs.operation }}
+          GH_TOKEN: ${{ github.token }}
+          BSP_SSH_HOST: ${{ secrets.BSP_SSH_HOST }}
+          BSP_SSH_PORT: ${{ secrets.BSP_SSH_PORT }}
+          BSP_SSH_HOST_KEY: ${{ secrets.BSP_SSH_HOST_KEY }}
+          BSP_SSH_PRIVATE_KEY: ${{ secrets.BSP_SSH_PRIVATE_KEY }}
+        run: python3 -B scripts/delivery/deploy.py
