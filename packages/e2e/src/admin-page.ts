@@ -5,6 +5,19 @@ import type { AdminRequest, AdminSession } from "./admin-browser.js";
 
 export const ADMIN_REFRESH_MS = 15_000;
 
+// The portal and its title can be visible before the first animation frame.
+// Ant Design keeps the motion class from preparation through completion.
+// Waiting on getAnimations() alone misses that first phase.
+export async function waitForModalReady(
+  modal: Pick<Locator, "waitFor" | "getAttribute">,
+) {
+  await modal.waitFor({ state: "visible" });
+  await until(async () => {
+    const classes = (await modal.getAttribute("class"))?.split(/\s+/);
+    return classes?.includes("ant-modal") && !classes.includes("ant-zoom");
+  }, "admin dialog to finish moving");
+}
+
 /** Ant Design inserts a space between two-character Chinese button labels. */
 export function spaced(text: string) {
   return new RegExp(
@@ -520,7 +533,9 @@ export class AdminPage {
       .catch(() => false);
   }
   async closeModal(title: string) {
-    await this.modalTitle(title).locator(".ant-modal-close").click();
+    const modal = this.modalTitle(title);
+    await waitForModalReady(modal);
+    await modal.locator(".ant-modal-close").click();
     await until(
       async () => !(await this.modalVisible(title)),
       "modal closed " + title,
@@ -568,11 +583,11 @@ export class AdminPage {
     await item.click();
   }
   reasonModal(title: string): Locator {
-    return this.page.locator(".ant-modal").filter({ hasText: title }).first();
+    return this.modalTitle(title);
   }
   async waitReasonModal(title: string) {
     const modal = this.reasonModal(title);
-    await modal.waitFor({ state: "visible" });
+    await waitForModalReady(modal);
     await until(
       () =>
         modal
@@ -769,6 +784,7 @@ export class AdminPage {
   }
   async confirmAnnouncement(replace: boolean) {
     const modal = this.announcementConfirmModal(replace);
+    await waitForModalReady(modal);
     await modal
       .locator("button.ant-btn")
       .filter({ hasText: replace ? "发布并替换" : "确认发布" })
@@ -776,6 +792,7 @@ export class AdminPage {
   }
   async cancelAnnouncement(replace: boolean) {
     const modal = this.announcementConfirmModal(replace);
+    await waitForModalReady(modal);
     await modal
       .locator("button.ant-btn")
       .filter({ hasText: spaced("取消") })

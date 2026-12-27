@@ -9,6 +9,7 @@ import {
   redactSecretText,
   sanitizeSecretError,
   spaced,
+  waitForModalReady,
 } from "../src/admin-page.js";
 import { startedRequests, type AdminRequest } from "../src/admin-browser.js";
 import {
@@ -18,6 +19,28 @@ import {
   isRoomDetail,
   isRoomListResult,
 } from "../src/admin-fixtures.js";
+
+test("a visible admin dialog is not ready during motion preparation or animation", async () => {
+  const states = [
+    "ant-modal ant-zoom-appear ant-zoom-appear-prepare ant-zoom",
+    "ant-modal ant-zoom-appear ant-zoom-appear-active ant-zoom",
+    "ant-modal",
+  ];
+  let visible = false;
+  await waitForModalReady({
+    async waitFor(options) {
+      assert.equal(options?.state, "visible");
+      visible = true;
+    },
+    async getAttribute(name) {
+      assert.ok(visible);
+      assert.equal(name, "class");
+      assert.ok(states.length, "the stationary dialog is ready immediately");
+      return states.shift() ?? null;
+    },
+  });
+  assert.equal(states.length, 0);
+});
 
 const adminIds = ["040", "041", "042", "043", "044", "045"].map(
   (id) => "REQ-F" + id,
