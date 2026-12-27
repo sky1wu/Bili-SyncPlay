@@ -78,10 +78,7 @@ export function createServerUrlController(args: {
         `Server URL updated to ${args.connectionState.serverUrl}`,
       );
 
-      if (
-        args.roomSessionState.roomCode ||
-        args.roomSessionState.pendingCreateRoom
-      ) {
+      if (args.roomSessionState.session.wantsConnection) {
         await args.connect();
       }
       args.notifyAll();

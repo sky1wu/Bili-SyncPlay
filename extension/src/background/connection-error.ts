@@ -64,3 +64,24 @@ export function getSocketErrorMessage(args: {
   }
   return t("connectionWebsocketFailed");
 }
+
+// Admin actions apply to the whole session, including a replacement that
+// opened while the old socket was closing. A takeover ends only the displaced
+// transport. Its late close must not evict its successful successor.
+export function getSessionEndMessage(
+  event: Pick<CloseEvent, "code" | "reason">,
+  superseded: boolean,
+): string | null {
+  switch (event.reason) {
+    case "Admin kicked member":
+      return t("adminRemovedFromRoom");
+    case "Admin disconnected session":
+      return t("adminDisconnectedSession");
+    case "Admin closed room":
+      return t("adminClosedRoom");
+    case "Session replaced":
+      return !superseded && event.code === 1000 ? t("sessionReplaced") : null;
+    default:
+      return null;
+  }
+}

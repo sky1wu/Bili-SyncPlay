@@ -1,3 +1,5 @@
+import { seedSession } from "./room-session-fixture";
+import { RoomSession } from "../src/background/room-session";
 import type { AnnouncementView } from "../src/shared/announcement";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -47,7 +49,7 @@ function createControllerHarness(
       memberId: string | null;
       displayName: string | null;
       roomState: RoomState | null;
-      awaitingFreshRoomState?: boolean;
+      phase?: "awaiting-snapshot";
     };
     settingsState?: {
       pageShareButtonEnabled: boolean;
@@ -124,23 +126,33 @@ function createControllerHarness(
           ? ({ readyState: WebSocket.OPEN } as WebSocket)
           : null,
   };
-  const roomSessionState = {
-    pendingJoinRequestSent: false,
-    awaitingFreshRoomState: false,
-    ...(overrides.roomSessionState ?? {
+  const stored = overrides.roomSessionState ?? {
+    roomCode: "ROOM01",
+    memberToken: "member-token-1",
+    memberId: "member-1",
+    displayName: "Alice",
+    roomState: {
       roomCode: "ROOM01",
-      memberToken: "member-token-1",
-      memberId: "member-1",
-      displayName: "Alice",
-      roomState: {
-        roomCode: "ROOM01",
-        sharedVideo: null,
-        playback: null,
-        members: [],
-      },
-    }),
+      sharedVideo: null,
+      playback: null,
+      members: [],
+    },
   };
-  const popupState = { ok: true, roomCode: roomSessionState.roomCode };
+  const roomSessionState = {
+    displayName: stored.displayName,
+    session: new RoomSession(),
+  };
+  if (stored.roomCode) {
+    seedSession(roomSessionState.session, {
+      roomCode: stored.roomCode,
+      memberToken: stored.memberToken,
+      memberId: stored.memberId ?? undefined,
+      roomState: stored.roomState,
+      phase: stored.phase,
+      socketGeneration: connectionState.socketGeneration,
+    });
+  }
+  const popupState = { ok: true, roomCode: stored.roomCode };
   const settingsState = overrides.settingsState ?? {
     pageShareButtonEnabled: true,
   };
@@ -207,6 +219,7 @@ function createControllerHarness(
         return result;
       },
       async getActiveVideoPayload() {
+        overrides.onReadTabPayload?.();
         return {
           ok: true,
           payload: {
@@ -501,11 +514,31 @@ const confirmation = {
   videoUrl: "https://www.bilibili.com/video/BV199W9zEEcH",
 };
 
+test("a late popup tab read cannot overwrite a new room's error", async () => {
+  const h = createControllerHarness({
+    onReadTabPayload() {
+      seedSession(h.roomSessionState.session, {
+        roomCode: "ROOM02",
+        socketGeneration: 1,
+      });
+      h.connectionState.lastError = "new room error";
+    },
+  });
+  await h.controller.handleRuntimeMessage(
+    { type: "popup:get-active-video" },
+    {},
+    (response) => {
+      assert.partialDeepStrictEqual(response, { ok: false, payload: null });
+    },
+  );
+  assert.equal(h.connectionState.lastError, "new room error");
+  assert.equal(h.calls.notifyAll, 0);
+});
+
 test("manual share refuses an unknown room before and after room:joined", async () => {
   const h = createControllerHarness();
-  h.roomSessionState.awaitingFreshRoomState = true;
-  for (const pending of [true, false]) {
-    h.roomSessionState.pendingJoinRequestSent = pending;
+  for (const phase of ["rejoining", "awaiting-snapshot"] as const) {
+    seedSession(h.roomSessionState.session, { phase, socketGeneration: 1 });
     for (const type of [
       "popup:share-current-video",
       "content:share-current-video",
@@ -535,14 +568,15 @@ test("manual share cannot override a different room or video after confirmation"
     const h = createControllerHarness({
       onReadTabPayload: () => {
         const room = h.roomSessionState;
-        if (change === "rejoin") room.awaitingFreshRoomState = true;
-        if (change === "socket")
-          h.connectionState.socket = {
-            readyState: WebSocket.OPEN,
-          } as WebSocket;
-        if (change === "room") room.roomCode = "ROOM02";
-        if (change === "video" && room.roomState)
-          room.roomState.sharedVideo = {
+        if (change === "rejoin") room.session.disconnected();
+        if (change === "socket") h.connectionState.socketGeneration++;
+        if (change === "room")
+          seedSession(room.session, {
+            roomCode: "ROOM02",
+            socketGeneration: 1,
+          });
+        if (change === "video" && room.session.cache)
+          room.session.cache.sharedVideo = {
             url: "https://www.bilibili.com/video/BV1xx411c7mD",
             videoId: "BV1xx411c7mD",
             title: "Other",
@@ -1318,8 +1352,8 @@ test("message controller skips auto-share when another member re-shared the same
   const racingHarness = createControllerHarness({
     isRememberedSharedSourceTab: true,
     onReadTabPayload: () => {
-      if (racingHarness.roomSessionState.roomState?.sharedVideo) {
-        racingHarness.roomSessionState.roomState.sharedVideo.sharedByMemberId =
+      if (racingHarness.roomSessionState.session.cache?.sharedVideo) {
+        racingHarness.roomSessionState.session.cache.sharedVideo.sharedByMemberId =
           "member-2";
       }
     },
@@ -1597,7 +1631,7 @@ test("message controller defers auto-share next video while awaiting fresh room 
       memberToken: "member-token-1",
       memberId: "member-1",
       displayName: "Alice",
-      awaitingFreshRoomState: true,
+      phase: "awaiting-snapshot",
       roomState: {
         roomCode: "ROOM01",
         sharedVideo,
@@ -1793,12 +1827,18 @@ test("playback acknowledgements reflect the actual writable member and selected 
     readyState: WebSocket.CLOSING,
   } as WebSocket;
   const bootstrap = createControllerHarness();
-  bootstrap.roomSessionState.awaitingFreshRoomState = true;
+  seedSession(bootstrap.roomSessionState.session, {
+    socketGeneration: 1,
+    phase: "awaiting-snapshot",
+  });
   const offline = createControllerHarness({
     connectionState: { connected: false, lastError: null },
   });
   const missing = createControllerHarness();
-  missing.roomSessionState.memberToken = null;
+  seedSession(missing.roomSessionState.session, {
+    phase: "recovering",
+    memberToken: null,
+  });
   const inactive = createControllerHarness({ isActiveSharedTab: false });
   for (const h of [active, offline, closing, bootstrap, missing, inactive]) {
     let response: unknown;
@@ -1898,8 +1938,7 @@ async function getRoomState(
 test("a rejoining socket exposes no cached roster or identity and sends no member controls", async () => {
   const h = createControllerHarness();
   const room = h.roomSessionState;
-  room.pendingJoinRequestSent = true;
-  room.awaitingFreshRoomState = true;
+  seedSession(room.session, { phase: "rejoining", socketGeneration: 1 });
   await h.controller.handleRuntimeMessage(
     { type: "content:report-user", payload: { displayName: "Bob" } },
     {},
@@ -1942,7 +1981,10 @@ test("a rejoining socket exposes no cached roster or identity and sends no membe
   });
   assert.equal(h.calls.persistProfileState, 1);
   assert.deepEqual(h.calls.sendToServer, []);
-  room.pendingJoinRequestSent = false;
+  seedSession(room.session, {
+    phase: "awaiting-snapshot",
+    socketGeneration: 1,
+  });
   assert.deepEqual(await getRoomState(h), {
     ok: false,
     memberId: "member-1",
@@ -1963,7 +2005,7 @@ test("eight tabs share a refresh and each gets the cached state immediately", as
   for (const reply of replies) {
     assert.deepEqual(reply, {
       ok: true,
-      roomState: cached.roomSessionState.roomState,
+      roomState: cached.roomSessionState.session.cache,
       memberId: "member-1",
       roomCode: "ROOM01",
     });
@@ -2009,14 +2051,20 @@ test("serial loads share the socket budget even when every request succeeds imme
 
 test("hydration never uses a previous token during rejoin or a closing socket", async () => {
   const h = createControllerHarness();
-  h.roomSessionState.pendingJoinRequestSent = true;
+  seedSession(h.roomSessionState.session, {
+    phase: "rejoining",
+    socketGeneration: 1,
+  });
   await getRoomState(h);
-  h.roomSessionState.pendingJoinRequestSent = false;
+  seedSession(h.roomSessionState.session, { socketGeneration: 1 });
   h.connectionState.socket = { readyState: WebSocket.CLOSING } as WebSocket;
   await getRoomState(h);
   assert.deepEqual(h.syncRequests(), []);
   h.connectionState.socket = { readyState: WebSocket.OPEN } as WebSocket;
-  h.roomSessionState.memberToken = "renewed";
+  seedSession(h.roomSessionState.session, {
+    memberToken: "renewed",
+    socketGeneration: 1,
+  });
   await getRoomState(h);
   assert.deepEqual(h.syncRequests(), [
     { type: "sync:request", payload: { memberToken: "renewed" } },

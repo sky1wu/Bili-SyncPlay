@@ -2,7 +2,11 @@ import {
   decideSharedPlaybackTab,
   rememberSharedSource,
 } from "./tab-coordinator";
-import type { RoomSessionState, ShareState } from "./runtime-state";
+import type {
+  ConnectionState,
+  RoomSessionState,
+  ShareState,
+} from "./runtime-state";
 
 export interface TabController {
   rememberSharedSourceTab(tabId: number | undefined, url: string): void;
@@ -15,6 +19,7 @@ export interface TabController {
 }
 
 export function createTabController(args: {
+  connectionState: ConnectionState;
   roomSessionState: RoomSessionState;
   shareState: ShareState;
   log: (
@@ -24,6 +29,13 @@ export function createTabController(args: {
   normalizeUrl: (url: string | undefined | null) => string | null;
   bilibiliVideoUrlPatterns: string[];
 }): TabController {
+  const access = () =>
+    args.roomSessionState.session.access(args.connectionState);
+  let opening: {
+    url: string;
+    member: NonNullable<ReturnType<typeof access>["member"]>;
+  } | null = null;
+
   function rememberSharedSourceTab(
     tabId: number | undefined,
     url: string,
@@ -42,12 +54,12 @@ export function createTabController(args: {
   }
 
   function isActiveSharedTab(tabId: number | undefined, url: string): boolean {
+    const { snapshot } = access();
+    if (!snapshot) return false;
     const decision = decideSharedPlaybackTab({
       tabId,
       sharedTabId: args.shareState.sharedTabId,
-      normalizedRoomUrl: args.normalizeUrl(
-        args.roomSessionState.roomState?.sharedVideo?.url,
-      ),
+      normalizedRoomUrl: args.normalizeUrl(snapshot.sharedVideo?.url),
       normalizedPayloadUrl: args.normalizeUrl(url),
     });
     args.shareState.sharedTabId = decision.nextSharedTabId;
@@ -104,105 +116,87 @@ export function createTabController(args: {
     return true;
   }
 
-  async function ensureSharedVideoOpen(): Promise<void> {
-    const targetUrl = args.roomSessionState.roomState?.sharedVideo?.url;
-    if (!targetUrl) {
-      return;
-    }
-
+  async function openSharedVideo(fromPopup: boolean): Promise<void> {
+    const { member, snapshot } = access();
+    const url = snapshot?.sharedVideo?.url;
+    if (!member || !url) return;
     if (
-      args.shareState.lastOpenedSharedUrl === targetUrl ||
-      args.shareState.openingSharedUrl === targetUrl
-    ) {
+      !fromPopup &&
+      (args.shareState.lastOpenedSharedUrl === url ||
+        (opening?.url === url && opening.member === member))
+    )
       return;
-    }
-    args.shareState.openingSharedUrl = targetUrl;
 
-    try {
-      if (args.shareState.sharedTabId !== null) {
-        try {
-          const existingTab = await chrome.tabs.get(
-            args.shareState.sharedTabId,
-          );
-          if (
-            args.normalizeUrl(existingTab.url) === args.normalizeUrl(targetUrl)
-          ) {
-            args.shareState.lastOpenedSharedUrl = targetUrl;
-            return;
-          }
-          await chrome.tabs.update(args.shareState.sharedTabId, {
-            url: targetUrl,
-            active: true,
-          });
-          args.shareState.lastOpenedSharedUrl = targetUrl;
-          args.log(
-            "background",
-            `Reusing tab ${args.shareState.sharedTabId} for shared video`,
-          );
-          return;
-        } catch {
-          args.shareState.sharedTabId = null;
+    // A later open or a new membership can supersede the tab lookup even
+    // when the replacement uses the same room code and URL.
+    const operation = { member, url };
+    opening = operation;
+    function current() {
+      const live = access();
+      return (
+        opening === operation &&
+        live.member === member &&
+        live.snapshot?.sharedVideo?.url === url
+      );
+    }
+    // onRemoved can clear the binding before get/update settles. A free
+    // slot permits fallback, while a new owner must keep its binding.
+    function available(previous: number | null) {
+      const bound = args.shareState.sharedTabId;
+      return current() && (bound === null || bound === previous);
+    }
+    async function reuse(id: number, matched: boolean) {
+      try {
+        if (matched) {
+          await chrome.tabs.update(id, { active: true });
+        } else {
+          const existing = await chrome.tabs.get(id);
+          if (!current() || args.shareState.sharedTabId !== id) return false;
+          if (args.normalizeUrl(existing.url) !== args.normalizeUrl(url))
+            await chrome.tabs.update(id, { url, active: true });
         }
+        if (!current() || args.shareState.sharedTabId !== id) return false;
+        args.shareState.lastOpenedSharedUrl = url;
+        args.log("background", `Reusing tab ${id} for shared video`);
+        return true;
+      } catch {
+        if (current() && args.shareState.sharedTabId === id)
+          args.shareState.sharedTabId = null;
+        return false;
+      }
+    }
+    try {
+      const bound = args.shareState.sharedTabId;
+      if (!fromPopup && bound !== null) {
+        if (await reuse(bound, false)) return;
+        if (!available(null)) return;
       }
 
-      const existingTabs = await chrome.tabs.query({
+      const beforeQuery = args.shareState.sharedTabId;
+      const candidates = await chrome.tabs.query({
         url: args.bilibiliVideoUrlPatterns,
       });
-      const matched = existingTabs.find(
-        (tab) => args.normalizeUrl(tab.url) === args.normalizeUrl(targetUrl),
+      if (!available(beforeQuery)) return;
+      const matched = candidates.find(
+        (tab) => args.normalizeUrl(tab.url) === args.normalizeUrl(url),
       );
       if (matched?.id !== undefined) {
         args.shareState.sharedTabId = matched.id;
-        await chrome.tabs.update(matched.id, { active: true });
-        args.shareState.lastOpenedSharedUrl = targetUrl;
-        args.log("background", `Activated existing shared tab ${matched.id}`);
-        return;
+        if (await reuse(matched.id, true)) return;
+        if (!available(null)) return;
       }
-
-      const created = await chrome.tabs.create({
-        url: targetUrl,
-        active: true,
-      });
+      const beforeCreate = args.shareState.sharedTabId;
+      const created = await chrome.tabs.create({ url, active: true });
+      if (!available(beforeCreate)) return;
       args.shareState.sharedTabId = created.id ?? null;
-      args.shareState.lastOpenedSharedUrl = targetUrl;
+      args.shareState.lastOpenedSharedUrl = url;
       args.log(
         "background",
         `Opened shared video in new tab ${args.shareState.sharedTabId ?? "unknown"}`,
       );
     } finally {
-      if (args.shareState.openingSharedUrl === targetUrl) {
-        args.shareState.openingSharedUrl = null;
-      }
+      if (opening === operation) opening = null;
     }
-  }
-
-  async function openSharedVideoFromPopup(): Promise<void> {
-    const targetUrl = args.roomSessionState.roomState?.sharedVideo?.url;
-    if (!targetUrl) {
-      return;
-    }
-
-    const existingTabs = await chrome.tabs.query({
-      url: args.bilibiliVideoUrlPatterns,
-    });
-    const matched = existingTabs.find(
-      (tab) => args.normalizeUrl(tab.url) === args.normalizeUrl(targetUrl),
-    );
-    if (matched?.id !== undefined) {
-      args.shareState.sharedTabId = matched.id;
-      args.shareState.lastOpenedSharedUrl = targetUrl;
-      await chrome.tabs.update(matched.id, { active: true });
-      args.log("background", `Popup activated shared tab ${matched.id}`);
-      return;
-    }
-
-    const created = await chrome.tabs.create({ url: targetUrl, active: true });
-    args.shareState.sharedTabId = created.id ?? null;
-    args.shareState.lastOpenedSharedUrl = targetUrl;
-    args.log(
-      "background",
-      `Popup opened shared video in new tab ${args.shareState.sharedTabId ?? "unknown"}`,
-    );
   }
 
   return {
@@ -211,7 +205,7 @@ export function createTabController(args: {
     isRememberedSharedSourceTab,
     canReclaimSharedSourceTab,
     reclaimSharedSourceTabIfUnclaimed,
-    ensureSharedVideoOpen,
-    openSharedVideoFromPopup,
+    ensureSharedVideoOpen: () => openSharedVideo(false),
+    openSharedVideoFromPopup: () => openSharedVideo(true),
   };
 }

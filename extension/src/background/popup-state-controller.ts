@@ -1,8 +1,6 @@
 import type { AnnouncementView } from "../shared/announcement";
-import type {
-  BackgroundToContentMessage,
-  BackgroundToPopupMessage,
-} from "../shared/messages";
+import type { BackgroundToPopupMessage } from "../shared/messages";
+import type { ContentNotification } from "./content-bus";
 import { createPopupStateSnapshot } from "./popup-bus";
 import type { BackgroundRuntimeState } from "./runtime-state";
 
@@ -18,13 +16,13 @@ export function createPopupStateController(args: {
   createState: () => BackgroundRuntimeState;
   getRetryInMs: () => number | null;
   getAnnouncement: () => AnnouncementView | null;
-  notifyContentScripts: (message: BackgroundToContentMessage) => Promise<void>;
+  notifyContentScripts: (read: ContentNotification) => Promise<void>;
 }): PopupStateController {
   const popupPorts = new Set<chrome.runtime.Port>();
 
-  function popupState() {
+  function popupState(state = args.createState()) {
     return createPopupStateSnapshot({
-      state: args.createState(),
+      state,
       retryInMs: args.getRetryInMs(),
       announcement: args.getAnnouncement(),
     });
@@ -41,12 +39,26 @@ export function createPopupStateController(args: {
   }
 
   function notifyAll(): void {
-    const snapshot = popupState();
+    const state = args.createState();
+    const snapshot = popupState(state);
+    const owner = state.room.session.access(state.connection).member;
     broadcastPopupState(snapshot);
-    const { roomCode, connected, memberId, rttMs } = snapshot.payload;
-    void args.notifyContentScripts({
-      type: "background:sync-status",
-      payload: { roomCode, connected, memberId, rttMs },
+    const { roomCode, connected, memberId } = snapshot.payload;
+    void args.notifyContentScripts(() => {
+      const live = args.createState();
+      const session = live.room.session;
+      const status = session.view(live.connection);
+      // An unrelated snapshot or clock sample does not supersede membership.
+      if (
+        session.access(live.connection).member !== owner ||
+        status.connected !== connected ||
+        status.roomCode !== roomCode
+      )
+        return null;
+      return {
+        type: "background:sync-status",
+        payload: { roomCode, connected, memberId, rttMs: live.clock.rttMs },
+      };
     });
   }
 

@@ -2,7 +2,6 @@ import {
   type ClientMessage,
   type ServerMessage,
 } from "@bili-syncplay/protocol";
-import type { BackgroundToContentMessage } from "../shared/messages";
 import { normalizeSharedVideoUrl } from "../shared/url";
 import {
   toConnectionCheckUrl as buildConnectionCheckUrl,
@@ -13,7 +12,7 @@ import {
   createAnnouncementController,
 } from "./announcement-controller";
 import { registerBackgroundListeners } from "./chrome-runtime-bus";
-import { notifyContentTabs } from "./content-bus";
+import { notifyContentTabs, type ContentNotification } from "./content-bus";
 import { bootstrapBackground } from "./bootstrap";
 import { createClockController } from "./clock-controller";
 import { createDiagnosticsController } from "./diagnostics-controller";
@@ -33,7 +32,6 @@ import { resolveServerUrlOrDefault } from "./server-url";
 import { createShareController } from "./share-controller";
 import { createSocketController } from "./socket-controller";
 import { createBackgroundStateStore } from "./state-store";
-import { createRuntimeSyncController } from "./runtime-sync-controller";
 import {
   loadPersistedBackgroundSnapshot,
   persistBackgroundProfile,
@@ -42,7 +40,6 @@ import {
 import { registerReconnectWatchdog } from "./reconnect-watchdog";
 import { disconnectSocket as executeDisconnectSocket } from "./socket-lifecycle";
 import { createTabController } from "./tab-controller";
-import { t } from "../shared/i18n";
 import {
   loadDismissedAnnouncementIds,
   saveDismissedAnnouncementIds,
@@ -76,15 +73,6 @@ let outgoingMessageController: ReturnType<
 let serverMessageController: ReturnType<
   typeof createServerMessageController
 > | null = null;
-const runtimeSyncController = createRuntimeSyncController({
-  stateStore,
-  connectionState,
-  roomSessionState,
-  shareState,
-  clockState,
-  diagnosticsState,
-  persistBackgroundState,
-});
 outgoingMessageController = createOutgoingMessageController({
   connectionState,
   connect: () => socketController.connect(),
@@ -94,6 +82,7 @@ outgoingMessageController = createOutgoingMessageController({
   normalizeUrl,
 });
 const tabController = createTabController({
+  connectionState,
   roomSessionState,
   shareState,
   log: (scope, message) => diagnosticsController.log(scope, message),
@@ -121,7 +110,9 @@ const shareController = createShareController({
   log: (scope, message) => diagnosticsController.log(scope, message),
   sendToServer,
   connect: () => socketController.connect(),
-  persistState,
+  createRoomForShare: () => roomSessionController.createRoomForShare(),
+  cancelRoomForShare: (reason) =>
+    roomSessionController.cancelRoomForShare(reason),
   notifyAll,
   rememberSharedSourceTab: (tabId, videoUrl) =>
     tabController.rememberSharedSourceTab(tabId, videoUrl),
@@ -160,17 +151,18 @@ const roomSessionController = createRoomSessionController({
   shareToastTtlMs: SHARE_TOAST_TTL_MS,
 });
 const announcementController = createAnnouncementController({
-  getRoomCode: () => roomSessionState.roomCode,
+  getRoomCode: () =>
+    roomSessionState.session.access(connectionState).member?.roomCode ?? null,
   // Normalized as the socket's URL is, so the two compare like for like.
   getServerUrl: () => resolveServerUrlOrDefault(connectionState.serverUrl),
   loadDismissedIds: loadDismissedAnnouncementIds,
   saveDismissedIds: saveDismissedAnnouncementIds,
   setBadge: (badge) => applyActionBadge(chrome.action, badge),
-  notifyContentScripts: (announcement) => {
-    void notifyContentScripts({
+  notifyContentScripts: () => {
+    void notifyContentScripts(() => ({
       type: "background:announcement",
-      payload: { announcement },
-    });
+      payload: { announcement: announcementController.getVisible() },
+    }));
   },
   notifyAll,
   log: backgroundLog,
@@ -204,20 +196,17 @@ const socketController = createSocketController({
   clearPendingLocalShare: (reason) =>
     shareController.clearPendingLocalShare(reason),
   getPendingLocalShareGeneration: () => shareState.pendingLocalShareGeneration,
-  sendJoinRequest: (...args) => roomSessionController.sendJoinRequest(...args),
-  sendToServer,
   handleServerMessage,
   buildConnectionCheckUrl,
   buildHealthcheckUrl,
-  onOpen: () => undefined,
+  onOpen: roomSessionController.onSocketOpen,
   onSocketClosed: roomSessionController.onSocketClosed,
-  onAdminSessionReset: (errorMessage) => {
+  onSessionReset: (errorMessage) => {
     void roomSessionController.clearCurrentRoomContext(
       "socket closed by server",
       errorMessage,
     );
   },
-  formatAdminSessionResetReason,
 });
 const serverUrlController = createServerUrlController({
   connectionState,
@@ -236,7 +225,7 @@ const serverUrlController = createServerUrlController({
   logInvalidServerUrl,
 });
 const popupStateController = createPopupStateController({
-  createState: () => runtimeSyncController.syncRuntimeStateStore(),
+  createState: stateStore.getState,
   getRetryInMs: () => socketController.getRetryInMs(),
   getAnnouncement: () => announcementController.getVisible(),
   notifyContentScripts,
@@ -287,68 +276,7 @@ async function bootstrap(): Promise<void> {
   await sequence.reserve(chrome.storage.session);
   await announcementController.hydrate();
   await bootstrapBackground({
-    state: {
-      get roomCode() {
-        return roomSessionState.roomCode;
-      },
-      set roomCode(value) {
-        roomSessionState.roomCode = value;
-      },
-      get joinToken() {
-        return roomSessionState.joinToken;
-      },
-      set joinToken(value) {
-        roomSessionState.joinToken = value;
-      },
-      get memberToken() {
-        return roomSessionState.memberToken;
-      },
-      set memberToken(value) {
-        roomSessionState.memberToken = value;
-      },
-      get memberId() {
-        return roomSessionState.memberId;
-      },
-      set memberId(value) {
-        roomSessionState.memberId = value;
-      },
-      get displayName() {
-        return roomSessionState.displayName;
-      },
-      set displayName(value) {
-        roomSessionState.displayName = value;
-      },
-      get roomState() {
-        return roomSessionState.roomState;
-      },
-      set roomState(value) {
-        roomSessionState.roomState = value;
-      },
-      get serverUrl() {
-        return connectionState.serverUrl;
-      },
-      set serverUrl(value) {
-        connectionState.serverUrl = value;
-      },
-      get pageShareButtonEnabled() {
-        return settingsState.pageShareButtonEnabled;
-      },
-      set pageShareButtonEnabled(value) {
-        settingsState.pageShareButtonEnabled = value;
-      },
-      get lastError() {
-        return connectionState.lastError;
-      },
-      set lastError(value) {
-        connectionState.lastError = value;
-      },
-      get sharedTabId() {
-        return shareState.sharedTabId;
-      },
-      set sharedTabId(value) {
-        shareState.sharedTabId = value;
-      },
-    },
+    state: stateStore.getState(),
     loadPersistedBackgroundSnapshot,
     connect: () => {
       void socketController.connect();
@@ -367,19 +295,6 @@ function formatBootstrapError(error: unknown): string {
     return error.message;
   }
   return String(error);
-}
-
-function formatAdminSessionResetReason(reason: string): string {
-  if (reason === "Admin kicked member") {
-    return t("adminRemovedFromRoom");
-  }
-  if (reason === "Admin disconnected session") {
-    return t("adminDisconnectedSession");
-  }
-  if (reason === "Admin closed room") {
-    return t("adminClosedRoom");
-  }
-  return t("leftRoomWithReason", { reason });
 }
 
 function logInvalidServerUrl(context: string, invalidUrl: string): void {
@@ -445,27 +360,22 @@ function updateClockOffset(
 function disconnectSocket(): void {
   executeDisconnectSocket({
     connectionState,
-    memberTokenState: roomSessionState,
     resetReconnectState: () => socketController.resetReconnectState(),
     stopClockSyncTimer: () => clockController.stopClockSyncTimer(),
-    clearPendingLocalShare: (reason) =>
-      shareController.clearPendingLocalShare(reason),
   });
 }
 
-async function notifyContentScripts(
-  message: BackgroundToContentMessage,
-): Promise<void> {
-  await notifyContentTabs(message, BILIBILI_VIDEO_URL_PATTERNS);
+async function notifyContentScripts(read: ContentNotification): Promise<void> {
+  await notifyContentTabs(read, BILIBILI_VIDEO_URL_PATTERNS);
 }
 
 async function notifyPageShareButtonSettings(): Promise<void> {
-  await notifyContentScripts({
+  await notifyContentScripts(() => ({
     type: "background:page-share-button-settings",
     payload: {
       enabled: settingsState.pageShareButtonEnabled,
     },
-  });
+  }));
 }
 
 function notifyAll(): void {
@@ -474,11 +384,11 @@ function notifyAll(): void {
 }
 
 async function persistState(): Promise<void> {
-  await runtimeSyncController.persistState();
+  await persistBackgroundState(stateStore.getState());
 }
 
 async function persistProfileState(): Promise<void> {
-  await persistBackgroundProfile(runtimeSyncController.syncRuntimeStateStore());
+  await persistBackgroundProfile(stateStore.getState());
 }
 
 async function updateServerUrl(nextServerUrl: string): Promise<void> {
@@ -501,7 +411,7 @@ registerReconnectWatchdog({
   // finished bootstrapping but is offline.
   shouldReconnect: () =>
     bootstrapStatus === "ready" &&
-    roomSessionState.roomCode !== null &&
+    roomSessionState.session.wantsConnection &&
     !connectionState.connected,
   connect: () => {
     void socketController.connect();

@@ -1,3 +1,4 @@
+import { seedSession } from "./room-session-fixture";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
@@ -137,9 +138,8 @@ test("rejoining hides the cached room during the handshake and backoff but keeps
   });
   const refs = createPopupRefs();
   const state = createBackgroundRuntimeState();
-  state.room.roomCode = "ROOM01";
-  state.room.memberId = "alice";
-  state.room.roomState = {
+  state.connection.socket = { readyState: WebSocket.OPEN } as WebSocket;
+  const roomState = {
     roomCode: "ROOM01",
     members: [{ id: "alice", name: "Alice" }],
     sharedVideo: null,
@@ -169,11 +169,13 @@ test("rejoining hides the cached room during the handshake and backoff but keeps
     return payload;
   }
   state.connection.connected = true;
+  seedSession(state.room.session, { memberId: "alice", roomState });
   render();
   assert.match(refs.memberList.textContent ?? "", /Alice/);
   for (const open of [true, false]) {
     state.connection.connected = open;
-    state.room.pendingJoinRequestSent = open;
+    state.room.session.disconnected();
+    if (open) state.room.session.nextRequest(0, null);
     const payload = render();
     assert.equal(payload.memberId, null);
     assert.equal(payload.roomState, null);
@@ -190,10 +192,14 @@ test("rejoining hides the cached room during the handshake and backoff but keeps
     assert.equal(refs.shareCurrentVideoButton.disabled, true);
   }
   state.connection.connected = true;
-  state.room.awaitingFreshRoomState = true;
+  seedSession(state.room.session, {
+    memberId: "alice",
+    roomState,
+    phase: "awaiting-snapshot",
+  });
   assert.equal(render().roomState, null);
   assert.equal(refs.shareCurrentVideoButton.disabled, true);
-  state.room.awaitingFreshRoomState = false;
+  state.room.session.apply(roomState, "full", 0);
   render();
   assert.equal(refs.roomPanelJoined.hidden, false);
   assert.equal(refs.roomPanelRejoining.hidden, true);

@@ -34,13 +34,13 @@ background path touches room state or playback timing.
   server persists and clients send back. Every `room:state` and v7
   `room:playback-updated` send site must stamp it, and the extension strips it before the state reaches
   storage or a member-delta rewrap.
-- **Record a playback snapshot's arrival before the snapshot is observable.** Once
-  it is in `roomSessionState.roomState`, a rehydrating content script
-  (`content:get-room-state`) can read it and a member join/leave can rewrap it,
-  and whichever path compensates first would otherwise anchor it at _its_ moment
-  and lose everything the room played before that. `markPlaybackArrival` must run
-  before the write and before any `await`. Serializing socket messages would not
-  cover this: those readers arrive on the `chrome.runtime` channel, not the socket.
+- **Record a playback snapshot's arrival before the snapshot is observable.**
+  Run `markPlaybackArrival` before `session.apply` and before the first `await`.
+  Once [the room session](./room-session.md) exposes a snapshot, a content
+  script can read it via `content:get-room-state` and a member delta can reuse
+  it. Without the arrival stamp, the first reader would anchor playback at its
+  own read time and lose the interval since arrival. Serializing socket handlers
+  alone cannot protect readers on the `chrome.runtime` channel.
 - **Infer changes in downlink delay only from live playback.** On the same
   socket, room, video and base rate, compare the interval between age-adjusted
   local arrivals with two durations — the server interval and the media advance
@@ -48,16 +48,18 @@ background path touches room state or playback timing.
   estimate, bounded to 2.5s. A server clock step alone must neither add nor
   discard delay when local cadence agrees with playback. A replay cannot seed
   the estimate. The first snapshot has no baseline for measuring transit time.
-- **After any `await`, confirm the room state you hold is still the current one
-  before compensating or delivering it.** Handlers are started per socket message
-  with `void handleServerMessage(...)` and do not serialize, so a newer state can
-  take over while one awaits (`ensureSharedVideoOpen` may open a tab). A
-  superseded snapshot must be dropped, not delivered: the content script's
-  staleness check is per actor (`lastAppliedVersionByActor`), so an overtaken
-  snapshot from a _different_ member is accepted and moves playback backwards.
-  `handleRoomStateMessage`, `applyRoomMemberState` and
-  `expireBootstrapRoomStateWait` each carry this check; a new delivery path needs
-  its own.
+- **After any `await`, recheck both membership and the snapshot before
+  compensating or delivering playback.** Socket handlers run concurrently. An
+  older snapshot from a different actor can pass the content script's per-actor
+  check and rewind playback. `handleRoomStateMessage` and `applyRoomMemberState`
+  use `captureDeliveryGuard` to check that the same admission is still active
+  on a writable socket, then check `session.cache` for a newer state. A rejoin
+  can reuse both the room code and member ID. Each new delivery path needs
+  both checks. While awaiting the first full state, `expireBootstrapRoomStateWait`
+  can merge member changes into the cache through `applyRoomMemberState`.
+  That timeout never authorizes delivery of the cached video or playback.
+  The final wait includes `chrome.tabs.query`. Build the notification only after
+  it returns, with the current membership and the original snapshot's anchor.
 
 - **A marker that stands for "the user did not cause this" must ask about
   gestures over ITS OWN window, and must not carve out exceptions.**

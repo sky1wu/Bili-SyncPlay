@@ -7,14 +7,10 @@ type SocketState = Pick<
 
 export function disconnectSocket(args: {
   connectionState: SocketState;
-  memberTokenState: { memberToken: string | null };
   resetReconnectState: () => void;
   stopClockSyncTimer: () => void;
-  clearPendingLocalShare: (reason: string) => void;
 }): void {
   args.resetReconnectState();
-  args.clearPendingLocalShare("socket disconnected");
-  args.memberTokenState.memberToken = null;
   retireSocket(args);
 }
 

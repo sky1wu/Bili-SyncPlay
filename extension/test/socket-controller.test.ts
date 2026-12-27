@@ -1,3 +1,4 @@
+import { seedSession } from "./room-session-fixture";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { SharedVideo } from "@bili-syncplay/protocol";
@@ -102,9 +103,13 @@ function createHarness(
   const serverMessages: Array<{ type: string; sourceServerUrl: string }> = [];
   const runtimeState = createBackgroundRuntimeState();
   runtimeState.connection.serverUrl = "ws://localhost:9999";
-  runtimeState.room.roomCode = "ROOM01";
+  seedSession(runtimeState.room.session, {
+    phase: "recovering",
+    joinToken: "join",
+    memberToken: "member",
+  });
   const clearPendingLocalShareReasons: string[] = [];
-  const adminResets: string[] = [];
+  const sessionResets: string[] = [];
   let closes = 0;
 
   const controller = createSocketController({
@@ -122,8 +127,6 @@ function createHarness(
     },
     getPendingLocalShareGeneration: () =>
       runtimeState.share.pendingLocalShareGeneration,
-    sendJoinRequest: () => {},
-    sendToServer: () => {},
     handleServerMessage: async (message, sourceServerUrl) => {
       serverMessages.push({ type: message.type, sourceServerUrl });
     },
@@ -140,17 +143,16 @@ function createHarness(
     onSocketClosed: () => {
       closes++;
     },
-    onAdminSessionReset: (reason) => {
-      adminResets.push(reason);
+    onSessionReset: (reason) => {
+      sessionResets.push(reason);
     },
-    formatAdminSessionResetReason: (reason) => reason,
   });
 
   return {
     runtimeState,
     controller,
     clearPendingLocalShareReasons,
-    adminResets,
+    sessionResets,
     get closes() {
       return closes;
     },
@@ -231,7 +233,7 @@ test("a socket used for another request cannot deliver late errors, joins or clo
     assert.equal(h.closes, 0);
     createdSockets[1].emit("message", { data });
     assert.equal(h.serverMessages.length, 1);
-    h.runtimeState.room.roomCode = null;
+    h.runtimeState.room.session.clear();
     createdSockets[1].emit("close", closeEvent());
     assert.equal(h.closes, 1);
   } finally {
@@ -302,7 +304,7 @@ test("socket close still applies an admin session reset even with a queued share
 
     // The admin reset must take effect regardless of the queued share / marker
     // handling, so the client honours the kick instead of silently rejoining.
-    assert.deepEqual(harness.adminResets, ["Admin kicked member"]);
+    assert.deepEqual(harness.sessionResets, [t("adminRemovedFromRoom")]);
     // The live socket reference is torn down (it is the closing socket itself,
     // so no extra close() is needed).
     assert.equal(harness.runtimeState.connection.socket, null);
@@ -449,6 +451,32 @@ test("an aborted in-flight probe is not reused by a later connect", async () => 
   }
 });
 
+test("session replacement stops the displaced client but cannot retire its own successor", async () => {
+  const globals = installGlobals();
+  try {
+    const replacement = {
+      code: 1000,
+      wasClean: true,
+      reason: "Session replaced",
+    };
+    const displaced = createHarness();
+    await connectThenClose(displaced, replacement);
+    assert.deepEqual(displaced.sessionResets, [t("sessionReplaced")]);
+    assert.equal(displaced.runtimeState.connection.reconnectTimer, null);
+    const current = createHarness();
+    await current.controller.connect();
+    const old = createdSockets.at(-1)!;
+    old.readyState = FakeWebSocket.CLOSING;
+    await current.controller.connect();
+    const live = createdSockets.at(-1)!;
+    old.emit("close", replacement);
+    assert.equal(live.closeCalls, 0);
+    assert.deepEqual(current.sessionResets, []);
+  } finally {
+    globals.restore();
+  }
+});
+
 test("socket controller still applies an admin reset from a superseded socket", async () => {
   const globals = installGlobals();
   let harness: ReturnType<typeof createHarness> | undefined;
@@ -465,7 +493,7 @@ test("socket controller still applies an admin reset from a superseded socket", 
     // though the socket has been superseded, so the kicked user cannot rejoin.
     firstSocket.emit("close", closeEvent("Admin disconnected session"));
 
-    assert.deepEqual(harness.adminResets, ["Admin disconnected session"]);
+    assert.deepEqual(harness.sessionResets, [t("adminDisconnectedSession")]);
     // The live replacement socket must be closed (otherwise it lingers as a
     // ghost connection that already rejoined), and the ref nulled so its own
     // close is treated as superseded and never reconnects.
@@ -612,7 +640,7 @@ test("an admin reset aborts an in-flight reconnect probe instead of opening a gh
     releaseFetch?.();
     await probe;
 
-    assert.deepEqual(harness.adminResets, ["Admin kicked member"]);
+    assert.deepEqual(harness.sessionResets, [t("adminRemovedFromRoom")]);
     // No replacement socket was created, and the live ref stays torn down so the
     // admin reason is not cleared by a stray `open`.
     assert.equal(createdSockets.length, 1);
@@ -630,8 +658,6 @@ test("rejected rejoins retain backoff across opens, popup reads and late socket 
   t.after(globals.restore);
   const h = createHarness();
   const { room, connection } = h.runtimeState;
-  room.joinToken = "join";
-  room.memberToken = "member";
   await h.controller.connect();
   for (const [attempt, delay] of [1000, 2000, 4000].entries()) {
     const socket = createdSockets[attempt];
@@ -642,7 +668,7 @@ test("rejected rejoins retain backoff across opens, popup reads and late socket 
     assert.equal(socket.closeCalls, 1);
     assert.equal(connection.connected, false);
     assert.equal(connection.socket, null);
-    assert.equal(room.memberToken, "member");
+    assert.equal(room.session.target?.memberToken, "member");
     socket.emit("message", {
       data: JSON.stringify({
         type: "room:joined",
@@ -670,8 +696,6 @@ test("switching servers retires the previous rejoin, backoff or probe before pro
     try {
       const h = createHarness({ withProbeFetch: phase === "probe" });
       const { connection, room, share } = h.runtimeState;
-      room.joinToken = "join";
-      room.memberToken = "member";
       blockFetch = phase === "probe";
       const before = h.controller.connect();
       if (!blockFetch) {
@@ -725,9 +749,9 @@ test("switching servers retires the previous rejoin, backoff or probe before pro
       assert.equal(current.url, "wss://localhost:9998");
       old?.emit("close", closeEvent("Admin closed room"));
       assert.equal(current.closeCalls, 0);
-      assert.equal(room.memberToken, "member");
+      assert.equal(room.session.target?.memberToken, "member");
       assert.deepEqual(h.serverMessages, []);
-      assert.deepEqual(h.adminResets, []);
+      assert.deepEqual(h.sessionResets, []);
     } finally {
       globals.restore();
     }

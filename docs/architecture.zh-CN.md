@@ -39,15 +39,16 @@ flowchart LR
 
 状态收敛在 `state-store.ts`。核心 controller：
 
-| Controller                   | 职责                                      |
-| ---------------------------- | ----------------------------------------- |
-| `socket-controller.ts`       | WebSocket 连接、重连、健康检查            |
-| `room-session-controller.ts` | 房间创建 / 加入 / 离开 / 状态             |
-| `room-refresh-controller.ts` | 按 WebSocket 连接合并房间状态请求并重试   |
-| `share-controller.ts`        | 共享视频与待处理的本地分享                |
-| `clock-controller.ts`        | NTP 式时钟偏移，用于播放同步              |
-| `tab-controller.ts`          | Bilibili 标签页跟踪、共享页与本地页切换   |
-| `message-controller.ts`      | 把 popup / content 消息路由到对应 handler |
+| Controller                                             | 职责                                      |
+| ------------------------------------------------------ | ----------------------------------------- |
+| `socket-controller.ts`                                 | WebSocket 连接、重连、健康检查            |
+| [`room-session.ts`](./reference/room-session.zh-CN.md) | 房间状态转换、成员身份与快照使用权限      |
+| `room-session-controller.ts`                           | 入房请求、超时、快照投递和退出清理        |
+| `room-refresh-controller.ts`                           | 按 WebSocket 连接合并房间状态请求并重试   |
+| `share-controller.ts`                                  | 共享视频与待处理的本地分享                |
+| `clock-controller.ts`                                  | NTP 式时钟偏移，用于播放同步              |
+| `tab-controller.ts`                                    | Bilibili 标签页跟踪、共享页与本地页切换   |
+| `message-controller.ts`                                | 把 popup / content 消息路由到对应 handler |
 
 辅助模块负责服务端消息分发（`server-message-controller.ts`）、popup 连接（`popup-state-controller.ts`、`popup-bus.ts`）、服务器地址生命周期（`server-url-controller.ts`）、持久化（`storage-manager.ts`），以及基于 `chrome.alarms`、能在 service worker 挂起后继续生效的重连兜底（`reconnect-watchdog.ts`）。
 

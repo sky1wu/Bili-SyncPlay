@@ -34,13 +34,7 @@ export async function loadPersistedBackgroundSnapshot(): Promise<PersistedBackgr
 export async function persistBackgroundState(
   state: BackgroundRuntimeState,
 ): Promise<void> {
-  await saveSessionState({
-    roomCode: state.room.roomCode,
-    joinToken: state.room.joinToken,
-    memberToken: state.room.memberToken,
-    memberId: state.room.memberId,
-    roomState: state.room.roomState,
-  });
+  await saveSessionState(state.room.session.saved());
 }
 
 export async function persistBackgroundProfile(

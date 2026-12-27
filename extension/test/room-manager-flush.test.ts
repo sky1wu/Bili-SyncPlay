@@ -1,6 +1,8 @@
+import { seedSession } from "./room-session-fixture";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ClientMessage, SharedVideo } from "@bili-syncplay/protocol";
+import { RoomSession } from "../src/background/room-session";
 import { executeFlushPendingShare } from "../src/background/room-manager";
 
 // Node < 22 has no global WebSocket; `isSocketWritable` reads `WebSocket.OPEN`.
@@ -34,8 +36,9 @@ function createHarness(overrides?: {
         ? sampleVideo
         : overrides.pendingSharedVideo,
     pendingSharedPlayback: null,
-    memberToken: "member-token-1",
-    roomCode: "ROOM01",
+    session: seedSession(new RoomSession(), {
+      socketGeneration: overrides?.socketGeneration ?? 2,
+    }),
   };
   const connectionState = {
     connected: overrides?.connected ?? true,

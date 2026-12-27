@@ -1,28 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {
-  bootstrapBackground,
-  type BootstrapMutableState,
-} from "../src/background/bootstrap";
-import { DEFAULT_SERVER_URL } from "../src/background/runtime-state";
+import { bootstrapBackground } from "../src/background/bootstrap";
+import { createBackgroundRuntimeState } from "../src/background/runtime-state";
 import { INVALID_SERVER_URL_MESSAGE } from "../src/background/server-url";
 import type { PersistedBackgroundSnapshot } from "../src/background/storage-manager";
 import type { DebugLogEntry } from "../src/shared/messages";
-
-function createState(): BootstrapMutableState {
-  return {
-    roomCode: null,
-    joinToken: null,
-    memberToken: null,
-    memberId: null,
-    displayName: null,
-    roomState: null,
-    serverUrl: DEFAULT_SERVER_URL,
-    pageShareButtonEnabled: true,
-    lastError: null,
-    sharedTabId: null,
-  };
-}
 
 function createPersistedSnapshot(
   overrides: Partial<PersistedBackgroundSnapshot> = {},
@@ -41,7 +23,7 @@ function createPersistedSnapshot(
 }
 
 test("bootstrap skips auto reconnect when persisted serverUrl is invalid", async () => {
-  const state = createState();
+  const state = createBackgroundRuntimeState();
   const logs: Array<{ scope: DebugLogEntry["scope"]; message: string }> = [];
   let connectCalls = 0;
   let tabRemovedListener: ((tabId: number) => void) | null = null;
@@ -71,11 +53,11 @@ test("bootstrap skips auto reconnect when persisted serverUrl is invalid", async
   });
 
   assert.equal(connectCalls, 0);
-  assert.equal(state.roomCode, "ROOM01");
-  assert.equal(state.joinToken, "join-token");
-  assert.equal(state.serverUrl, "http://localhost:8787");
-  assert.equal(state.pageShareButtonEnabled, true);
-  assert.equal(state.lastError, INVALID_SERVER_URL_MESSAGE);
+  assert.equal(state.room.session.target?.roomCode, "ROOM01");
+  assert.equal(state.room.session.target?.joinToken, "join-token");
+  assert.equal(state.connection.serverUrl, "http://localhost:8787");
+  assert.equal(state.settings.pageShareButtonEnabled, true);
+  assert.equal(state.connection.lastError, INVALID_SERVER_URL_MESSAGE);
   assert.equal(typeof tabRemovedListener, "function");
   assert.equal(
     logs.some(
@@ -90,7 +72,7 @@ test("bootstrap skips auto reconnect when persisted serverUrl is invalid", async
 });
 
 test("bootstrap reconnects when persisted serverUrl is valid", async () => {
-  const state = createState();
+  const state = createBackgroundRuntimeState();
   let connectCalls = 0;
 
   await bootstrapBackground({
@@ -110,13 +92,13 @@ test("bootstrap reconnects when persisted serverUrl is valid", async () => {
   });
 
   assert.equal(connectCalls, 1);
-  assert.equal(state.serverUrl, "ws://localhost:8787");
-  assert.equal(state.pageShareButtonEnabled, true);
-  assert.equal(state.lastError, null);
+  assert.equal(state.connection.serverUrl, "ws://localhost:8787");
+  assert.equal(state.settings.pageShareButtonEnabled, true);
+  assert.equal(state.connection.lastError, null);
 });
 
 test("bootstrap restores the persisted page share button setting", async () => {
-  const state = createState();
+  const state = createBackgroundRuntimeState();
 
   await bootstrapBackground({
     state,
@@ -130,5 +112,5 @@ test("bootstrap restores the persisted page share button setting", async () => {
     addTabRemovedListener: () => {},
   });
 
-  assert.equal(state.pageShareButtonEnabled, false);
+  assert.equal(state.settings.pageShareButtonEnabled, false);
 });

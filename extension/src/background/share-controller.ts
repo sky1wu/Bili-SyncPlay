@@ -4,7 +4,6 @@ import {
   SHARE_RECEIPT_PROTOCOL_VERSION,
   parseBilibiliVideoRef,
   type PlaybackState,
-  PROTOCOL_VERSION,
   type SharedVideo,
 } from "@bili-syncplay/protocol";
 import { executeFlushPendingShare } from "./room-manager";
@@ -21,7 +20,6 @@ import type {
   RoomSessionState,
   ShareState,
 } from "./runtime-state";
-import { isSocketWritable } from "./socket-manager";
 
 export interface ActiveVideoPayloadResult {
   ok: boolean;
@@ -59,8 +57,8 @@ export interface ShareController {
     readVideo: ReadVideo,
     validate: (video: SharedVideo) => string | null,
   ): Promise<ShareVideoResult>;
-  onRoomEstablished(serverProtocolVersion?: number): void;
-  handleShareReply(message: ShareReply): boolean;
+  onRoomEstablished(): void;
+  handleShareReply(message: ShareReply, retiringMembership?: boolean): boolean;
   confirmShareSnapshot(): void;
   /**
    * Whether an explicit local share is still awaiting server confirmation. Used
@@ -96,7 +94,8 @@ export function createShareController(args: {
   log: (scope: "background", message: string) => void;
   sendToServer: (message: ClientMessage) => void;
   connect: () => Promise<void>;
-  persistState: () => Promise<void>;
+  createRoomForShare: () => Promise<void>;
+  cancelRoomForShare: (reason: "replace" | "cancel") => void;
   notifyAll: () => void;
   rememberSharedSourceTab: (tabId?: number, videoUrl?: string | null) => void;
   getMonotonicNow?: () => number;
@@ -177,8 +176,6 @@ export function createShareController(args: {
   const room = args.roomSessionState;
   const connection = args.connectionState;
   let nextRequestId = 0;
-  let joinedGeneration: number | null = null;
-  let supportsReceipts = false;
   // The pending marker owns one deadline, including tab lookup, connection
   // probes and room creation. No await in that work can hold the caller open.
   type ManualShare = {
@@ -230,11 +227,15 @@ export function createShareController(args: {
   }
 
   function replacePendingShare() {
-    clearPendingLocalShare("superseded", {
-      ok: false,
-      error: t("pageShareReplaced"),
-      outcome: "unconfirmed",
-    });
+    clearPendingLocalShare(
+      "superseded",
+      {
+        ok: false,
+        error: t("pageShareReplaced"),
+        outcome: "unconfirmed",
+      },
+      "replace",
+    );
   }
 
   function failShare(error: string, outcome?: "unconfirmed"): void {
@@ -244,10 +245,8 @@ export function createShareController(args: {
       manual?.phase === "sent" &&
       args.shareState.pendingLocalShareGeneration ===
         connection.socketGeneration &&
-      room.awaitingFreshRoomState;
+      room.session.phase === "awaiting-snapshot";
     connection.lastError = error;
-    if (!room.roomCode && !room.pendingJoinRoomCode)
-      room.awaitingFreshRoomState = false;
     settlePendingLocalShare(
       "share failed",
       {
@@ -267,6 +266,8 @@ export function createShareController(args: {
     tabId: number | null,
     isAutoShare = false,
   ): Promise<ShareVideoResult> {
+    if (isAutoShare && !room.session.access(connection).snapshot)
+      return { ok: false, error: t("shareRoomNotReady") };
     replacePendingShare();
     args.rememberSharedSourceTab(tabId ?? undefined, payload.video.url);
     return dispatchShare(payload, isAutoShare);
@@ -277,16 +278,8 @@ export function createShareController(args: {
     isAutoShare: boolean,
   ): Promise<ShareVideoResult> {
     const { video } = payload;
-    const writable =
-      connection.connected && isSocketWritable(connection.socket);
-    // The socket may have opened but still be waiting for room:joined. A
-    // queued replacement must only be sent once, with the new member token.
-    const ready =
-      writable &&
-      room.roomCode &&
-      (!room.awaitingFreshRoomState ||
-        joinedGeneration === connection.socketGeneration);
-    if (ready && !room.memberToken) {
+    const action = room.session.shareAction(connection);
+    if (action === "missing-token") {
       const error = t("popupErrorMemberTokenMissing");
       if (manual) failShare(error);
       else connection.lastError = error;
@@ -310,67 +303,27 @@ export function createShareController(args: {
         updatedAt: Date.now(),
       }),
       serverTime: 0,
-      actorId: room.memberId ?? payload.playback?.actorId ?? "local",
+      actorId:
+        room.session.target?.memberId ?? payload.playback?.actorId ?? "local",
       seq: args.nextSeq(),
     };
-    if (ready) {
+    if (action === "send") {
       flush();
-    } else if (
-      room.roomCode ||
-      room.pendingJoinRoomCode ||
-      (writable && room.awaitingFreshRoomState)
-    ) {
-      if (!writable) await args.connect();
-    } else {
-      const owner = manual;
-      const stillQueued = () => {
-        expirePendingLocalShareIfNeeded();
-        return (
-          manual === owner &&
-          room.pendingSharedVideo === video &&
-          !room.roomCode
-        );
-      };
-      room.joinToken = null;
-      room.memberToken = null;
-      room.memberId = null;
-      room.roomState = null;
+    } else if (action === "create") {
       args.shareState.pendingShareToast = null;
-      await args.persistState();
-      if (!stillQueued()) return { ok: true };
+      await args.createRoomForShare();
+    } else if (action === "connect") {
       await args.connect();
-      if (!stillQueued()) return { ok: true };
-      if (connection.connected && isSocketWritable(connection.socket)) {
-        // A replacement share can use the same pending creation. Creating a
-        // second room would send the replacement to the first room, then move
-        // the client into an empty second room.
-        room.awaitingFreshRoomState = true;
-        room.pendingCreateRoom = false;
-        args.sendToServer({
-          type: "room:create",
-          payload: {
-            displayName: room.displayName ?? undefined,
-            protocolVersion: PROTOCOL_VERSION,
-          },
-        });
-      } else {
-        room.pendingCreateRoom = true;
-      }
     }
     return { ok: true };
-  }
-
-  function onRoomEstablished(serverProtocolVersion = 1): void {
-    joinedGeneration = connection.socketGeneration;
-    supportsReceipts = serverProtocolVersion >= SHARE_RECEIPT_PROTOCOL_VERSION;
-    flush();
   }
 
   function flush(): void {
     expirePendingLocalShareIfNeeded();
     const attempt = manual;
+    const { member } = room.session.access(connection);
     const shareRequestId =
-      supportsReceipts && joinedGeneration === connection.socketGeneration
+      member && member.serverProtocolVersion >= SHARE_RECEIPT_PROTOCOL_VERSION
         ? attempt?.id
         : undefined;
     try {
@@ -393,7 +346,10 @@ export function createShareController(args: {
     }
   }
 
-  function handleShareReply(message: ShareReply): boolean {
+  function handleShareReply(
+    message: ShareReply,
+    retiringMembership = false,
+  ): boolean {
     expirePendingLocalShareIfNeeded();
     const id = message.payload.shareRequestId;
     if (id === undefined) {
@@ -413,6 +369,7 @@ export function createShareController(args: {
     // Consume stale errors too. They must not clear a newer member token,
     // overwrite the popup, or resolve the next caller.
     if (
+      !room.session.memberOn(connection.socketGeneration) ||
       !manual ||
       manual.phase === "pending" ||
       id !== manual.id ||
@@ -421,11 +378,14 @@ export function createShareController(args: {
     )
       return true;
     if (message.type === "error") {
-      failShare(
+      const error =
         message.payload.code === "rate_limited"
           ? t("serverErrorRateLimited")
-          : localizeServerError(message.payload.code, message.payload.message),
-      );
+          : localizeServerError(message.payload.code, message.payload.message);
+      // A revoked membership must not release a suppressed refresh.
+      if (retiringMembership)
+        clearPendingLocalShare("membership lost", { ok: false, error });
+      else failShare(error);
       return false;
     }
     if (!message.payload.accepted) {
@@ -467,8 +427,6 @@ export function createShareController(args: {
     _action: RoomLifecycleAction,
     reason: string,
   ): void {
-    joinedGeneration = null;
-    supportsReceipts = false;
     clearPendingLocalShare(reason);
     args.shareState.pendingShareToast = null;
   }
@@ -491,12 +449,13 @@ export function createShareController(args: {
       error: t("pageShareInterrupted"),
       outcome: "unconfirmed",
     },
+    disposition: "replace" | "cancel" = "cancel",
   ): void {
     manual?.resolve(result);
     manual = null;
-    if (room.pendingSharedVideo && !room.roomCode) {
-      room.pendingCreateRoom = false;
-    }
+    // During a replacement tab read there is no video in the queue yet,
+    // but the outstanding create still belongs to this share.
+    args.cancelRoomForShare(disposition);
     room.pendingSharedVideo = null;
     room.pendingSharedPlayback = null;
     // The marker is being torn down (confirmed, timed out, disconnect, etc.), so
@@ -583,7 +542,7 @@ export function createShareController(args: {
     resetRoomLifecycleTransientState,
     expirePendingLocalShareIfNeeded,
     requestManualShare,
-    onRoomEstablished,
+    onRoomEstablished: flush,
     handleShareReply,
     confirmShareSnapshot,
     hasActivePendingLocalShare,

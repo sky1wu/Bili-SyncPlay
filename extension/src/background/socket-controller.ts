@@ -1,10 +1,10 @@
-import type { ClientMessage, ServerMessage } from "@bili-syncplay/protocol";
-import { isServerMessage, PROTOCOL_VERSION } from "@bili-syncplay/protocol";
+import { isServerMessage, type ServerMessage } from "@bili-syncplay/protocol";
 import type { DebugLogEntry } from "../shared/messages";
 import type { ConnectionState, RoomSessionState } from "./runtime-state";
 import {
   getConnectionErrorMessage,
   getSocketErrorMessage,
+  getSessionEndMessage,
 } from "./connection-error";
 import { getExtensionOrigin } from "../shared/extension-origin";
 import {
@@ -41,8 +41,6 @@ export function createSocketController(args: {
   startClockSyncTimer: () => void;
   clearPendingLocalShare: (reason: string) => void;
   getPendingLocalShareGeneration: () => number | null;
-  sendJoinRequest: (targetRoomCode: string, targetJoinToken: string) => void;
-  sendToServer: (message: ClientMessage) => void;
   /**
    * `sourceServerUrl` is the configured server URL this socket was opened for,
    * which a server change can replace while the old socket still delivers.
@@ -55,8 +53,7 @@ export function createSocketController(args: {
   buildHealthcheckUrl: (serverUrl: string) => string | null;
   onOpen: () => void;
   onSocketClosed: () => void;
-  onAdminSessionReset: (reason: string) => void;
-  formatAdminSessionResetReason: (reason: string) => string;
+  onSessionReset: (error: string) => void;
   getMonotonicNow?: () => number;
 }): SocketController {
   // `reconnectDeadlineMs` exists only so the popup can count down to the retry
@@ -278,43 +275,12 @@ export function createSocketController(args: {
       // backoff until room:joined, and arm the join before logging publishes
       // the first popup snapshot for this connection.
       clearReconnectTimer();
-      if (!args.roomSessionState.roomCode)
+      if (!args.roomSessionState.session.target)
         args.connectionState.reconnectAttempt = 0;
-      if (args.roomSessionState.pendingCreateRoom) {
-        // Establishing/re-establishing a session: the cached room state is not
-        // authoritative until the server replies with a fresh `room:state`.
-        // Mark it so auto-share-next defers across the handshake window
-        // (this `open` precedes the `room:joined`/`room:created` that arm the
-        // bootstrap wait). Cleared once `room:state` lands.
-        args.roomSessionState.awaitingFreshRoomState = true;
-        args.roomSessionState.pendingCreateRoom = false;
-        args.sendToServer({
-          type: "room:create",
-          payload: {
-            displayName: args.roomSessionState.displayName ?? undefined,
-            protocolVersion: PROTOCOL_VERSION,
-          },
-        });
-      } else if (
-        args.roomSessionState.pendingJoinRoomCode &&
-        args.roomSessionState.pendingJoinToken &&
-        !args.roomSessionState.pendingJoinRequestSent
-      ) {
-        args.sendJoinRequest(
-          args.roomSessionState.pendingJoinRoomCode,
-          args.roomSessionState.pendingJoinToken,
-        );
-      } else if (
-        args.roomSessionState.roomCode &&
-        args.roomSessionState.joinToken
-      ) {
-        args.sendJoinRequest(
-          args.roomSessionState.roomCode,
-          args.roomSessionState.joinToken,
-        );
-      }
-      args.log("background", "Socket connected");
       args.onOpen();
+      // A queued create can expire as the socket opens.
+      if (isSuperseded()) return;
+      args.log("background", "Socket connected");
       args.syncClock();
       args.startClockSyncTimer();
       args.notifyAll();
@@ -347,18 +313,12 @@ export function createSocketController(args: {
         `Socket closed code=${event.code} clean=${event.wasClean}${closeReason}`,
       );
 
-      // An admin close also retires a replacement socket (or its pending
-      // probe) for this session. A deliberate teardown, e.g. a server switch,
-      // already retired this epoch and the old server no longer has authority.
-      if (
-        !isProbeAborted() &&
-        event.reason &&
-        ADMIN_SESSION_RESET_REASONS.has(event.reason)
-      ) {
+      // A deliberate teardown (e.g. switching servers) already retired
+      // this epoch. Its old server no longer has authority over this session.
+      const endMessage = getSessionEndMessage(event, isSuperseded());
+      if (!isProbeAborted() && endMessage) {
         retireSocket(args, socket);
-        args.onAdminSessionReset(
-          args.formatAdminSessionResetReason(event.reason),
-        );
+        args.onSessionReset(endMessage);
         return;
       }
 
@@ -461,8 +421,7 @@ export function createSocketController(args: {
       !shouldScheduleReconnect({
         connected: args.connectionState.connected,
         reconnectTimer: args.connectionState.reconnectTimer,
-        roomCode: args.roomSessionState.roomCode,
-        pendingCreateRoom: args.roomSessionState.pendingCreateRoom,
+        wantsConnection: args.roomSessionState.session.wantsConnection,
       })
     ) {
       return;
@@ -518,9 +477,3 @@ export function createSocketController(args: {
 // Mirrors the server's graceful-shutdown close (`server/src/app.ts`).
 const CLOSE_CODE_GOING_AWAY = 1001;
 const SERVER_SHUTDOWN_CLOSE_REASON = "server_shutting_down";
-
-const ADMIN_SESSION_RESET_REASONS = new Set([
-  "Admin kicked member",
-  "Admin disconnected session",
-  "Admin closed room",
-]);

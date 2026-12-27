@@ -1,11 +1,6 @@
-import type {
-  ClientMessage,
-  PlaybackState,
-  RoomState,
-  SharedVideo,
-} from "@bili-syncplay/protocol";
+import type { ClientMessage, RoomState } from "@bili-syncplay/protocol";
 import type { SharedVideoToastPayload } from "../shared/messages";
-import { isSocketWritable } from "./socket-manager";
+import type { RoomSessionState } from "./runtime-state";
 
 /**
  * `now` must come from a monotonic clock: it becomes a TTL deadline that
@@ -86,52 +81,11 @@ export function getPendingShareToastFor(args: {
   };
 }
 
-export function flushPendingShare(args: {
-  pendingSharedVideo: SharedVideo | null;
-  pendingSharedPlayback: PlaybackState | null;
-  connected: boolean;
-  socketWritable: boolean;
-  roomCode: string | null;
-  memberToken: string | null;
-}): {
-  shouldFlush: boolean;
-  video: SharedVideo | null;
-  playback: PlaybackState | null;
-} {
-  if (
-    !args.pendingSharedVideo ||
-    !args.connected ||
-    // `connected` lags the socket's close/error events, so a flush triggered by
-    // `room:joined` can still see it true while the socket has already moved to
-    // CLOSING/CLOSED. `sendToServer` silently drops a non-OPEN write, so gate on
-    // the live `readyState`: when it is not writable, leave the share queued (and
-    // its marker untouched) so the next reconnect's rejoin re-flushes it instead
-    // of nulling `pendingSharedVideo` against a dropped send.
-    !args.socketWritable ||
-    !args.roomCode ||
-    !args.memberToken
-  ) {
-    return {
-      shouldFlush: false,
-      video: null,
-      playback: null,
-    };
-  }
-
-  return {
-    shouldFlush: true,
-    video: args.pendingSharedVideo,
-    playback: args.pendingSharedPlayback,
-  };
-}
-
 export function executeFlushPendingShare(args: {
-  roomSessionState: {
-    pendingSharedVideo: SharedVideo | null;
-    pendingSharedPlayback: PlaybackState | null;
-    memberToken: string | null;
-    roomCode: string | null;
-  };
+  roomSessionState: Pick<
+    RoomSessionState,
+    "pendingSharedVideo" | "pendingSharedPlayback" | "session"
+  >;
   connectionState: {
     connected: boolean;
     socketGeneration: number;
@@ -144,27 +98,20 @@ export function executeFlushPendingShare(args: {
   shareRequestId?: number;
   sendToServer: (message: ClientMessage) => void;
 }): boolean {
-  const plan = flushPendingShare({
-    pendingSharedVideo: args.roomSessionState.pendingSharedVideo,
-    pendingSharedPlayback: args.roomSessionState.pendingSharedPlayback,
-    connected: args.connectionState.connected,
-    socketWritable: isSocketWritable(args.connectionState.socket),
-    roomCode: args.roomSessionState.roomCode,
-    memberToken: args.roomSessionState.memberToken,
-  });
-  if (!plan.shouldFlush || !plan.video) {
-    return false;
-  }
-  // memberToken is guaranteed non-null when plan.shouldFlush is true
+  const { session, pendingSharedVideo, pendingSharedPlayback } =
+    args.roomSessionState;
+  const { member } = session.access(args.connectionState);
+  if (!pendingSharedVideo || !member) return false;
+
   args.sendToServer({
     type: "video:share",
     payload: {
-      memberToken: args.roomSessionState.memberToken!,
-      video: plan.video,
+      memberToken: member.memberToken,
+      video: pendingSharedVideo,
       ...(args.shareRequestId === undefined
         ? {}
         : { shareRequestId: args.shareRequestId }),
-      ...(plan.playback ? { playback: plan.playback } : {}),
+      ...(pendingSharedPlayback ? { playback: pendingSharedPlayback } : {}),
     },
   });
   args.roomSessionState.pendingSharedVideo = null;

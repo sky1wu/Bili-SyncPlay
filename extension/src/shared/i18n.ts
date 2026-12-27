@@ -70,6 +70,7 @@ const MESSAGES: Record<"zh" | "en", MessageCatalog> = {
     errorInvalidInviteFormat: "邀请格式无效，请输入“房间码:加入码”。",
     invalidServerUrl: "服务端地址必须以 ws:// 或 wss:// 开头。",
     serverUrlAdjusted: "服务端地址已调整为 {resolved}，请核对。",
+    roomCreateInterrupted: "创建房间中断，请重试。",
     joinTimeout: "加入房间超时，请重试。",
     rejoinTimeout: "重新加入房间超时，将自动重试。",
     statusRejoining: "正在重新加入房间 {roomCode}",
@@ -92,6 +93,7 @@ const MESSAGES: Record<"zh" | "en", MessageCatalog> = {
     announcementInDays: "约 {count} 天后",
     connectionWebsocketFailed:
       "服务器 HTTP 可达，但 WebSocket 连接失败。服务端可能正在启动或重启；若持续出现，请检查反向代理的 WebSocket 转发与服务端 ALLOWED_ORIGINS。",
+    sessionReplaced: "其他连接已接管该房间身份，自动重连已停止。",
     adminRemovedFromRoom: "你已被管理员移出房间。",
     adminDisconnectedSession: "你的连接已被管理员断开。",
     adminClosedRoom: "当前房间已被管理员关闭。",
@@ -188,6 +190,7 @@ const MESSAGES: Record<"zh" | "en", MessageCatalog> = {
       'Invalid invite format. Enter "ROOMCODE:JOINTOKEN".',
     invalidServerUrl: "Server URL must start with ws:// or wss://.",
     serverUrlAdjusted: "Server URL was adjusted to {resolved}; please verify.",
+    roomCreateInterrupted: "Room creation was interrupted. Please try again.",
     joinTimeout: "Joining the room timed out. Please try again.",
     rejoinTimeout: "Rejoining timed out. Retrying automatically.",
     statusRejoining: "Rejoining room {roomCode}",
@@ -214,6 +217,8 @@ const MESSAGES: Record<"zh" | "en", MessageCatalog> = {
     announcementInDays: "in about {count} days",
     connectionWebsocketFailed:
       "The server responds over HTTP, but the WebSocket connection failed. It may be starting or restarting; if this persists, check the reverse proxy's WebSocket forwarding and the server's ALLOWED_ORIGINS.",
+    sessionReplaced:
+      "Another connection took over this room membership. Automatic reconnection stopped.",
     adminRemovedFromRoom: "You were removed from the room by an admin.",
     adminDisconnectedSession: "Your connection was terminated by an admin.",
     adminClosedRoom: "This room was closed by an admin.",

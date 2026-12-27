@@ -39,15 +39,16 @@ Each entry area follows the same shape: `index.ts` is assembly-only, runtime sta
 
 State lives in `state-store.ts`. Key controllers:
 
-| Controller                   | Responsibility                                         |
-| ---------------------------- | ------------------------------------------------------ |
-| `socket-controller.ts`       | WebSocket connection, reconnection, health checks      |
-| `room-session-controller.ts` | Room create / join / leave / state                     |
-| `room-refresh-controller.ts` | Coalesces state refreshes and retries per WebSocket    |
-| `share-controller.ts`        | Shared video and pending local shares                  |
-| `clock-controller.ts`        | NTP-style clock offset for playback sync               |
-| `tab-controller.ts`          | Bilibili tab tracking, shared vs. local page switching |
-| `message-controller.ts`      | Routes popup / content messages to handlers            |
+| Controller                                       | Responsibility                                           |
+| ------------------------------------------------ | -------------------------------------------------------- |
+| `socket-controller.ts`                           | WebSocket connection, reconnection, health checks        |
+| [`room-session.ts`](./reference/room-session.md) | Room transitions and access to membership and playback   |
+| `room-session-controller.ts`                     | Room requests, deadlines, snapshot delivery and teardown |
+| `room-refresh-controller.ts`                     | Coalesces state refreshes and retries per WebSocket      |
+| `share-controller.ts`                            | Shared video and pending local shares                    |
+| `clock-controller.ts`                            | NTP-style clock offset for playback sync                 |
+| `tab-controller.ts`                              | Bilibili tab tracking, shared vs. local page switching   |
+| `message-controller.ts`                          | Routes popup / content messages to handlers              |
 
 Supporting modules handle server-message dispatch (`server-message-controller.ts`), the popup connection (`popup-state-controller.ts`, `popup-bus.ts`), the server URL lifecycle (`server-url-controller.ts`), persistence (`storage-manager.ts`), and a `chrome.alarms`-based reconnect fallback that survives service-worker suspension (`reconnect-watchdog.ts`).
 

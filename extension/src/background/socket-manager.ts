@@ -1,13 +1,12 @@
 export function shouldReconnect(args: {
   connected: boolean;
   reconnectTimer: number | null;
-  roomCode: string | null;
-  pendingCreateRoom: boolean;
+  wantsConnection: boolean;
 }): boolean {
   if (args.connected || args.reconnectTimer !== null) {
     return false;
   }
-  return Boolean(args.roomCode) || args.pendingCreateRoom;
+  return args.wantsConnection;
 }
 
 // Reconnects retry indefinitely while a room session exists: a user sitting in
