@@ -86,6 +86,17 @@ handoff key. If the target build uses the legacy room indexes, also follow the
 rebuild procedure in the
 [multi-node deployment guide](../operations/multi-node.md).
 
+### Announcement checks
+
+With the Redis room store, verify access to `bsp:announcement` under your
+[configured namespace](../operations/deployment.md). Room nodes poll every
+15 seconds by default. Check each node's stdout for `announcement_polled` at
+info level. Successful polls are excluded from the event store. If
+`announcement_poll_failed` reports `NOPERM`, check the key and script commands
+for that node's Redis identity. In staging, publish and withdraw a short-lived
+test notice through the admin API and verify both changes on a connected
+client that supports announcements.
+
 ## Common Verification Commands
 
 ```bash

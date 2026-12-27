@@ -85,6 +85,10 @@ Room Node 与 Global Admin，再启动新版本。回滚时，关服前瞬时 `H
 若目标版本仍使用旧式房间索引，还要执行
 [多节点部署文档](../operations/multi-node.zh-CN.md)中的重建流程。
 
+### 公告检查
+
+用 Redis 存储房间时，按[部署指南](../operations/deployment.zh-CN.md)核对实际命名空间下的 `bsp:announcement` 权限。房间节点默认每 15 秒轮询一次。在各节点的标准输出中查找 info 级别的 `announcement_polled`，成功轮询不写入事件存储。若 `announcement_poll_failed` 报告 `NOPERM`，检查该节点的 Redis 身份是否有权访问公告键并执行脚本所需命令。在预发布环境中通过管理接口发布并撤回一条短时测试公告，用已连接且支持公告的扩展分别确认两次变化。
+
 ## 常用验证命令
 
 ```bash

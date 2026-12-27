@@ -210,6 +210,7 @@ Redis key families used by the multi-node control plane:
 
   A pre-shutdown `HLEN=0` is also **not** a safe rollback barrier: shutdown stops the reaper before the reconciler. Drain traffic and stop every current room node and global-admin, then check the hash. Only a zero observed after all processes have exited is stable. If claims remain, start one current room node isolated from traffic, wait for successful reaper sweeps until the hash reaches zero, stop it cleanly, and check again after exit; repeat or abort the rollback if the post-stop check is nonzero. Then run the legacy rebuild above and start the old build. Older builds ignore both handoff keys; retain them in backups because deleting them discards any outstanding cleanup claim.
 
+- `bsp:announcement` stores the current notice with a TTL. Check [read and write access](./deployment.md) for room nodes and the admin API before rollout.
 - `bsp:runtime:*`: shared sessions, room members, blocked member tokens, and node heartbeats
 - `bsp:admin:session:*`: shared admin bearer sessions
 - `bsp:events`: runtime event stream

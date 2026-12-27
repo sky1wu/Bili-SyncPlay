@@ -153,6 +153,13 @@ Global Admin 使用的身份还要能读写房间 body/索引，以及两把孤�
 `bsp:room-index-orphans*`。即便是单节点部署，漏掉交接键 ACL 也会使启动对账、房间列表或
 过期回收失败。
 
+用 Redis 存储房间时，升级前还要单独检查公告键。默认键名为 `bsp:announcement`，自定义命名空间时将 `bsp` 换成 `REDIS_NAMESPACE` 的值。`bsp:room:*` 不覆盖这个键。除了原有房间权限，还需核对以下权限。
+
+- 所有房间节点都会轮询公告，即使没有生效的公告也会读取。节点的 Redis 身份需要能执行读取脚本（`EVAL`、`GET`、`PTTL`）。
+- 提供公告管理接口的进程也需要读取权限。发布和撤回还要求相应的 Redis 身份能执行写入脚本（带 `PX` 的 `SET` 和 `DEL`）。提供这些操作的单节点服务同样适用。
+
+轮询信号和预发布验证方法见[公告检查](../runbook/multi-node-operations.zh-CN.md#公告检查)。
+
 预期启动日志：
 
 ```text
