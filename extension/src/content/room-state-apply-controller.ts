@@ -14,7 +14,11 @@ import {
   createProgrammaticPlaybackSignature,
   forcePauseVideo,
 } from "./player-binding";
-import { setRoomMembership, type ContentRuntimeState } from "./runtime-state";
+import {
+  isRestoringPlayback,
+  setRoomMembership,
+  type ContentRuntimeState,
+} from "./runtime-state";
 
 /**
  * Ceiling for the exponential hydration-retry backoff.
@@ -56,6 +60,7 @@ export interface RoomStateApplyController {
   hydrateRoomState(): Promise<void>;
   scheduleHydrationRetry(delayMs?: number): void;
   notifyVideoElementBound(): void;
+  clearDeferredRemotePaused(): void;
   resetHydrationRetry(): void;
   destroy(): void;
 }
@@ -100,6 +105,7 @@ export function createRoomStateApplyController(args: {
     video: HTMLVideoElement | null,
     reason: string,
   ) => void;
+  resetPlaybackDelivery: () => void;
   resetPlaybackSyncState: (reason: string) => void;
   activatePauseHold: (durationMs?: number) => void;
   clearRemoteFollowPlayingWindow: () => void;
@@ -444,6 +450,10 @@ export function createRoomStateApplyController(args: {
     const normalizedSharedUrl = args.normalizeUrl(state.sharedVideo?.url);
     const normalizedCurrentUrl = args.normalizeUrl(currentVideo?.url);
     const normalizedPlaybackUrl = args.normalizeUrl(state.playback?.url);
+    const { pendingLocalIntent } = args.runtimeState;
+    const intentState =
+      pendingLocalIntent?.playState ??
+      args.runtimeState.lastLocalIntentPlayState;
     const decision = decidePlaybackApplication({
       roomState: state,
       currentVideo,
@@ -454,8 +464,9 @@ export function createRoomStateApplyController(args: {
       explicitNonSharedPlaybackUrl:
         args.runtimeState.explicitNonSharedPlaybackUrl,
       now: monotonicNow(),
-      lastLocalIntentAt: args.runtimeState.lastLocalIntentAt,
-      lastLocalIntentPlayState: args.runtimeState.lastLocalIntentPlayState,
+      lastLocalIntentAt:
+        pendingLocalIntent?.at ?? args.runtimeState.lastLocalIntentAt,
+      lastLocalIntentPlayState: intentState,
       localIntentGuardMs: args.localIntentGuardMs,
       lastAppliedVersion: state.playback
         ? (args.lastAppliedVersionByActor.get(state.playback.actorId) ?? null)
@@ -527,36 +538,29 @@ export function createRoomStateApplyController(args: {
       }
     }
 
-    // A peer-marked user-initiated pause bypasses the flicker debounce: by
-    // convention the sender only sets the flag for explicit gestures (never
-    // for buffer-induced pauses or remote-state echoes), so we can apply
-    // immediately and avoid the visible 250ms lag that the debounce otherwise
-    // adds to legitimate user pauses.
-    //
-    // The short-circuit is gated on the deferred slot already being clear —
-    // the upstream version-comparison block above clears it when the incoming
-    // state genuinely supersedes the deferred snapshot. If a deferred is
-    // still present here, the incoming state did NOT supersede it (older
-    // serverTime/seq, not a matching flicker), so taking the short-circuit
-    // would invert the version ordering. Yield to the normal path instead.
-    const userInitiatedRemotePause =
-      !fromDebounce &&
-      state.playback &&
-      state.playback.playState === "paused" &&
-      state.playback.userInitiated === true &&
-      args.runtimeState.localMemberId !== null &&
-      state.playback.actorId !== args.runtimeState.localMemberId &&
-      args.runtimeState.deferredRemotePausedState === null;
+    // Only a playing stream can flicker. While paused or loading, keep the
+    // latest target available to loadedmetadata/canplay immediately, before
+    // those events sample the local playhead and publish it back to the room.
+    const video = args.getVideoElement();
+    const canInterruptPlayback =
+      video && !video.paused && canApplyPlaybackImmediately(video);
+    const filterTransientPause =
+      canInterruptPlayback &&
+      !isRestoringPlayback(args.runtimeState) &&
+      state.playback?.userInitiated !== true;
 
+    // An existing deferred pause survived the ordering check above, so an
+    // older frame must still go through the same comparison even if playback
+    // has stopped or the older pause was explicitly requested.
     if (
       !fromDebounce &&
-      !userInitiatedRemotePause &&
       remotePauseDebounceMs > 0 &&
-      state.playback &&
-      state.playback.playState === "paused" &&
+      state.playback?.playState === "paused" &&
       decision.kind === "apply" &&
       args.runtimeState.localMemberId !== null &&
-      state.playback.actorId !== args.runtimeState.localMemberId
+      state.playback.actorId !== args.runtimeState.localMemberId &&
+      (filterTransientPause ||
+        args.runtimeState.deferredRemotePausedState !== null)
     ) {
       // Mirror the upstream version-comparison block: if a deferred snapshot
       // is still present after that block ran, the incoming state was deemed
@@ -654,7 +658,7 @@ export function createRoomStateApplyController(args: {
     }
 
     if (decision.kind === "empty-room") {
-      args.cancelActiveSoftApply(args.getVideoElement(), "room-empty");
+      args.cancelActiveSoftApply(video, "room-empty");
       args.runtimeState.activeSharedUrl = null;
       args.runtimeState.activeSharedByMemberId = null;
       args.runtimeState.pendingAutoShareTargetUrl = null;
@@ -672,7 +676,7 @@ export function createRoomStateApplyController(args: {
     }
 
     if (decision.kind === "no-current-video") {
-      args.cancelActiveSoftApply(args.getVideoElement(), "no-current-video");
+      args.cancelActiveSoftApply(video, "no-current-video");
       // Keep the cached shared-video identity (URL *and* sharer) in sync with the
       // room even when the page bridge briefly returns no current video (this
       // branch otherwise returns without touching it). If the room switches from
@@ -720,9 +724,8 @@ export function createRoomStateApplyController(args: {
     );
 
     if (decision.kind === "ignore-non-shared") {
-      args.cancelActiveSoftApply(args.getVideoElement(), "non-shared-page");
+      args.cancelActiveSoftApply(video, "non-shared-page");
       if (decision.shouldPauseNonSharedVideo && state.playback) {
-        const video = args.getVideoElement();
         args.runtimeState.intendedPlayState = state.playback.playState;
         args.activatePauseHold(args.initialRoomStatePauseHoldMs);
         if (video && !video.paused) {
@@ -752,7 +755,6 @@ export function createRoomStateApplyController(args: {
       return;
     }
 
-    const video = args.getVideoElement();
     if (!video) {
       args.runtimeState.pendingPlaybackDrift = null;
       args.debugLog(
@@ -763,12 +765,13 @@ export function createRoomStateApplyController(args: {
     }
 
     if (decision.kind === "ignore-local-guard") {
+      if (pendingLocalIntent) pendingLocalIntent.missedRoomState = true;
       args.acceptInitialRoomStateHydrationIfPending();
       args.logIgnoredRemotePlayback({
         playback: state.playback,
         video,
         result: "local-intent-guard",
-        extra: `seq=${state.playback.seq} localIntent=${args.runtimeState.lastLocalIntentPlayState ?? "none"}`,
+        extra: `seq=${state.playback.seq} localIntent=${intentState ?? "none"}`,
       });
       return;
     }
@@ -776,6 +779,7 @@ export function createRoomStateApplyController(args: {
     const pendingLocalPlaybackOverrideDecision =
       args.getPendingLocalPlaybackOverrideDecision(state.playback);
     if (pendingLocalPlaybackOverrideDecision.shouldIgnore) {
+      if (pendingLocalIntent) pendingLocalIntent.missedRoomState = true;
       args.acceptInitialRoomStateHydrationIfPending();
       args.logIgnoredRemotePlayback({
         playback: state.playback,
@@ -844,6 +848,7 @@ export function createRoomStateApplyController(args: {
         targetShifted: softApplyCancelReason === "target-shifted",
       });
       if (args.runtimeState.pendingPlaybackDrift) {
+        args.acceptInitialRoomStateHydrationIfPending();
         args.rememberRemoteFollowPlayingWindow(state.playback);
         args.logIgnoredRemotePlayback({
           playback: state.playback,
@@ -862,6 +867,7 @@ export function createRoomStateApplyController(args: {
       decision.isSelfPlayback &&
       !args.shouldApplySelfPlayback(video, state.playback)
     ) {
+      args.acceptInitialRoomStateHydrationIfPending();
       if (
         args.shouldLogHeartbeat(
           args.ignoredSelfPlaybackLogState,
@@ -1009,15 +1015,26 @@ export function createRoomStateApplyController(args: {
   }
 
   async function runHydrationCycle(): Promise<void> {
+    const { playbackContextGeneration, playerSessionGeneration } =
+      args.runtimeState;
     const response = await args.requestRoomStateHydration();
-    if (destroyed || response === null) {
-      if (!destroyed) args.runtimeState.hydrationReady = true;
+    if (
+      destroyed ||
+      playbackContextGeneration !==
+        args.runtimeState.playbackContextGeneration ||
+      playerSessionGeneration !== args.runtimeState.playerSessionGeneration
+    )
+      return;
+    if (response === null) {
+      if (!args.runtimeState.activeRoomCode)
+        args.runtimeState.hydrationReady = true;
       return;
     }
     setRoomMembership(
       args.runtimeState,
       response?.roomCode ?? args.runtimeState.activeRoomCode,
       response?.memberId ?? null,
+      args.resetPlaybackDelivery,
     );
 
     if (response?.ok && response.roomState) {
@@ -1068,7 +1085,8 @@ export function createRoomStateApplyController(args: {
         });
       }
       await applyRoomState(response.roomState as RoomState);
-      args.runtimeState.hydrationReady = true;
+      if (!args.runtimeState.deferredRemotePausedState)
+        args.runtimeState.hydrationReady = true;
       return;
     }
 
@@ -1078,7 +1096,7 @@ export function createRoomStateApplyController(args: {
 
     if (!response?.memberId) {
       args.debugLog("Hydrate skipped without member id");
-      args.runtimeState.hydrationReady = true;
+      if (!response.roomCode) args.runtimeState.hydrationReady = true;
       return;
     }
 
@@ -1171,6 +1189,7 @@ export function createRoomStateApplyController(args: {
     hydrateRoomState,
     scheduleHydrationRetry,
     notifyVideoElementBound,
+    clearDeferredRemotePaused,
     resetHydrationRetry,
     destroy,
   };

@@ -616,6 +616,7 @@ export function createMessageController(args: {
       case "content:playback-update":
         if (
           session().connected &&
+          isSocketWritable(args.connectionState.socket) &&
           !args.roomSessionState.awaitingFreshRoomState &&
           args.roomSessionState.memberToken &&
           args.tabController.isActiveSharedTab(
@@ -635,8 +636,10 @@ export function createMessageController(args: {
               },
             },
           });
+          sendResponse({ ok: true });
+        } else {
+          sendResponse({ ok: false });
         }
-        sendResponse({ ok: true });
         return;
       case "content:get-room-state": {
         const { roomCode, memberId, roomState } = session();

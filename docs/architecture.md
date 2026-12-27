@@ -57,6 +57,8 @@ State lives in `content-store.ts`. The main concerns are playback binding and br
 
 During a drag, `gesture-tracker.ts` records pointer movement and observes whether a trusted event changed the playhead. `seek-broadcast-controller.ts` coalesces intermediate updates until release. Only a confirmed user seek can retain `explicit-seek` on a delayed send. If intent is uncertain, the controller samples ordinary playback instead. A newer control, a video change or leaving the room invalidates pending work.
 
+The reply to `content:playback-update` tells the page whether the worker forwarded its action. Only a room echo confirms it. A failed dispatch releases its own pending seek or rate change. Losing membership also retires pending work and the old playback versions, so a paused room can restore the same snapshot after reconnecting.
+
 ### Popup (`extension/src/popup/`)
 
 Local UI state lives in `popup-store.ts`; template, refs/render, actions, and the background port connection are separate modules (`popup-template.ts`, `popup-render.ts`, `popup-actions.ts`, `popup-port.ts`).

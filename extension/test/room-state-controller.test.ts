@@ -25,6 +25,7 @@ function createController(shownToasts: string[]) {
     getSharedVideo: () => null,
     normalizeUrl: (url) => url ?? null,
     debugLog: () => {},
+    resetPlaybackDelivery: () => {},
     resetPlaybackSyncState: () => {},
     scheduleHydrationRetry: (delayMs) => {
       hydrationRetries.push(delayMs);

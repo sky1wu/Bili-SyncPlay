@@ -1773,6 +1773,47 @@ test("refresh and tab switches reserve distinct playback sequences and preserve 
   assert.deepEqual(reserved, [101, 102, 103, 104]);
 });
 
+test("playback acknowledgements reflect the actual writable member and selected tab", async () => {
+  const message = {
+    type: "content:playback-update",
+    payload: {
+      url: "https://www.bilibili.com/video/BV1xx411c7mD",
+      currentTime: 5,
+      playState: "paused",
+      playbackRate: 1,
+      updatedAt: 1,
+      serverTime: 0,
+      actorId: "member-1",
+      seq: 2,
+    },
+  } as const;
+  const active = createControllerHarness();
+  const closing = createControllerHarness();
+  closing.connectionState.socket = {
+    readyState: WebSocket.CLOSING,
+  } as WebSocket;
+  const bootstrap = createControllerHarness();
+  bootstrap.roomSessionState.awaitingFreshRoomState = true;
+  const offline = createControllerHarness({
+    connectionState: { connected: false, lastError: null },
+  });
+  const missing = createControllerHarness();
+  missing.roomSessionState.memberToken = null;
+  const inactive = createControllerHarness({ isActiveSharedTab: false });
+  for (const h of [active, offline, closing, bootstrap, missing, inactive]) {
+    let response: unknown;
+    await h.controller.handleRuntimeMessage(
+      message,
+      createSender({ id: 123 }),
+      (value) => {
+        response = value;
+      },
+    );
+    assert.deepEqual(response, { ok: h === active });
+    assert.equal(h.calls.sendToServer.length, h === active ? 1 : 0);
+  }
+});
+
 test("message controller forwards content playback updates only for the active shared tab", async () => {
   const activeHarness = createControllerHarness();
   await activeHarness.controller.handleRuntimeMessage(

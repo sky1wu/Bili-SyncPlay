@@ -15,6 +15,7 @@ interface PendingSeek {
   mode: SeekDelivery | "sample";
   timer: number | null;
   isCurrent: () => boolean;
+  releaseDraft?: () => void;
 }
 
 // One pending position per player. A press determines when to flush, never
@@ -35,28 +36,34 @@ export function createSeekBroadcastController(args: {
   const { state } = args;
   let pending: PendingSeek | null = null;
 
-  function cancel() {
-    if (pending?.timer != null) window.clearTimeout(pending.timer);
+  function cancel(only?: PlaybackDraft) {
+    if (!pending || (only && pending.payload !== only)) return;
+    if (pending.timer !== null) window.clearTimeout(pending.timer);
+    pending.releaseDraft?.();
     pending = null;
   }
 
   async function deliver(entry: PendingSeek) {
     if (entry !== pending) return;
     const current = entry.isCurrent()
-      ? await args.getCurrentPlaybackVideo()
+      ? await args.getCurrentPlaybackVideo().catch(() => null)
       : null;
     // Keep the entry cancellable by an echo while reserving its next send.
     const seq = current && entry === pending ? await args.nextSeq() : null;
     if (entry !== pending) return;
     pending = null;
-    if (
-      seq !== null &&
-      current &&
-      entry.isCurrent() &&
-      args.normalizeUrl(current.url) === args.normalizeUrl(entry.payload.url)
-    ) {
-      // Re-run the ordinary guards using the live playhead and the same action.
-      await args.send(entry.video, current, entry.mode, seq);
+    try {
+      if (
+        seq !== null &&
+        current &&
+        entry.isCurrent() &&
+        args.normalizeUrl(current.url) === args.normalizeUrl(entry.payload.url)
+      ) {
+        // Re-run the ordinary guards using the live playhead and the same action.
+        await args.send(entry.video, current, entry.mode, seq);
+      }
+    } finally {
+      entry.releaseDraft?.();
     }
   }
 
@@ -98,6 +105,7 @@ export function createSeekBroadcastController(args: {
     video: HTMLVideoElement,
     payload: PlaybackDraft,
     source: LocalPlaybackEventSource,
+    releaseDraft: () => void,
     delivery?: SeekDelivery,
   ) {
     const previous = pending;
@@ -142,6 +150,9 @@ export function createSeekBroadcastController(args: {
       video,
       payload,
       mode,
+      // A trailing observation has no send of its own. Either we abandon it
+      // or a fresh sample takes its place. A leading send owns its own reply.
+      releaseDraft: mode === "retry" ? undefined : releaseDraft,
       timer: null,
       isCurrent: () =>
         state.playbackContextGeneration === playbackContextGeneration &&

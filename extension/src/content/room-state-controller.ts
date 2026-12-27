@@ -31,6 +31,7 @@ export function createRoomStateController(args: {
   getSharedVideo: () => SharedVideo | null;
   normalizeUrl: (url: string | undefined | null) => string | null;
   debugLog: (message: string) => void;
+  resetPlaybackDelivery: () => void;
   resetPlaybackSyncState: (reason: string) => void;
   scheduleHydrationRetry: (delayMs?: number) => void;
   resetHydrationRetry: () => void;
@@ -117,7 +118,12 @@ export function createRoomStateController(args: {
   }): void {
     const previousRoomCode = args.runtimeState.activeRoomCode;
     if (!payload.connected) args.runtimeState.pendingPlaybackDrift = null;
-    setRoomMembership(args.runtimeState, payload.roomCode, payload.memberId);
+    setRoomMembership(
+      args.runtimeState,
+      payload.roomCode,
+      payload.connected ? payload.memberId : null,
+      args.resetPlaybackDelivery,
+    );
     args.runtimeState.rttMs = payload.rttMs;
     const roomChanged = Boolean(
       previousRoomCode &&
