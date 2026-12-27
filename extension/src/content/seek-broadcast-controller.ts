@@ -1,4 +1,5 @@
 import type { PlaybackState, SharedVideo } from "@bili-syncplay/protocol";
+import { capturePlaybackTarget } from "./playback-session";
 import type { PlaybackDraft } from "./playback-broadcast";
 import type {
   ContentRuntimeState,
@@ -49,7 +50,10 @@ export function createSeekBroadcastController(args: {
       ? await args.getCurrentPlaybackVideo().catch(() => null)
       : null;
     // Keep the entry cancellable by an echo while reserving its next send.
-    const seq = current && entry === pending ? await args.nextSeq() : null;
+    const seq =
+      current && entry === pending && entry.isCurrent()
+        ? await args.nextSeq()
+        : null;
     if (entry !== pending) return;
     pending = null;
     try {
@@ -139,13 +143,12 @@ export function createSeekBroadcastController(args: {
       samePlayer && (held || previous.payload.playState === playState);
     const mode = !explicit ? "sample" : trailing ? "flush" : "retry";
     const { lastForcedPauseAt, programmaticApplyAt } = state;
-    const {
-      playbackContextGeneration,
-      playerSessionGeneration,
-      activeRoomCode,
-      activeSharedUrl,
-      lastExplicitUserAction,
-    } = state;
+    const isCurrentPlayer = capturePlaybackTarget(
+      state,
+      video,
+      args.getVideoElement,
+    );
+    const { lastExplicitUserAction } = state;
     pending = {
       video,
       payload,
@@ -155,11 +158,7 @@ export function createSeekBroadcastController(args: {
       releaseDraft: mode === "retry" ? undefined : releaseDraft,
       timer: null,
       isCurrent: () =>
-        state.playbackContextGeneration === playbackContextGeneration &&
-        state.playerSessionGeneration === playerSessionGeneration &&
-        state.activeRoomCode === activeRoomCode &&
-        state.activeSharedUrl === activeSharedUrl &&
-        state.localMemberId === payload.actorId &&
+        isCurrentPlayer() &&
         state.lastExplicitUserAction === lastExplicitUserAction &&
         state.lastForcedPauseAt === lastForcedPauseAt &&
         state.programmaticApplyAt === programmaticApplyAt &&
@@ -167,7 +166,6 @@ export function createSeekBroadcastController(args: {
           (lastExplicitUserAction?.kind === "seek" &&
             lastExplicitUserAction.at > lastForcedPauseAt &&
             lastExplicitUserAction.at >= programmaticApplyAt)) &&
-        args.getVideoElement() === video &&
         (playState === "paused"
           ? video.paused && video.currentTime === payload.currentTime
           : !video.paused) &&

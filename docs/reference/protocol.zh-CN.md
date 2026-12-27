@@ -51,6 +51,8 @@
 | `actorId`       | `string`                                    | 产生该状态的成员                                                                                   |
 | `seq`           | `number`                                    | 用于排序的单调递增序号                                                                             |
 
+扩展与服务端共用 `isPlaybackControl` 识别明确拖动、明确调速和未标记 `naturalEnd` 的用户主动暂停。只有明确拖动和调速能跳过房间的跟随判定。扩展在本地合并周期进度，服务端根据上一帧、倍速和经过时间独立判定普通进度。分类不增加协议字段。
+
 ### `RoomState` 与 `RoomMember`
 
 - `RoomMember`：`{ id: string; name: string }`

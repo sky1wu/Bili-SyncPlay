@@ -19,13 +19,13 @@ export interface PendingLocalOverrideController {
   rememberPendingLocalPlaybackOverride(
     payload: PlaybackDraft,
     now: number,
+    isCurrent: () => boolean,
   ): PendingLocalPlaybackOverride | null;
   clearPendingLocalPlaybackOverride(reason?: string): void;
 }
 
 export function createPendingLocalOverrideController(args: {
   runtimeState: ContentRuntimeState;
-  userGestureGraceMs: number;
   normalizeUrl: (url: string | undefined | null) => string | null;
   /**
    * Monotonic time source. Every timestamp this controller stores and every
@@ -115,6 +115,11 @@ export function createPendingLocalOverrideController(args: {
       return { shouldIgnore: false };
     }
 
+    if (!pending.isCurrent()) {
+      clearPendingLocalPlaybackOverride("player changed");
+      return { shouldIgnore: false };
+    }
+
     if (monotonicNow() >= pending.expiresAt) {
       clearPendingLocalPlaybackOverride("expired");
       return { shouldIgnore: false };
@@ -149,9 +154,11 @@ export function createPendingLocalOverrideController(args: {
   function rememberPendingLocalPlaybackOverride(
     payload: PlaybackDraft,
     now: number,
+    isCurrent: () => boolean,
   ): PendingLocalPlaybackOverride | null {
     if (payload.syncIntent === "explicit-seek") {
       args.runtimeState.pendingLocalPlaybackOverride = {
+        isCurrent,
         kind: "seek",
         url: args.normalizeUrl(payload.url) ?? payload.url,
         targetTime: payload.currentTime,
@@ -164,12 +171,11 @@ export function createPendingLocalOverrideController(args: {
       return args.runtimeState.pendingLocalPlaybackOverride;
     }
 
-    if (
-      args.runtimeState.lastExplicitUserAction?.kind === "ratechange" &&
-      now - args.runtimeState.lastExplicitUserAction.at <
-        args.userGestureGraceMs
-    ) {
+    // The decision already tied this intent to a ratechange event. A
+    // nearby stall or an unrelated player must not inherit the gesture.
+    if (payload.syncIntent === "explicit-ratechange") {
       args.runtimeState.pendingLocalPlaybackOverride = {
+        isCurrent,
         kind: "ratechange",
         url: args.normalizeUrl(payload.url) ?? payload.url,
         playbackRate: payload.playbackRate,

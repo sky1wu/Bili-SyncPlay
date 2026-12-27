@@ -60,6 +60,18 @@ During a drag, `gesture-tracker.ts` records pointer movement and observes whethe
 
 The reply to `content:playback-update` tells the page whether the worker forwarded its action. Only a room echo confirms it. A failed dispatch releases its own pending seek or rate change. Losing membership also retires pending work and the old playback versions, so a paused room can restore the same snapshot after reconnecting.
 
+#### Local playback decisions
+
+`sync-controller.ts` checks the playback phase and resolves the page identity. `playback-decision.ts` evaluates the current player once and returns a reason to ignore the event, enforce a remote pause, or publish a sample. Only `playback-publisher.ts` turns an accepted sample into a numbered message.
+
+| Sample                                   | Delivery                                                                                                                                                                                                                                                                         |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Explicit seek, rate change or user pause | Supersedes pending progress. A confirmed seek gesture can coalesce drag targets and retry once while waiting for a room echo.                                                                                                                                                    |
+| Periodic `timeupdate` while playing      | Keep the latest sample per player while reserving one sequence. Recheck the play state and rate, then sample the position when the number arrives. Drop the sample on a new gesture, a remote apply, a change of player or a change of room. Never retry or extend local intent. |
+| Other media events                       | Preserve transitions such as a stall, a resume or the end of a video. These events do not wait for a progress interval.                                                                                                                                                          |
+
+The listener checks the sampling interval before reading page metadata. The server separately evaluates each update against the room's current timeline. A client-side sample category is never sent over the wire.
+
 #### Playback phases
 
 `playback-session.ts` owns transitions for membership notifications, page reads, navigation and snapshot outcomes. Each pass through `room-state-apply-controller.ts` commits one outcome synchronously. If the player or room changes during a read, its continuation cannot reopen playback delivery.
