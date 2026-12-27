@@ -13,6 +13,16 @@ from release import DeliveryError, request, require
 
 from packages import CHROME_ID, FIREFOX_ID
 
+EDGE_ERRORS = {
+    "client id is invalid": "client ID rejected",
+    "invalidclientid": "client ID rejected",
+    "invalidapikey": "API key rejected",
+    "api key is invalid": "API key rejected",
+    "invalidproductid": "product ID rejected",
+    "productnotfound": "product unavailable",
+    "accessdenied": "access denied",
+}
+
 
 def poll(read, tries=60, interval=5):
     for attempt in range(tries):
@@ -41,6 +51,13 @@ def chrome(auth, version, archive, source=None):
         headers={"Content-Type": "application/x-www-form-urlencoded"},
         data=form.encode(),
         label="Chrome OAuth",
+        error_hints={
+            "invalid_grant": "refresh grant rejected",
+            "invalid_client": "OAuth client rejected",
+            "unauthorized_client": "OAuth client not authorized",
+            "invalid_scope": "OAuth scope rejected",
+            "invalid_request": "invalid OAuth request",
+        },
     )[0]["access_token"]
     headers = {"Authorization": "Bearer " + token}
     api = "https://chromewebstore.googleapis.com"
@@ -117,6 +134,7 @@ def edge(auth, version, archive, source=None):
             codes=(202,),
             label=label,
             headers_only=True,
+            error_hints=EDGE_ERRORS,
         )
         operation_id = urlsplit(response.get("Location", "")).path.rstrip("/").split("/")[-1]
         require(re.fullmatch(r"[a-zA-Z0-9_-]+", operation_id), "missing Edge operation ID")
@@ -128,6 +146,7 @@ def edge(auth, version, archive, source=None):
                 root + path + "/operations/" + operation_id,
                 headers=headers,
                 label=label + " status",
+                error_hints=EDGE_ERRORS,
             )[0]
             require(result.get("id") == operation_id, "unexpected Edge operation")
             if result.get("status") == "InProgress":

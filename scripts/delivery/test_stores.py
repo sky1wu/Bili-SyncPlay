@@ -4,6 +4,7 @@ import io
 import json
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 from zipfile import ZipFile
 
 import providers
@@ -347,3 +348,40 @@ class ProviderTests(unittest.TestCase):
         with patch("providers.time.sleep") as sleep, self.assertRaises(DeliveryError):
             providers.poll(lambda: None, tries=3)
         self.assertEqual(sleep.call_count, 2)
+
+
+class CredentialErrorTests(unittest.TestCase):
+    def failure(self, publish, status, reason, body):
+        # Responses are untrusted and can echo credentials, including in the
+        # reason phrase. Exercise the same HTTPError path as urllib.
+        response = HTTPError("https://example.invalid/", status, reason, {}, io.BytesIO(body))
+        with patch("release.build_opener") as opener, self.assertRaises(DeliveryError) as error:
+            opener.return_value.open.side_effect = response
+            publish()
+        self.assertEqual(opener.return_value.open.call_count, 1)
+        return str(error.exception)
+
+    def test_chrome_oauth_distinguishes_grant_and_client_without_echoing_error_details(self):
+        for code, expected in (
+            ("invalid_grant", "refresh grant rejected"),
+            ("invalid_client", "OAuth client rejected"),
+        ):
+            body = json.dumps({"error": code, "error_description": "private value"}).encode()
+            message = self.failure(
+                lambda: providers.chrome(CHROME, "1.4.0", b"zip"), 400, "Bad Request", body
+            )
+            self.assertEqual(message, "Chrome OAuth HTTP 400 (" + expected + ")")
+
+    def test_edge_handles_empty_body_and_prints_only_a_known_category(self):
+        for reason, body, expected in (
+            ("Client ID is Invalid", b"", " (client ID rejected)"),
+            (
+                "Forbidden",
+                b'{"error":{"code":"InvalidApiKey","message":"private"}}',
+                " (API key rejected)",
+            ),
+            ("private", b'{"error":"private"}', ""),
+            ("Forbidden", b"private", ""),
+        ):
+            message = self.failure(lambda: providers.edge(EDGE, "1.4.0", b"zip"), 403, reason, body)
+            self.assertEqual(message, "Edge upload HTTP 403" + expected)

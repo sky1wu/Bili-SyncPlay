@@ -33,6 +33,24 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def failure_hint(response, hints):
+    """Return only compile-time labels. Reason phrases may also echo user input."""
+    if not hints or response.status not in (400, 401, 403, 404):
+        return ""
+    hint = hints.get(str(response.reason).strip().casefold())
+    if not hint:
+        try:
+            body = json.loads(response.read(8192))
+            error = body.get("error", body)
+            key = error.get("code") if isinstance(error, dict) else error
+            if isinstance(key, str):
+                hint = hints.get(key.strip().casefold())
+        except Exception:
+            # A non-JSON, oversized or unreadable body still has an HTTP status.
+            pass
+    return f" ({hint})" if hint else ""
+
+
 def request(
     method,
     url,
@@ -43,6 +61,7 @@ def request(
     label="API",
     timeout=30,
     headers_only=False,
+    error_hints=None,
 ):
     """Never forward credentials on redirects or retry a possibly accepted write."""
     headers = {"User-Agent": "Bili-SyncPlay-release", **(headers or {})}
@@ -56,7 +75,9 @@ def request(
         except HTTPError as exc:
             response = exc
         with response:
-            require(response.status in codes, f"{label} HTTP {response.status}")
+            if response.status not in codes:
+                hint = failure_hint(response, error_hints)
+                raise DeliveryError(f"{label} HTTP {response.status}{hint}")
             if headers_only or response.status == 404:
                 return None, response.headers
             body = response.read(2_000_001)

@@ -18,6 +18,12 @@
 
 以上流程更新已有条目。自动发布时未配置的商店单独跳过，配置不完整会报错。三家互不等待。每个商店每次只运行一个任务，提交期间请勿同时手动更改商店草稿。
 
+### 排查授权失败
+
+- Chrome 在换取令牌时出现 `refresh grant rejected`，检查刷新令牌是否过期、被撤销或由其他 OAuth 客户端签发。用同一客户端重新授权并更新 `refreshToken`。`OAuth client rejected` 时核对 `clientId` 和 `clientSecret` 的配对。
+- Edge 在上传时出现 `client ID rejected` 或 `API key rejected`，核对 Partner Center 的 API 客户端 ID 和同一账户生成的有效密钥。`apiKey` 只填密钥值，工作流会添加 `ApiKey` 前缀。产品相关错误请核对该账户中的产品 GUID。
+- 工作流仅显示预定义的错误类别。单独一个 HTTP 状态码无法确定失效的字段。请在商店后台核实请求状态后，按下文步骤仅重试受影响的商店。
+
 ### 触发、演练和补交
 
 - [Submit browser stores](../../.github/workflows/stores.yml) 监听由标签推送触发的 `Release Extension` 成功事件。通过 [workflow_run](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run) 启动，避免依赖机器人创建 Release 时再次触发发布事件。
