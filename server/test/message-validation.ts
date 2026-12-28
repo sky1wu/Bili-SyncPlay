@@ -472,6 +472,66 @@ test("rate limits repeated missing origin handshakes by default", async () => {
   }
 });
 
+test("a replacement waiting for the old socket to close is not a member heartbeat timeout", async () => {
+  const server = await startTestServer({
+    security: { wsHeartbeatIntervalMs: 100 },
+    dependencies: { logEvent: () => {} },
+  });
+  const old = new WebSocket(server.url, { origin: ALLOWED_ORIGIN });
+  const current = new WebSocket(server.url, { origin: ALLOWED_ORIGIN });
+  try {
+    await Promise.all([once(old, "open"), once(current, "open")]);
+    const create = _waitForMessageType(old, "room:created");
+    old.send(
+      JSON.stringify({
+        type: "room:create",
+        payload: { protocolVersion: PROTOCOL_VERSION },
+      }),
+    );
+    const { roomCode, joinToken, memberToken, memberId } = (await create)
+      .payload;
+    // Hold the close response. The server has already handed this seat to
+    // the new socket when it notifies us that the join succeeded.
+    old.pause();
+    const join = _waitForMessageType(current, "room:joined");
+    current.send(
+      JSON.stringify({
+        type: "room:join",
+        payload: {
+          roomCode,
+          joinToken,
+          memberToken,
+          protocolVersion: PROTOCOL_VERSION,
+        },
+      }),
+    );
+    assert.equal((await join).payload.memberId, memberId);
+    // Count actual sweeps on the replacement, independent of timer jitter.
+    const signal = AbortSignal.timeout(10000);
+    for (let n = 0; n < 3; n++) await once(current, "ping", { signal });
+    const response = await fetch(
+      server.url.replace("ws:", "http:") + "/metrics",
+    );
+    assert.equal(response.status, 200);
+    const body = await response.text();
+    assert.equal(current.readyState, WebSocket.OPEN);
+    assert.match(body, /^bili_syncplay_ws_heartbeat_timeout_members_15m 0$/m);
+    assert.match(
+      body,
+      /^bili_syncplay_ws_heartbeat_timeout_connection_age_seconds_count 0$/m,
+    );
+    assert.doesNotMatch(
+      body,
+      /bili_syncplay_events_total\{event="ws_heartbeat_timeout_terminated"\} [1-9]/,
+    );
+  } finally {
+    old.resume();
+    await closeClient(old);
+    await closeClient(current);
+    await server.close();
+  }
+});
+
 test("a silent room member's heartbeat timeout reaches /metrics", async () => {
   const server = await startTestServer({
     security: { wsHeartbeatIntervalMs: 100 },
