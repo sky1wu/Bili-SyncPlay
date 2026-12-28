@@ -443,9 +443,9 @@ class CredentialErrorTests(unittest.TestCase):
         self.assertEqual(stores.plan({}, True, TAG, "chrome", "check"), (TAG, "check", ["chrome"]))
         credentials = {**CHROME, "clientId": "test.apps.googleusercontent.com"}
         edge = {**EDGE, "productId": "00000000-0000-0000-0000-000000000001"}
-        answers = [({"access_token": "mock"}, {}), ({"itemId": CHROME_ID}, {})]
         with (
-            patch("providers.request", side_effect=answers) as calls,
+            patch("stores.curl_exchange", return_value="mock") as exchange,
+            patch("providers.request", return_value=({"itemId": CHROME_ID}, {})) as calls,
             patch("stores.github") as gh,
             patch("stores.package") as pack,
         ):
@@ -453,8 +453,11 @@ class CredentialErrorTests(unittest.TestCase):
                 "verified", stores.submit("chrome", "check", RELEASE, "", json.dumps(credentials))
             )
             self.assertIn("format", stores.submit("edge", "check", RELEASE, "", json.dumps(edge)))
-            self.assertEqual([c.args[0] for c in calls.call_args_list], ["POST", "GET"])
-            self.assertTrue(calls.call_args_list[1].args[1].endswith(":fetchStatus"))
+            exchange.assert_called_once()
+            self.assertEqual(exchange.call_args.args[0], "https://oauth2.googleapis.com/token")
+            calls.assert_called_once()
+            self.assertEqual(calls.call_args.args[0], "GET")
+            self.assertTrue(calls.call_args.args[1].endswith(":fetchStatus"))
             gh.assert_not_called()
             pack.assert_not_called()
         for store, auth in [
