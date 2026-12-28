@@ -4,7 +4,7 @@ import { checkTraffic } from "../src/oracles.js";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
-import { classify, weekly, windowDays } from "../src/browser-week.js";
+import { classify, collect, weekly, windowDays } from "../src/browser-week.js";
 import { evaluate, type Batch } from "../src/browser-control.js";
 import { batch } from "../src/windows-batch.js";
 import { Blocked, RegressionError } from "../src/live-policy.js";
@@ -161,6 +161,79 @@ const job = {
   steps: [{ name: "Smoke then full matrix", conclusion: "success" }],
 };
 const artifact = { name: "browser-e2e-1", size_in_bytes: 120 };
+test("weekly collection distinguishes approvals from missing jobs on the first attempt", () => {
+  function sample(
+    conclusion: string,
+    {
+      first,
+      jobs = [],
+      event = "pull_request",
+      review,
+    }: {
+      first?: string;
+      jobs?: (typeof job)[];
+      event?: string;
+      review?: string;
+    } = {},
+  ) {
+    const run = { id: 1, event, run_attempt: first ? 2 : 1, conclusion };
+    const responses = new Map<string, unknown>([
+      [
+        "workflows/browser-e2e.yml/runs?per_page=100&created=" +
+          windowDays(now),
+        { total_count: 1, workflow_runs: [run] },
+      ],
+      [
+        "runs/1/attempts/1/jobs?per_page=100",
+        { total_count: jobs.length, jobs },
+      ],
+      ["runs/1/artifacts?per_page=100", { total_count: 0, artifacts: [] }],
+    ]);
+    if (first)
+      responses.set("runs/1/attempts/1", {
+        id: 1,
+        run_attempt: 1,
+        status: "completed",
+        conclusion: first,
+      });
+    return collect(now, (path) => JSON.stringify([responses.get(path)]), {
+      1: review,
+    });
+  }
+  assert.equal(sample("action_required").approval, 1);
+  const approved = sample("success", { first: "action_required" });
+  assert.equal(approved.approval, 1);
+  assert.equal(approved.runnerUnavailable, 0);
+  assert.equal(approved.tasks.length, 0);
+  assert.equal(sample("cancelled").cancelled, 1);
+  assert.equal(sample("success", { first: "cancelled" }).cancelled, 1);
+  assert.equal(sample("failure").runnerUnavailable, 1);
+  assert.equal(
+    sample("action_required", { first: "failure" }).runnerUnavailable,
+    1,
+  );
+
+  const review = "approval-expired";
+  assert.equal(sample("failure", { review }).approval, 1);
+  assert.equal(
+    sample("failure", { event: "push", review }).runnerUnavailable,
+    1,
+  );
+  assert.equal(sample("success", { review }).runnerUnavailable, 1);
+  for (const first of ["failure", "cancelled"]) {
+    const jobs = [
+      {
+        ...job,
+        conclusion: first,
+        steps: [{ ...job.steps[0], conclusion: first }],
+      },
+    ];
+    const rerun = sample("success", { first, jobs, review });
+    assert.equal(rerun.unclassified, 1);
+    assert.equal(rerun.tasks.length, 1);
+  }
+});
+
 test("weekly report counts first attempts once, preserves missing and unresolved evidence", () => {
   assert.equal(windowDays(now), "2026-12-18..2026-12-24");
   const first = classify(1, [job], [artifact]);

@@ -176,8 +176,8 @@ function request(path: string): string {
     }
   }
 }
-function api<T>(path: string, field: string): T[] {
-  const pages = JSON.parse(request(path));
+function api<T>(read: typeof request, path: string, field: string): T[] {
+  const pages = JSON.parse(read(path));
   assert.ok(Array.isArray(pages) && pages.length > 0);
   const list = pages.flatMap((p) => {
     assert.ok(Array.isArray(p[field]));
@@ -193,30 +193,54 @@ export function windowDays(now: number) {
   const date = (t: number) => new Date(t).toISOString().slice(0, 10);
   return date(end - 7 * day) + ".." + date(end - day);
 }
-export function collect(now: number) {
-  const window = windowDays(now);
-  const triage: Record<string, unknown> = JSON.parse(
+export function collect(
+  now: number,
+  read = request,
+  triage: Record<string, unknown> = JSON.parse(
     readFileSync(new URL("./browser-triage.json", import.meta.url), "utf8"),
-  );
+  ),
+) {
+  const window = windowDays(now);
   const runs = api<{
     id: number;
     event: string;
     conclusion: string;
     run_attempt: number;
   }>(
+    read,
     "workflows/browser-e2e.yml/runs?per_page=100&created=" + window,
     "workflow_runs",
   ).filter((r) => r.event === "pull_request" || r.event === "push");
-  const rows = runs.map(({ id, conclusion, run_attempt }): Row => {
-    if (run_attempt === 1 && conclusion === "action_required")
-      return { id, status: "approval" };
+  const rows = runs.map(({ id, event, conclusion, run_attempt }): Row => {
     assert.ok(Number.isSafeInteger(id) && id > 0);
     const base = "runs/" + id;
+    const first = base + "/attempts/1";
+    const jobs = api<Job>(read, first + "/jobs?per_page=100", "jobs");
+    const expired = triage[id] === "approval-expired";
+    if (!jobs.length) {
+      // The workflow list describes the latest attempt, including after approval.
+      if (run_attempt !== 1) {
+        const pages = JSON.parse(read(first));
+        assert.ok(Array.isArray(pages) && pages.length === 1);
+        const attempt = pages[0];
+        assert.equal(attempt.id, id);
+        assert.equal(attempt.run_attempt, 1);
+        assert.equal(attempt.status, "completed");
+        conclusion = attempt.conclusion;
+      }
+      if (
+        conclusion === "action_required" ||
+        (expired && event === "pull_request" && conclusion === "failure")
+      )
+        return { id, status: "approval" };
+      if (conclusion === "cancelled") return { id, status: "cancelled" };
+      return { id, status: "runner" };
+    }
     return classify(
       id,
-      api<Job>(base + "/attempts/1/jobs?per_page=100", "jobs"),
-      api<Artifact>(base + "/artifacts?per_page=100", "artifacts"),
-      triage[id],
+      jobs,
+      api<Artifact>(read, base + "/artifacts?per_page=100", "artifacts"),
+      expired ? undefined : triage[id],
     );
   });
   return { window, ...weekly(rows) };
