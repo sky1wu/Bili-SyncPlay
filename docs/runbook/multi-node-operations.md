@@ -429,18 +429,20 @@ this series at all, so its absence there is expected rather than a stall.
 
 ### Why are clients being dropped by heartbeat timeouts?
 
-The room node pings every socket each `WS_HEARTBEAT_INTERVAL_MS` (30 s by
-default) and terminates it after two rounds without a pong (`ws-heartbeat.ts`),
-so a `ws_heartbeat_timeout_terminated` means that connection was **completely
-silent for 60–90 s**. Ordinary packet loss does not do that — TCP retransmits
-and the pong arrives late — so a spike means a set of connections lost their
-path, or something between client and node stopped relaying them. The process
-itself usually looks healthy; the question is which layer, and the answer is in
-the shape of who was dropped.
+The room node checks open WebSockets every `WS_HEARTBEAT_INTERVAL_MS`
+(30 seconds by default). After two unanswered pings, the next sweep terminates
+an open socket and reports `ws_heartbeat_timeout_terminated`. The event
+describes missing pongs on one connection. Check whether a replacement already
+joined before treating it as an offline member.
 
-Alert timing overstates the event: `HeartbeatTimeoutSpike` sums the last 15
-minutes, so it stays firing about 15 minutes after the kills stop. Read the
-per-minute distribution below, not the alert duration.
+Once a socket starts closing, the WebSocket close timer bounds the handshake.
+Heartbeat sweeps leave it alone, even if two pongs were outstanding when a
+rejoin replaced the connection. Older builds could count that closing socket
+as a timeout. Check early rejoins in the journal when comparing releases.
+
+Compare the per-minute distribution with the deployed alert expression. A
+rolling 15-minute member count and a hold after recovery can keep the alert
+firing after the last termination.
 
 On each room node with WebSocket heartbeats enabled, compare these two
 15-minute gauges directly. If one member times out five times and another

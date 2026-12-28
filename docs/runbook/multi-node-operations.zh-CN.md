@@ -413,15 +413,17 @@ sum(rate(bili_syncplay_room_reaper_sweeps_total{result="error"}[<窗口>])) by (
 
 ### 为什么客户端被心跳超时踢掉？
 
-Room Node 每隔 `WS_HEARTBEAT_INTERVAL_MS`（默认 30 秒）对每个连接发一次
-ping，连续两轮没有 pong 就断开它（`ws-heartbeat.ts`）。所以一条
-`ws_heartbeat_timeout_terminated` 意味着这个连接**完全静默了 60–90 秒**。
-普通丢包做不到这一点——TCP 会重传，pong 只是晚到——所以出现激增，说明有一批连接
-失去了路径，或者客户端与节点之间有什么停止了转发。进程本身通常看起来是健康的；
-要回答的是哪一层出了问题，而答案就在「被踢的是哪些人」的分布里。
+Room Node 每隔 `WS_HEARTBEAT_INTERVAL_MS`（默认 30 秒）检查处于 OPEN 状态的
+WebSocket。连续两次 ping 没收到 pong，下一轮扫描会终止仍处于 OPEN 状态的连接，
+并记录 `ws_heartbeat_timeout_terminated`。这条记录说明该连接缺少心跳响应。
+判断成员是否离线，还要核对是否已有新连接接管。
 
-告警时长会夸大事件：`HeartbeatTimeoutSpike` 统计的是最近 15 分钟的总和，踢线停止后
-它还会再响约 15 分钟。看下面的每分钟分布，不要看告警持续了多久。
+连接开始关闭后，由 WebSocket 的关闭计时器限制握手时长。即使重连替换旧连接时
+已有两次未应答，心跳扫描也不再处理它。旧版可能把这类连接计入超时，跨版本比较时
+请核对下文日志中提前重新入房的次数。
+
+将每分钟的超时分布与部署中的告警表达式对照。15 分钟滚动成员数和恢复保持时间
+都可能让告警在最后一次超时后继续显示为触发中。
 
 在启用了 WebSocket 心跳的每个 Room Node 上，直接比较以下两个最近 15 分钟的
 gauge。假设一名成员超时 5 次，另一名超时 1 次，独立成员数就是 2，重复超时次数是 4。

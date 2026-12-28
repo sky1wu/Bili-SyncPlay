@@ -170,13 +170,25 @@ test("ws heartbeat stops tracking sockets that close normally", () => {
   assert.equal(socket.terminated, false);
 });
 
-test("ws heartbeat does not ping sockets that are no longer open", () => {
-  const { heartbeat } = createHeartbeatHarness();
-  const socket = createFakeSocket({ readyState: 3 });
-  heartbeat.track(socket, createSession("session-1"));
+test("ws heartbeat leaves a closing transport to the close handshake at any point in the sweep cycle", () => {
+  for (const missed of [0, 1, 2]) {
+    const { heartbeat, events, timeouts } = createHeartbeatHarness();
+    const old = createFakeSocket();
+    const session = createSession("old", "ROOM01");
+    session.memberId = "member-1";
+    heartbeat.track(old, session);
+    for (let i = 0; i < missed; i++) heartbeat.sweepNow();
 
-  assert.equal(heartbeat.sweepNow(), 0);
-  assert.equal(socket.pingCount, 0);
+    old.readyState = 2; // CLOSING, before the close event.
+    for (let i = 0; i < 3; i++) assert.equal(heartbeat.sweepNow(), 0);
+    old.readyState = 3;
+    assert.equal(heartbeat.sweepNow(), 0);
+    old.emit("close");
+    assert.equal(old.pingCount, missed);
+    assert.equal(old.terminated, false);
+    assert.deepEqual(events, []);
+    assert.deepEqual(timeouts, []);
+  }
 });
 
 test("ws heartbeat sweep survives a terminate() throw, keeps the socket tracked, and retries", () => {

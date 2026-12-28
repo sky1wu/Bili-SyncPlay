@@ -8,9 +8,9 @@ export type WsHeartbeatTimeout = Pick<Session, "memberId" | "origin"> & {
 };
 
 export type HeartbeatSocket = {
-  readyState?: number;
-  OPEN?: number;
-  ping?: () => void;
+  readyState: number;
+  OPEN: number;
+  ping: () => void;
   terminate: () => void;
   on: (event: "pong" | "close", listener: () => void) => unknown;
 };
@@ -52,13 +52,6 @@ export function createWsHeartbeat(options: {
     });
   }
 
-  function isSocketOpen(socket: HeartbeatSocket): boolean {
-    if (socket.readyState === undefined || socket.OPEN === undefined) {
-      return true;
-    }
-    return socket.readyState === socket.OPEN;
-  }
-
   function sweepNow(): number {
     let terminatedCount = 0;
     for (const [socket, entry] of tracked) {
@@ -66,6 +59,10 @@ export function createWsHeartbeat(options: {
       // exception here would otherwise crash the process and skip the
       // remaining sockets in this sweep.
       try {
+        // A rejoin can start closing the old socket between its last ping
+        // and this sweep. The ws close timer already bounds that handshake.
+        if (socket.readyState !== socket.OPEN) continue;
+
         if (entry.missedPongs >= MISSED_PONG_THRESHOLD) {
           // Half-open TCP connections never emit "close" on their own, so this
           // terminate() is what finally triggers the existing close-path
@@ -94,14 +91,7 @@ export function createWsHeartbeat(options: {
         }
 
         entry.missedPongs += 1;
-        if (isSocketOpen(socket)) {
-          try {
-            socket.ping?.();
-          } catch {
-            // A socket racing into CLOSING/CLOSED state may reject the ping;
-            // the pending close event will untrack it.
-          }
-        }
+        socket.ping();
       } catch (error) {
         options.logEvent("ws_heartbeat_sweep_failed", {
           sessionId: entry.session.id,
