@@ -6,6 +6,7 @@ import re
 import sys
 from urllib.parse import urlencode
 
+from oauth_check import curl_exchange
 from providers import chrome, chrome_access, edge, firefox
 from release import REPO, DeliveryError, github, latest, numbers, require
 
@@ -99,7 +100,7 @@ def check_credentials(store, auth):
             not auth["refreshToken"].startswith(("ya29.", "4/", "GOCSPX-", "1%2F")),
             "check Chrome refreshToken",
         )
-        chrome_access(auth)
+        chrome_access(auth, exchange=curl_exchange)
         return "OAuth exchange and Chrome item access verified"
     if store == "edge":
         require(

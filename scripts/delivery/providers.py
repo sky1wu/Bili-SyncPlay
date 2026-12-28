@@ -45,31 +45,36 @@ def chrome_status(item, headers):
     return state
 
 
-def chrome_access(auth):
+def exchange_token(url, fields, errors):
+    return request(
+        "POST",
+        url,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        data=urlencode(fields).encode(),
+        label="Chrome OAuth",
+        error_hints=errors,
+    )[0]["access_token"]
+
+
+def chrome_access(auth, exchange=exchange_token):
     publisher = auth["publisherId"]
     require(re.fullmatch(r"[a-zA-Z0-9_-]+", publisher), "invalid Chrome publisher ID")
-    form = urlencode(
-        {
-            "client_id": auth["clientId"],
-            "client_secret": auth["clientSecret"],
-            "refresh_token": auth["refreshToken"],
-            "grant_type": "refresh_token",
-        }
-    )
-    token = request(
-        "POST",
+    token = exchange(
         "https://oauth2.googleapis.com/token",
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-        data=form.encode(),
-        label="Chrome OAuth",
-        error_hints={
+        {
+            "client_secret": auth["clientSecret"],
+            "grant_type": "refresh_token",
+            "refresh_token": auth["refreshToken"],
+            "client_id": auth["clientId"],
+        },
+        {
             "invalid_grant": "refresh grant rejected",
             "invalid_client": "OAuth client rejected",
             "unauthorized_client": "OAuth client not authorized",
             "invalid_scope": "OAuth scope rejected",
             "invalid_request": "invalid OAuth request",
         },
-    )[0]["access_token"]
+    )
     headers = {"Authorization": "Bearer " + token}
     item = f"/v2/publishers/{publisher}/items/{CHROME_ID}"
     return headers, item, chrome_status(item, headers)
