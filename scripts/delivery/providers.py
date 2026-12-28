@@ -9,7 +9,7 @@ import time
 import uuid
 from urllib.parse import quote, urlencode, urlsplit
 
-from release import DeliveryError, request, require
+from release import PENDING, DeliveryError, request, require
 
 from packages import CHROME_ID, FIREFOX_ID
 
@@ -149,10 +149,16 @@ def edge(auth, version, archive, source=None):
                 "GET",
                 root + path + "/operations/" + operation_id,
                 headers=headers,
+                codes=(200, 202),
                 label=label + " status",
                 error_hints=EDGE_ERRORS,
             )[0]
-            require(result.get("id") == operation_id, "unexpected Edge operation")
+            if result is PENDING:
+                return None
+            require(
+                isinstance(result, dict) and result.get("id") == operation_id,
+                "unexpected Edge operation",
+            )
             if result.get("status") == "InProgress":
                 return None
             require(result.get("status") == "Succeeded", label + " failed")

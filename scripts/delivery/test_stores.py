@@ -481,3 +481,79 @@ class CredentialErrorTests(unittest.TestCase):
         ):
             providers.chrome(CHROME, "1.4.1", b"pkg")
         self.assertEqual(connect.call_count, 1)
+
+
+class EdgeOperationTests(unittest.TestCase):
+    @staticmethod
+    def accepted(operation):
+        sock = FakeSocket(202, "Accepted", b"")
+        sock.response = sock.response.replace(
+            b"Content-Length:", b"Location: " + operation.encode() + b"\r\nContent-Length:"
+        )
+        return sock
+
+    @staticmethod
+    def done(operation, status="Succeeded"):
+        return FakeSocket(200, "OK", json.dumps({"id": operation, "status": status}).encode())
+
+    def test_both_operations_poll_accepted_status_without_replaying_writes(self):
+        responses = [
+            self.accepted("upload"),
+            FakeSocket(202, "Accepted", b""),
+            FakeSocket(202, "Accepted", b"processing"),
+            self.done("upload", "InProgress"),
+            self.done("upload"),
+            self.accepted("publish"),
+            FakeSocket(202, "Accepted", b'{"id":"publish","status":"InProgress"}'),
+            self.done("publish"),
+        ]
+        with (
+            patch("release.HTTPSConnection", side_effect=[r.connection() for r in responses]),
+            patch("providers.time.sleep") as wait,
+        ):
+            self.assertEqual(providers.edge(EDGE, "1.4.1", b"zip"), "submitted")
+        self.assertEqual(wait.call_count, 4)
+        calls = [bytes(r.data).split(b" ", 2)[:2] for r in responses]
+        self.assertEqual(
+            [method for method, path in calls],
+            [b"POST", b"GET", b"GET", b"GET", b"GET", b"POST", b"GET", b"GET"],
+        )
+        for _, path in calls[1:5]:
+            self.assertTrue(path.endswith(b"/draft/package/operations/upload"))
+        for _, path in calls[6:]:
+            self.assertTrue(path.endswith(b"/submissions/operations/publish"))
+
+    def test_accepted_never_substitutes_for_a_confirmed_result(self):
+        for final in [
+            self.done("other"),
+            self.done("upload", "Failed"),
+            FakeSocket(200, "OK", b""),
+        ]:
+            replies = [
+                self.accepted("upload"),
+                FakeSocket(202, "Accepted", b'{"id":"upload","status":"Succeeded"}'),
+                final,
+            ]
+            with (
+                patch(
+                    "release.HTTPSConnection", side_effect=[r.connection() for r in replies]
+                ) as connections,
+                patch("providers.time.sleep"),
+                self.assertRaises(DeliveryError),
+            ):
+                providers.edge(EDGE, "1.4.1", b"zip")
+            self.assertEqual(connections.call_count, 3)
+
+    def test_persistent_accepted_has_a_finite_wait(self):
+        responses = [
+            self.accepted("upload"),
+            *[FakeSocket(202, "Accepted", b"") for _ in range(60)],
+        ]
+        with (
+            patch("release.HTTPSConnection", side_effect=[r.connection() for r in responses]),
+            patch("providers.time.sleep") as wait,
+            self.assertRaisesRegex(DeliveryError, "still pending"),
+        ):
+            providers.edge(EDGE, "1.4.1", b"zip")
+        self.assertEqual(wait.call_count, 59)
+        self.assertTrue(all(bytes(r.data).startswith(b"GET ") for r in responses[1:]))

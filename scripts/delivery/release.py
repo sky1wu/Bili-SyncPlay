@@ -13,6 +13,10 @@ TAG = re.compile(r"v(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}")
 SHA = re.compile("[a-f0-9]{40}")
 
 
+# Distinct from empty or null JSON in a completed response.
+PENDING = object()
+
+
 class DeliveryError(Exception):
     """Only static labels and status codes are safe for a public Actions log."""
 
@@ -78,6 +82,10 @@ def request(
                 if response.status not in codes:
                     hint = failure_hint(response, error_hints)
                     raise DeliveryError(f"{label} HTTP {response.status}{hint}")
+                # Only a caller explicitly accepting 202 on a status GET
+                # can receive this sentinel. Its body may be empty or text.
+                if method == "GET" and response.status == 202:
+                    return PENDING, response.headers
                 if headers_only or response.status == 404:
                     return None, response.headers
                 body = response.read(2_000_001)
