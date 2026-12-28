@@ -348,7 +348,7 @@ env -u REDIS_URL npm run test:e2e:browser
 REDIS_URL="${TEST_REDIS_URL:?}" npm run test:e2e:browser
 ```
 
-The full browser command takes no filters. Two smoke scenarios run first. Admin scenarios then run alongside the extension lane, which runs pages followed by resilience. Use the M2–M4 domain commands for individual scenarios.
+The full browser command takes no filters. Once both smoke scenarios pass within budget, pages, resilience and admin run in parallel in separate processes. Each domain runs its scenarios in order. Only resilience inherits the Redis URL. If a domain fails, the coordinator waits for the others to finish and collects their diagnostics. Use the M2–M4 domain commands for individual scenarios.
 
 - Look in `.tmp/e2e-artifacts/<suiteId>/` for `summary.md`, `traceability.md`, `traceability.json` and one subdirectory per scenario run. The check requires 55 scenarios, 94 P0 keys and 222 P1 keys. It retains separate execution groups for repeated operations. Review the requirements §5.1 table, catalog and tests before updating the contract fingerprint in `suite-coverage.ts`.
 - Open `traceability.md` in a Markdown viewer. Follow a requirement to its operation keys, policies, required assertions and categories. Each execution links to its scenario, browser version, page tags, owner and result. Scenario rows link back to the requirements. Results describe only the selected commit and suite.

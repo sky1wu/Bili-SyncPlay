@@ -1,6 +1,6 @@
 import { fork } from "node:child_process";
 import { once } from "node:events";
-import { suites, type Domain } from "./suites.js";
+import { domains, suites, type Domain } from "./suites.js";
 import type { Receipt } from "./suite-coverage.js";
 
 export async function runDomain(
@@ -65,9 +65,9 @@ export async function schedule(
   if (now() - start > 300000) throw Error("smoke timeout");
   // Each lane owns a separate Node event loop. Synchronous media encoding
   // must never stall another lane's time-sensitive browser sampling.
-  const lanes = await Promise.allSettled([
-    run("pages").then(() => run("resilience")),
-    run("admin"),
-  ]);
+  const remaining = domains.filter((domain) => domain !== "smoke");
+  const lanes = await Promise.allSettled(
+    remaining.map(async (domain) => run(domain)),
+  );
   for (const lane of lanes) if (lane.status === "rejected") throw lane.reason;
 }
