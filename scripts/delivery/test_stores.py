@@ -560,3 +560,81 @@ class EdgeOperationTests(unittest.TestCase):
             providers.edge(EDGE, "1.4.1", b"zip")
         self.assertEqual(wait.call_count, 59)
         self.assertTrue(all(bytes(r.data).startswith(b"GET ") for r in responses[1:]))
+
+
+class ChromeSubmissionTests(unittest.TestCase):
+    def test_chrome_rpc_error_reason_takes_precedence_and_never_echoes_metadata(self):
+        scenarios = [
+            (
+                "PUBLISHER_CONDITION_NOT_MET",
+                "NO_TWO_FACTOR_AUTH",
+                "publisher requires two-step verification",
+            ),
+            ("PUBLISHER_CONDITION_NOT_MET", "private", "publisher action required"),
+            ("INVALID_PACKAGE", "private", "invalid package"),
+            ("NOT_UPDATEABLE", "private", "item cannot be updated"),
+            ("private", "private", "store precondition not met"),
+        ]
+        for reason, condition, expected in scenarios:
+            info = {
+                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                "reason": reason,
+                "metadata": {"publisherId": "private"},
+            }
+            problem = {
+                "@type": "type.googleapis.com/google.rpc.PreconditionFailure",
+                "violations": [{"type": condition, "description": "private"}],
+            }
+            failure = {
+                "error": {
+                    "code": 400,
+                    "status": "FAILED_PRECONDITION",
+                    "message": "private",
+                    "details": [info, problem],
+                }
+            }
+            upload = {"itemId": CHROME_ID, "crxVersion": "1.4.1", "uploadState": "SUCCEEDED"}
+            sockets = [
+                FakeSocket(200, "OK", json.dumps(upload).encode()),
+                FakeSocket(400, "private", json.dumps(failure).encode()),
+            ]
+            with (
+                self.subTest(reason=reason),
+                patch("providers.chrome_access", return_value=({}, "/item", {})),
+                patch(
+                    "release.HTTPSConnection", side_effect=[s.connection() for s in sockets]
+                ) as connect,
+                self.assertRaises(DeliveryError) as err,
+            ):
+                providers.chrome(CHROME, "1.4.1", b"zip")
+            self.assertEqual(str(err.exception), f"Chrome submit HTTP 400 ({expected})")
+            self.assertEqual(connect.call_count, 2)
+            self.assertTrue(sockets[1].data.startswith(b"POST /item:publish "))
+
+    def test_read_only_check_and_submit_agree_about_existing_review(self):
+        auth = {**CHROME, "clientId": "sample.apps.googleusercontent.com"}
+        state = {
+            "itemId": CHROME_ID,
+            "submittedItemRevisionStatus": {
+                "state": "PENDING_REVIEW",
+                "distributionChannels": [{"crxVersion": "1.4.0"}],
+            },
+        }
+        with (
+            patch("stores.curl_exchange", return_value="fake"),
+            patch("providers.request", return_value=(state, {})) as read,
+            patch("stores.github") as receipt,
+        ):
+            result = stores.submit("chrome", "check", RELEASE, "token", json.dumps(auth))
+            self.assertIn("in review", result)
+            self.assertEqual(read.call_count, 1)
+            self.assertEqual(read.call_args.args[0], "GET")
+            receipt.assert_not_called()
+        with (
+            patch("providers.chrome_access", return_value=({}, "/item", state)),
+            patch("providers.request") as write,
+        ):
+            self.assertEqual(providers.chrome(auth, "1.4.0", b"zip"), "already submitted")
+            with self.assertRaisesRegex(DeliveryError, "pending"):
+                providers.chrome(auth, "1.4.1", b"zip")
+            write.assert_not_called()
