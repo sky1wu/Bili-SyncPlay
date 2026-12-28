@@ -1,0 +1,15 @@
+# Managed by bsp-delivery
+[Unit]
+Description=Collect the local Bili-SyncPlay connection count
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/bsp-delivery/host.py --sample
+TimeoutStartSec=45s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/bsp-releases
+IPAddressDeny=any
+IPAddressAllow=localhost

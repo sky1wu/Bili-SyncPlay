@@ -1,0 +1,11 @@
+# Managed by bsp-delivery
+[Unit]
+Description=Sample Bili-SyncPlay traffic every five minutes
+
+[Timer]
+OnCalendar=*-*-* *:00/5:00 UTC
+AccuracySec=5s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

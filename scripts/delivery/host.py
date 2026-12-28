@@ -26,6 +26,7 @@ from release import (
     require,
 )
 from rollout import Policy, read_metrics, rollout
+from traffic import record
 
 CONFIG = Path("/etc/bsp-delivery.json")
 ROOT = Path("/opt/bsp-releases")
@@ -38,6 +39,7 @@ RESULTS = {
     "deployed",
     "busy",
     "outside-window",
+    "waiting-history",
     "current",
 }
 
@@ -91,6 +93,7 @@ class Host:
         self.dropin = Path("/etc/systemd/system", self.unit + ".d", "90-bsp-release.conf")
         self.block = ROOT / "switch-pending.json"
         self.minimum = numbers(config["minimum_tag"])
+        self.traffic = ROOT / (self.unit + ".traffic.json")
 
     def verify_release(self, target):
         require(numbers(target.tag) >= self.minimum, "release below floor")
@@ -129,6 +132,20 @@ class Host:
         )
         require(pid == self.pid(), "unstable service")
         return read_metrics(samples, pid)
+
+    def history(self):
+        if not self.traffic.exists():
+            return []
+        require(
+            not self.traffic.is_symlink() and self.traffic.stat().st_size <= 16384,
+            "invalid local history",
+        )
+        return json.loads(self.traffic.read_text(encoding="utf8"))
+
+    def sample(self):
+        live = self.live()
+        rows = record(self.history(), time.time(), live.connections)
+        replace(self.traffic, json.dumps(rows).encode(), 0o600)
 
     def ensure_unblocked(self):
         require(not self.block.exists(), "previous switch requires inspection")
@@ -318,6 +335,10 @@ if __name__ == "__main__":
     try:
         if len(sys.argv) == 1:
             dispatch()
+        elif sys.argv[1:] == ["--sample"]:
+            config = json.loads(CONFIG.read_text(encoding="utf8"))
+            if Policy(**config["policy"]).low_percentile is not None:
+                Host(config).sample()
         else:
             require(
                 len(sys.argv) == 6
