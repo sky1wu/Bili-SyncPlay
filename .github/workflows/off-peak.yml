@@ -2,8 +2,9 @@ name: Off-peak systemd deployment
 
 on:
   schedule:
-    # UTC. The systemd host enforces the actual time and connection limits.
-    - cron: "7,22,37,52 0,1 * * *"
+    # Leave room for runner startup, both live checks and the recovery margin.
+    - cron: "3,18,33,48 8,9 * * *"
+      timezone: Asia/Shanghai
   workflow_dispatch:
     inputs:
       operation:

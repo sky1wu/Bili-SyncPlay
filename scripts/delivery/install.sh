@@ -15,18 +15,33 @@ done
 ssh-keygen -l -f "$2" >/dev/null
 read -r kind key _ < "$2"
 [[ $kind == ssh-ed25519 && $key =~ ^[A-Za-z0-9+/=]+$ ]]
-python3 -B - "$repo" "$1" <<'PY'
+sample=$(python3 -B - "$repo" "$1" <<'PY'
 import json, subprocess, sys
 sys.path.insert(0, sys.argv[1])
 from host import Host, Policy
 with open(sys.argv[2], encoding="utf8") as f:
     config = json.load(f)
 host = Host(config)
-Policy(**config["policy"])
+policy = Policy(**config["policy"])
 host.live()
 if subprocess.check_output(["systemctl","show",host.unit,"-p","User","--value"]).strip() in (b"",b"root"):
     sys.exit("The application unit must run unprivileged")
+print("enable" if policy.low_percentile is not None else "disable")
 PY
+)
+
+units=/etc/systemd/system
+for unit in bsp-traffic.service bsp-traffic.timer; do
+  if [[ -e $units/$unit || -L $units/$unit ]]; then
+    if [[ ! -f $units/$unit || -L $units/$unit ]] || ! grep -qxF '# Managed by bsp-delivery' "$units/$unit"; then
+      echo "unmanaged traffic unit" >&2
+      exit 1
+    fi
+  elif systemctl cat "$unit" >/dev/null 2>&1; then
+    echo "traffic unit already in use" >&2
+    exit 1
+  fi
+done
 
 # Never take over an unrelated account, sudo rule, service tree or key file.
 if [[ ! -f $lib/host.py ]]; then
@@ -49,9 +64,18 @@ trap 'rm -f -- "$tmp/sudoers" "$tmp/authorized_keys"; rmdir -- "$tmp"' EXIT
 printf '%s\n' 'bsp-trigger ALL=(root) NOPASSWD: /usr/local/libexec/bsp-delivery/host.py ""' > "$tmp/sudoers"
 visudo -c -f "$tmp/sudoers"
 printf 'restrict,command="/usr/bin/sudo -n /usr/local/libexec/bsp-delivery/host.py" %s %s\n' "$kind" "$key" > "$tmp/authorized_keys"
-install -o root -g root -m 0644 "$repo/rollout.py" "$repo/release.py" "$repo/live.mjs" "$lib/"
+install -o root -g root -m 0644 "$repo/rollout.py" "$repo/traffic.py" "$repo/release.py" "$repo/live.mjs" "$lib/"
 install -o root -g root -m 0755 "$repo/host.py" "$lib/"
 install -o root -g root -m 0600 "$1" /etc/bsp-delivery.json
 install -o root -g root -m 0440 "$tmp/sudoers" "$sudoers"
 install -o root -g root -m 0644 "$tmp/authorized_keys" "$home/.ssh/authorized_keys"
+if [[ $sample == enable ]]; then
+  install -o root -g root -m 0644 "$repo/bsp-traffic.service" "$repo/bsp-traffic.timer" "$units/"
+  systemctl daemon-reload
+  systemctl start bsp-traffic.service
+  systemctl enable --now bsp-traffic.timer
+  systemctl is-active --quiet bsp-traffic.timer
+elif [[ -f $units/bsp-traffic.timer ]]; then
+  systemctl disable --now bsp-traffic.timer
+fi
 echo "Restricted trigger installed. Application service unchanged."

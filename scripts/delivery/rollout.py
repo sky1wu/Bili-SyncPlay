@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from release import DeliveryError, numbers, require
+from traffic import ceiling
 
 
 @dataclass(frozen=True)
@@ -33,18 +34,31 @@ class Policy:
     start: str
     end: str
     timezone: str
-    max_connections: int
+    max_connections: int | None = None
+    low_percentile: int | None = None
 
     def __post_init__(self):
         ZoneInfo(self.timezone)
         for value in (self.start, self.end):
             require(re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value), "invalid deployment window")
-        require(
-            self.start != self.end
-            and type(self.max_connections) is int
-            and self.max_connections >= 0,
-            "invalid deployment policy",
-        )
+        require(self.start != self.end, "empty deployment window")
+        if self.low_percentile is None:
+            require(
+                type(self.max_connections) is int and self.max_connections >= 0,
+                "invalid fixed connection limit",
+            )
+        else:
+            require(
+                self.max_connections is None
+                and type(self.low_percentile) is int
+                and 1 <= self.low_percentile <= 25,
+                "invalid adaptive policy",
+            )
+
+    def limit(self, host, at):
+        if self.low_percentile is None:
+            return self.max_connections
+        return ceiling(host.history(), at.timestamp(), self.low_percentile)
 
     def allowed_now(self, now):
         local = now.astimezone(ZoneInfo(self.timezone))
@@ -66,8 +80,10 @@ def rollout(
     operation, target, policy, host, *, now=lambda: datetime.now().astimezone(), sleep=time.sleep
 ):
     require(operation in ("probe", "stage", "deploy"), "unknown operation")
-    if operation == "deploy" and not policy.allowed_now(now()):
-        return "outside-window"
+    if operation == "deploy":
+        started = now()
+        if not policy.allowed_now(started):
+            return "outside-window"
     host.verify_release(target)
     before = host.live()
     host.ensure_unblocked()
@@ -75,8 +91,12 @@ def rollout(
         return "verified-current" if before.version == target.version else "probe-ok"
     if numbers("v" + before.version) >= numbers(target.tag):
         return "current"
-    if operation == "deploy" and before.connections > policy.max_connections:
-        return "busy"
+    if operation == "deploy":
+        limit = policy.limit(host, started)
+        if limit is None:
+            return "waiting-history"
+        if before.connections > limit:
+            return "busy"
     candidate = host.stage(target)
     if operation == "stage":
         return "staged"
@@ -84,11 +104,19 @@ def rollout(
     # Compiling or a delayed runner may have consumed the window. Sample again
     # after staging, then recheck the same process directly before activation.
     def eligible():
+        nonlocal limit
         live = host.live()
         require((live.pid, live.version) == (before.pid, before.version), "service changed")
-        if not policy.allowed_now(now()):
+        at = now()
+        if not policy.allowed_now(at):
             return "outside-window"
-        if live.connections > policy.max_connections:
+        latest_limit = policy.limit(host, at)
+        if latest_limit is None:
+            return "waiting-history"
+        # A build or wait may cross a slot boundary. Never raise the
+        # admission threshold partway through an attempt.
+        limit = min(limit, latest_limit)
+        if live.connections > limit:
             return "busy"
         return None
 

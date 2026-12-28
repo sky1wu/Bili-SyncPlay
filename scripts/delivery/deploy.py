@@ -16,6 +16,7 @@ RESULTS = {
     "current": "no upgrade required",
     "busy": "deferred by live connection policy",
     "outside-window": "deferred by the host clock",
+    "waiting-history": "deferred until recent traffic history is complete",
     "staged": "candidate built without switching the service",
     "deployed": "service switched and checked",
 }

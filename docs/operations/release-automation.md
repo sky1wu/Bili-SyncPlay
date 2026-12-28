@@ -39,7 +39,7 @@ In **Actions → Submit browser stores → Run workflow**, choose `main`, the la
 [Off-peak systemd deployment](../../.github/workflows/off-peak.yml) targets one existing unprivileged room service on Ubuntu. Install Python 3.10+, Node.js 22.22+, npm, Git, OpenSSH, sudo and systemd. The host needs loopback access to health endpoints and metrics, plus outbound access to GitHub and the public npm registry. Configure Redis first if rooms must survive restarts.
 
 1. Generate a dedicated Ed25519 key pair on a trusted device. Give the host only the public key. Verify its Ed25519 host key through a trusted channel. Never reuse a personal SSH key or trust a key scanned during the job.
-2. Prepare a private policy on the host. The sample below uses illustrative values. Choose a connection ceiling from historical traffic. `metrics_port` defaults to `port`. Leave scheduling disabled if no safe window exists.
+2. Prepare a private policy on the host. The sample below uses illustrative values. Choose a low percentile from 1 to 25, or retain the legacy fixed `max_connections` setting. Use exactly one. `metrics_port` defaults to `port`. Leave scheduling disabled if no safe window exists.
 
 ```json
 {
@@ -50,7 +50,7 @@ In **Actions → Submit browser stores → Run workflow**, choose `main`, the la
     "timezone": "Asia/Shanghai",
     "start": "08:00",
     "end": "10:00",
-    "max_connections": 5
+    "low_percentile": 5
   }
 }
 ```
@@ -61,7 +61,10 @@ In **Actions → Submit browser stores → Run workflow**, choose `main`, the la
 
 ### Operation and recovery
 
-- The schedule runs at minutes 7, 22, 37 and 52 of hours 00 and 01 UTC. GitHub may delay the runner. The host enforces its own local clock, handles windows across midnight and reserves the last seven minutes for recovery. Update the UTC schedule alongside any policy change.
+- Actions schedules requests at 03, 18, 33 and 48 minutes past 08 and 09 in `Asia/Shanghai`. Scheduling can be delayed or skipped. The host rechecks the actual time, supports windows across midnight and reserves seven minutes for recovery. Keep the workflow schedule and host policy aligned.
+- With `low_percentile`, the installer enables `bsp-traffic.timer`. Every five minutes it runs a local probe with access limited to loopback. It cannot initiate a deployment. The host stores a slot number and connection count per sample in `/opt/bsp-releases/<unit>.traffic.json` (root only). Reinstalling with a fixed limit disables sampling.
+- Use the previous 12 hours of completed slots. At least 130 of 144 must be present, including the most recently completed one. If history is incomplete, check `systemctl status bsp-traffic.timer` and `journalctl -u bsp-traffic.service`. There is no fallback to a guessed limit. A new installation needs about 11 hours to collect history.
+- For the example above, sort the counts and take the lower of the fifth percentile and half the 90th percentile, rounded down. Percentiles use nearest rank. This lets the threshold follow traffic growth while avoiding a switch during sustained high load. Recheck after staging and before switching. The threshold can only decrease during one attempt.
 - `probe` checks release identity, process, health and live metrics. `stage` prepares a verified release under `/opt/bsp-releases` without changing the active service. The build account cannot access the trigger key. Same-version releases and downgrades are skipped.
 - Both scheduled and manual `deploy` require the time and load checks. The probe runs as the service user. It loads the active build’s configuration module with the process working directory and environment, including JSON settings and environment overrides. Only the loopback metrics request uses the credential. After staging, it takes two `bili_syncplay_connections` readings 60 seconds apart on the same process. Both must be within the limit. Missing data, malformed readings or a process change stop the operation. Busy or late jobs defer to the next opportunity.
 - Switching replaces only the managed `90-bsp-release.conf` drop-in, retaining the working directory, environment and service identity. A single-node restart disconnects clients. The host checks the new PID, version, `/healthz` and `/readyz`. A failed switch restores and verifies the previous entrypoint. The operation runs in a separate systemd unit. If SSH drops, check `journalctl -u bsp-delivery` before retrying.
