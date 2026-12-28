@@ -3,8 +3,9 @@ import hashlib
 import io
 import json
 import unittest
+from http.client import HTTPSConnection
 from unittest.mock import patch
-from urllib.error import HTTPError
+from urllib.parse import parse_qs
 from zipfile import ZipFile
 
 import providers
@@ -350,15 +351,39 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(sleep.call_count, 2)
 
 
+class FakeSocket:
+    """Capture the actual HTTP request bytes, without a network connection."""
+
+    def __init__(self, status, reason, body):
+        self.data = bytearray()
+        self.response = (
+            f"HTTP/1.1 {status} {reason}\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
+        )
+
+    def sendall(self, data):
+        self.data.extend(data)
+
+    def makefile(self, *args):
+        return io.BytesIO(self.response)
+
+    def close(self):
+        pass
+
+    def connection(self):
+        conn = HTTPSConnection("example.invalid")
+        conn.sock = self
+        return conn
+
+
 class CredentialErrorTests(unittest.TestCase):
     def failure(self, publish, status, reason, body):
-        # Responses are untrusted and can echo credentials, including in the
-        # reason phrase. Exercise the same HTTPError path as urllib.
-        response = HTTPError("https://example.invalid/", status, reason, {}, io.BytesIO(body))
-        with patch("release.build_opener") as opener, self.assertRaises(DeliveryError) as error:
-            opener.return_value.open.side_effect = response
+        sock = FakeSocket(status, reason, body)
+        with (
+            patch("release.HTTPSConnection", return_value=sock.connection()) as connect,
+            self.assertRaises(DeliveryError) as error,
+        ):
             publish()
-        self.assertEqual(opener.return_value.open.call_count, 1)
+        self.assertEqual(connect.call_count, 1)
         return str(error.exception)
 
     def test_chrome_oauth_distinguishes_grant_and_client_without_echoing_error_details(self):
@@ -385,3 +410,74 @@ class CredentialErrorTests(unittest.TestCase):
         ):
             message = self.failure(lambda: providers.edge(EDGE, "1.4.0", b"zip"), 403, reason, body)
             self.assertEqual(message, "Edge upload HTTP 403" + expected)
+
+    def test_wire_headers_and_form_values_survive_transport(self):
+        edge = FakeSocket(403, "Forbidden", b"")
+        chrome = FakeSocket(400, "Bad Request", b"")
+        with patch(
+            "release.HTTPSConnection", side_effect=[edge.connection(), chrome.connection()]
+        ) as connect:
+            with self.assertRaises(DeliveryError):
+                providers.edge(EDGE, "1.4.1", b"pkg")
+            with self.assertRaises(DeliveryError):
+                providers.chrome({**CHROME, "refreshToken": "1//fixture+%&=/"}, "1.4.1", b"pkg")
+        self.assertEqual(
+            [call.args[0] for call in connect.call_args_list],
+            ["api.addons.microsoftedge.microsoft.com", "oauth2.googleapis.com"],
+        )
+        self.assertIn(b"\r\nX-ClientID: client\r\n", edge.data)
+        self.assertIn(b"\r\nAuthorization: ApiKey key\r\n", edge.data)
+        self.assertIn(b"POST /v1/products/sample/submissions/draft/package HTTP/1.1", edge.data)
+        form = parse_qs(chrome.data.split(b"\r\n\r\n", 1)[1].decode(), strict_parsing=True)
+        self.assertEqual(
+            form,
+            {
+                "refresh_token": ["1//fixture+%&=/"],
+                "client_id": ["client"],
+                "client_secret": ["client-key"],
+                "grant_type": ["refresh_token"],
+            },
+        )
+
+    def test_checks_do_not_publish_or_write_receipts(self):
+        self.assertEqual(stores.plan({}, True, TAG, "chrome", "check"), (TAG, "check", ["chrome"]))
+        credentials = {**CHROME, "clientId": "test.apps.googleusercontent.com"}
+        edge = {**EDGE, "productId": "00000000-0000-0000-0000-000000000001"}
+        answers = [({"access_token": "mock"}, {}), ({"itemId": CHROME_ID}, {})]
+        with (
+            patch("providers.request", side_effect=answers) as calls,
+            patch("stores.github") as gh,
+            patch("stores.package") as pack,
+        ):
+            self.assertIn(
+                "verified", stores.submit("chrome", "check", RELEASE, "", json.dumps(credentials))
+            )
+            self.assertIn("format", stores.submit("edge", "check", RELEASE, "", json.dumps(edge)))
+            self.assertEqual([c.args[0] for c in calls.call_args_list], ["POST", "GET"])
+            self.assertTrue(calls.call_args_list[1].args[1].endswith(":fetchStatus"))
+            gh.assert_not_called()
+            pack.assert_not_called()
+        for store, auth in [
+            ("chrome", {**credentials, "refreshToken": "ya29.fake"}),
+            ("edge", {**edge, "clientId": edge["productId"]}),
+            ("edge", {**edge, "clientId": "client "}),
+        ]:
+            with (
+                self.subTest(store=store),
+                patch("providers.request") as api,
+                self.assertRaises(DeliveryError),
+            ):
+                stores.submit(store, "check", RELEASE, "", json.dumps(auth))
+            api.assert_not_called()
+
+    def test_redirect_can_never_receive_credentials(self):
+        sock = FakeSocket(302, "Found", b"")
+        sock.response = sock.response.replace(
+            b"Content-Length", b"Location: https://example.invalid/moved\r\nContent-Length"
+        )
+        with (
+            patch("release.HTTPSConnection", return_value=sock.connection()) as connect,
+            self.assertRaisesRegex(DeliveryError, "HTTP 302"),
+        ):
+            providers.chrome(CHROME, "1.4.1", b"pkg")
+        self.assertEqual(connect.call_count, 1)

@@ -17,11 +17,11 @@ on:
         type: choice
         options: [all, chrome, edge, firefox]
       mode:
-        description: Verify only, submit, or retry a single store after checking its dashboard
+        description: Verify packages, check credentials, submit, or retry one store after checking its dashboard
         required: true
         default: verify
         type: choice
-        options: [verify, submit, retry]
+        options: [verify, check, submit, retry]
 
 permissions: {}
 
@@ -54,8 +54,37 @@ jobs:
           INPUT_STORE: ${{ inputs.store }}
         run: python3 -B scripts/delivery/stores.py plan
 
+  check:
+    needs: plan
+    if: needs.plan.outputs.mode == 'check'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        store: ${{ fromJSON(needs.plan.outputs.stores) }}
+    environment:
+      name: store-${{ matrix.store }}
+      deployment: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check credentials without submitting
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STORE: ${{ matrix.store }}
+          MODE: check
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          RELEASE_SHA: ${{ needs.plan.outputs.sha }}
+          STORE_AUTH: ${{ secrets.STORE_AUTH }}
+        run: python3 -B scripts/delivery/stores.py submit
+
   publish:
     needs: plan
+    if: needs.plan.outputs.mode != 'check'
     strategy:
       fail-fast: false
       matrix:

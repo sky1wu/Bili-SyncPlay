@@ -2,9 +2,10 @@
 
 import json
 import re
+from contextlib import closing
 from dataclasses import dataclass
-from urllib.error import HTTPError
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from http.client import HTTPSConnection
+from urllib.parse import urlsplit
 
 REPO = "sky1wu/Bili-SyncPlay"
 API = "https://api.github.com/repos/" + REPO
@@ -26,11 +27,6 @@ def numbers(tag):
     parts = tuple(int(n) for n in tag[1:].split("."))
     require(0 < max(parts) <= 65535, "invalid version")
     return parts
-
-
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *args):
-        return None
 
 
 def failure_hint(response, hints):
@@ -68,21 +64,25 @@ def request(
     if isinstance(data, dict):
         headers["Content-Type"] = "application/json"
         data = json.dumps(data).encode()
-    req = Request(url, data, headers, method=method)
+    target = urlsplit(url)
+    require(
+        target.scheme == "https" and target.hostname and not target.username, "invalid API endpoint"
+    )
+    path = target.path + ("?" + target.query if target.query else "")
     try:
-        try:
-            response = build_opener(NoRedirect()).open(req, timeout=timeout)
-        except HTTPError as exc:
-            response = exc
-        with response:
-            if response.status not in codes:
-                hint = failure_hint(response, error_hints)
-                raise DeliveryError(f"{label} HTTP {response.status}{hint}")
-            if headers_only or response.status == 404:
-                return None, response.headers
-            body = response.read(2_000_001)
-            require(len(body) <= 2_000_000, f"{label} response too large")
-            return json.loads(body) if body.strip() else {}, response.headers
+        # One explicit HTTPS exchange. Preserve the spelling of vendor headers
+        # (notably X-ClientID) and never follow a redirect with credentials.
+        with closing(HTTPSConnection(target.hostname, target.port, timeout=timeout)) as connection:
+            connection.request(method, path, body=data, headers=headers)
+            with connection.getresponse() as response:
+                if response.status not in codes:
+                    hint = failure_hint(response, error_hints)
+                    raise DeliveryError(f"{label} HTTP {response.status}{hint}")
+                if headers_only or response.status == 404:
+                    return None, response.headers
+                body = response.read(2_000_001)
+                require(len(body) <= 2_000_000, f"{label} response too large")
+                return json.loads(body) if body.strip() else {}, response.headers
     except DeliveryError:
         raise
     except Exception:
