@@ -8,6 +8,7 @@ import {
 import type { PersistedSessionState } from "../shared/storage";
 import type { ConnectionState } from "./runtime-state";
 import { isSocketWritable } from "./socket-manager";
+import { nextPendingSeek, type PendingSeek } from "./playback-delivery";
 
 type Transport = Pick<
   ConnectionState,
@@ -56,7 +57,12 @@ type Phase =
       socketGeneration: number;
     }
   | { kind: "awaiting-snapshot"; member: Member; cache: RoomState | null }
-  | { kind: "ready"; member: Member; cache: RoomState };
+  | {
+      kind: "ready";
+      member: Member;
+      cache: RoomState;
+      pendingSeek?: PendingSeek;
+    };
 
 /**
  * Owns the background's room lifecycle. Only an acknowledgement on the
@@ -155,6 +161,25 @@ export class RoomSession {
       roomState: snapshot,
       pendingCreateRoom: this.pendingCreate,
       pendingJoinRoomCode: this.pendingJoin?.roomCode ?? null,
+    };
+  }
+
+  // A read by one tab must not consume the intent for the other tabs.
+  // The broadcast path calls this only after its final admission/cache check.
+  forContent(snapshot: RoomState, delivery: "read" | "broadcast"): RoomState {
+    const state = this.state;
+    if (
+      state.kind !== "ready" ||
+      state.cache !== snapshot ||
+      !state.pendingSeek
+    )
+      return snapshot;
+    if (delivery === "broadcast") state.pendingSeek = undefined;
+    const { playback } = snapshot;
+    if (!playback || playback.syncIntent) return snapshot;
+    return {
+      ...snapshot,
+      playback: { ...playback, syncIntent: "explicit-seek" },
     };
   }
 
@@ -399,6 +424,7 @@ export class RoomSession {
     snapshot: RoomState,
     delivery: "full" | "playback" | "members",
     socketGeneration: number,
+    revision?: number,
   ): boolean {
     const member = this.memberOn(socketGeneration);
     if (!member || member.roomCode !== snapshot.roomCode) return false;
@@ -406,7 +432,14 @@ export class RoomSession {
       if (delivery === "playback") return false;
       this.state = { kind: "awaiting-snapshot", member, cache: snapshot };
     } else {
-      this.state = { kind: "ready", member, cache: snapshot };
+      const previous = this.state.kind === "ready" ? this.state : undefined;
+      const pendingSeek = nextPendingSeek(
+        previous,
+        snapshot,
+        member.memberId,
+        delivery === "members" ? previous?.pendingSeek?.revision : revision,
+      );
+      this.state = { kind: "ready", member, cache: snapshot, pendingSeek };
     }
     return true;
   }

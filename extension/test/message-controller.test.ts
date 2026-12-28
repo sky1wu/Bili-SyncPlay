@@ -1,3 +1,4 @@
+import { createRoomState } from "./sync-controller-fixture";
 import { seedSession } from "./room-session-fixture";
 import { RoomSession } from "../src/background/room-session";
 import type { AnnouncementView } from "../src/shared/announcement";
@@ -1995,6 +1996,32 @@ test("a rejoining socket exposes no cached roster or identity and sends no membe
     1,
     "accepted membership may request fresh state",
   );
+});
+
+test("a hydration read sees the coalesced seek without consuming the tab broadcast", async () => {
+  const h = createControllerHarness();
+  const { session } = h.roomSessionState;
+  const seek = createRoomState({
+    seq: 4,
+    currentTime: 5,
+    syncIntent: "explicit-seek",
+  });
+  const latest = createRoomState({ seq: 5, currentTime: 5.01 });
+  session.apply(seek, "full", 1, 2);
+  session.apply(latest, "playback", 1, 3);
+  // The clock stub advances only the exposure by one second.
+  assert.partialDeepStrictEqual(await getRoomState(h), {
+    ok: true,
+    roomState: {
+      playback: { seq: 5, currentTime: 6.01, syncIntent: "explicit-seek" },
+    },
+  });
+  assert.equal(
+    session.forContent(latest, "broadcast").playback?.syncIntent,
+    "explicit-seek",
+  );
+  assert.equal(session.saved().roomState?.playback?.syncIntent, undefined);
+  assert.equal(session.saved().roomState?.playback?.currentTime, 5.01);
 });
 
 test("eight tabs share a refresh and each gets the cached state immediately", async () => {
