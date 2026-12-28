@@ -13,7 +13,8 @@ node --experimental-strip-types packages/e2e/src/browser-week.ts
 
 - `browser-week.json` 保存每次运行的编号、作业秒数、首轮报告压缩字节数和类别，以及 P95、最大耗时、可用样本数。首轮场景工件保留 8 天以覆盖周报窗口。Actions 将周报保留 90 天，本地默认写入 `.tmp/`。零样本不能证明达标。
 - 完整作业从 GitHub 作业开始到结束计算，超过 600 秒告警。冒烟从安装前的计时步骤到两项冒烟及证据核验完成，超过 300 秒记录警告并进入周报。接入前的历史作业没有独立的冒烟超时标记。时间目标不因告警或历史例外改变。
-- 无首轮作业或无有效起止时间列为调度数据缺失。等待审批、文档跳过、取消和已核实的负向对照单列。安装、上传等失败计入基础设施。已进入矩阵的失败先标记待分诊，禁止根据一次通过的重跑推断原因。
+- 首轮没有作业时，按该次尝试的结论单列等待审批和取消。已有重跑时读取 `attempts/1`，不能用最新结论替代首轮。审批到期有时只返回 `failure`。仅在 PR 首轮没有作业且 [GitHub 注释明确确认到期](https://github.com/sky1wu/Bili-SyncPlay/actions/runs/51617446823/attempts/1) 时，在分类表登记 `approval-expired`，计入审批。其余缺少首轮作业或有效起止时间的记录计入 `runnerUnavailable`，仅表示调度数据缺失，无法据此判断运行器故障。
+- 文档跳过、进入矩阵前的取消和已核实的负向对照单列。安装、上传等失败计入基础设施。矩阵执行失败或中途取消先标记待分诊，禁止根据一次通过的重跑推断原因。分诊只更新类别，已修复的历史失败仍会触发当周告警。
 - 维护者按[分诊手册](browser-fixtures.zh-CN.md)在一个工作日内核对首轮证据。以运行 ID 为键在 [分类表](../../packages/e2e/src/browser-triage.json) 提交经核实的 `product`、`harness`、`harness-flake` 或 `external`。只有已核实的故意失败才用 `control`，例如 [#349 缺证据演练](https://github.com/sky1wu/Bili-SyncPlay/actions/runs/51540542268)。禁止填入通过。
 - 失败或超预算时先上传带编号的 `browser-tasks.md`，再使周报作业失败告警。每项以 `E2E-704-<运行 ID>` 链接首轮，修复 PR 引用该编号。记录不覆盖原运行，不修改 PR 合并状态。PR 检查与真实站点结果分开。
 
