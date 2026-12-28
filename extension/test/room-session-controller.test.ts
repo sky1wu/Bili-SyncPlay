@@ -2,6 +2,11 @@ import {
   notifyContentTabs,
   type ContentNotification,
 } from "../src/background/content-bus";
+import {
+  createControllerHarness as createSyncHarness,
+  createVideo,
+  installWindowStub,
+} from "./sync-controller-fixture";
 import { seedSession } from "./room-session-fixture";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -2345,6 +2350,60 @@ test("playback delta requests one refresh for missing, stale or mismatched basel
     assert.equal(h.arrivalMarks.length, 0);
   }
 });
+test("progress overtaking a remote seek delivers only the latest position and keeps the jump", async (t) => {
+  t.after(installWindowStub().restore);
+  const ui = createSyncHarness();
+  ui.runtimeState.localMemberId = "local-member";
+  ui.runtimeState.playbackPhase = "resolving";
+  ui.setSharedVideo(baseline.sharedVideo);
+  ui.setCurrentPlaybackVideo(baseline.sharedVideo);
+  const video = createVideo({ duration: 100, currentTime: 22 });
+  ui.setVideoElement(video);
+  const h = deltaHarness({
+    notifyContentScripts: async (read) => {
+      const message = read();
+      if (message?.type === "background:apply-room-state")
+        await ui.controller.applyRoomState(message.payload);
+    },
+  });
+  await h.controller.handleServerMessage({
+    type: "room:state",
+    payload: {
+      ...baseline,
+      roomVersion: 1,
+      playback: playbackDelta(22).payload.playback,
+    },
+  });
+  ui.setNow(14000);
+  video.currentTime = 26;
+  // These arrive in the same server millisecond while the first persist awaits.
+  const seek = playbackDelta(2);
+  seek.payload.playback = {
+    ...seek.payload.playback,
+    currentTime: 5,
+    seq: 5,
+    syncIntent: "explicit-seek",
+  };
+  const tick = playbackDelta(3);
+  tick.payload.playback = {
+    ...seek.payload.playback,
+    seq: 6,
+    currentTime: 5.012,
+    syncIntent: undefined,
+  };
+  await Promise.all([
+    h.controller.handleServerMessage(seek),
+    h.controller.handleServerMessage(tick),
+  ]);
+  assert.equal(h.compensateCalls.length, 2);
+  assert.equal(video.currentTime, 5.012);
+  assert.equal(ui.runtimeState.pendingPlaybackDrift, null);
+  assert.equal(
+    h.runtimeState.room.session.cache?.playback?.syncIntent,
+    undefined,
+  );
+});
+
 test("a superseded playback delta cannot deliver after awaiting persistence", async () => {
   let release = () => {};
   const blocked = new Promise<void>((resolve) => {

@@ -247,6 +247,23 @@ const MAX_CONTINUOUS_INTERVAL_MS = 5_000;
 const MAX_MEDIA_INTERVAL_ERROR_MS = 200;
 const MAX_ADDED_DOWNLINK_MS = 2_500;
 
+// A seek and its first observation may land in the same server millisecond.
+// That can prove continuity, but cannot measure a change in transit time.
+export function playbackIntervals(
+  last: PlaybackState,
+  next: PlaybackState,
+  serverInterval = next.serverTime - last.serverTime,
+) {
+  const mediaInterval =
+    ((next.currentTime - last.currentTime) * 1000) / next.playbackRate;
+  const continuous =
+    mediaInterval >= 0 &&
+    mediaInterval <= MAX_CONTINUOUS_INTERVAL_MS &&
+    serverInterval >= 0 &&
+    Math.abs(mediaInterval - serverInterval) <= MAX_MEDIA_INTERVAL_ERROR_MS;
+  return { mediaInterval, serverInterval, continuous };
+}
+
 /**
  * A delay step stretches the gap between arrivals but leaves both the server
  * interval and the media advance intact. Compare durations only. The incoming
@@ -276,12 +293,13 @@ export function resolveContinuousPlaybackAnchorAtMs(
   }
   // Use two readings from the same relay clock. Older servers only supply
   // wall timestamps, which can jump at the exact moment the link slows down.
-  const serverInterval =
+  const { mediaInterval, serverInterval, continuous } = playbackIntervals(
+    last,
+    next,
     relayAnchorMs !== undefined && previous.relayAnchorMs !== undefined
       ? relayAnchorMs - previous.relayAnchorMs
-      : next.serverTime - last.serverTime;
-  const mediaInterval =
-    ((next.currentTime - last.currentTime) * 1000) / next.playbackRate;
+      : undefined,
+  );
   if (mediaInterval <= 0 || mediaInterval > MAX_CONTINUOUS_INTERVAL_MS) {
     return anchorMs;
   }
@@ -289,10 +307,7 @@ export function resolveContinuousPlaybackAnchorAtMs(
   const previousDelay = previous.observedMs - previous.anchorMs;
   // If only the server clock stepped, the local cadence still agrees with
   // the media. Preserve the existing estimate without learning a new delay.
-  if (
-    serverInterval <= 0 ||
-    Math.abs(mediaInterval - serverInterval) > MAX_MEDIA_INTERVAL_ERROR_MS
-  ) {
+  if (!continuous || serverInterval === 0) {
     return Math.abs(mediaInterval - arrivalInterval) <=
       MAX_MEDIA_INTERVAL_ERROR_MS
       ? anchorMs - previousDelay

@@ -598,7 +598,9 @@ export function createMessageController(args: {
           roomState
             ? {
                 ok: true,
-                roomState: args.clockController.compensateRoomState(roomState),
+                roomState: args.clockController.compensateRoomState(
+                  session.forContent(roomState, "read"),
+                ),
                 memberId,
                 roomCode,
               }

@@ -711,6 +711,7 @@ export function createRoomSessionController(args: {
         resolvedState,
         delivery.delta ? "playback" : "full",
         args.connectionState.socketGeneration,
+        delivery.version,
       )
     )
       return;
@@ -773,7 +774,10 @@ export function createRoomSessionController(args: {
       if (!isCurrent() || session.cache !== state) return null;
       return {
         type: "background:apply-room-state",
-        payload: args.compensateRoomState(state, anchorAtMs),
+        payload: args.compensateRoomState(
+          session.forContent(state, "broadcast"),
+          anchorAtMs,
+        ),
         shareToast:
           anchorAtMs === undefined ? null : getPendingShareToastFor(state),
       };
