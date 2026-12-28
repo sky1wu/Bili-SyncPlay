@@ -32,7 +32,7 @@ import { readVerified, writeReport, collectRun } from "../src/suite-report.js";
 import { createRun, suiteDirectory } from "../src/run.js";
 import { Diagnostics, digest, pageTag } from "../src/artifacts.js";
 
-test("smoke must succeed in budget before either long lane starts", async () => {
+test("smoke must succeed in budget before any other domain starts", async () => {
   for (const failure of ["assertion", "timeout"]) {
     const calls: string[] = [];
     let now = 0;
@@ -48,15 +48,28 @@ test("smoke must succeed in budget before either long lane starts", async () => 
     );
     assert.deepEqual(calls, ["smoke"]);
   }
-  const calls: string[] = [];
+});
+
+test("independent domains start together and drain before reporting failure", async () => {
+  const events: string[] = [];
   await assert.rejects(
     schedule(async (domain) => {
-      calls.push(domain);
+      events.push(domain);
       if (domain === "admin") throw Error("admin failure");
+      if (domain === "pages") {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        events.push("pages finished");
+      }
     }),
     /admin failure/,
   );
-  assert.deepEqual(calls, ["smoke", "pages", "admin", "resilience"]);
+  assert.equal(events[0], "smoke");
+  assert.deepEqual(events.slice(1, -1).sort(), [
+    "admin",
+    "pages",
+    "resilience",
+  ]);
+  assert.equal(events.at(-1), "pages finished");
 });
 
 test("an empty, incomplete or repeated domain cannot pass", () => {
