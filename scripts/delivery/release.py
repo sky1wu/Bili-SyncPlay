@@ -33,6 +33,32 @@ def numbers(tag):
     return parts
 
 
+def error_codes(body):
+    """Yield identifiers in order of specificity. Never use messages or metadata."""
+    if not isinstance(body, dict):
+        return
+    error = body.get("error", body)
+    if not isinstance(error, dict):
+        yield error
+        return
+    details = error.get("details")
+    if isinstance(details, list):
+        for detail in details:
+            if not isinstance(detail, dict):
+                continue
+            for field, key in (("violations", "type"), ("fieldViolations", "reason")):
+                entries = detail.get(field)
+                if isinstance(entries, list):
+                    for entry in entries:
+                        if isinstance(entry, dict):
+                            yield entry.get(key)
+        for detail in details:
+            if isinstance(detail, dict):
+                yield detail.get("reason")
+    yield error.get("code")
+    yield error.get("status")
+
+
 def failure_hint(response, hints):
     """Return only compile-time labels. Reason phrases may also echo user input."""
     if not hints or response.status not in (400, 401, 403, 404):
@@ -40,11 +66,11 @@ def failure_hint(response, hints):
     hint = hints.get(str(response.reason).strip().casefold())
     if not hint:
         try:
-            body = json.loads(response.read(8192))
-            error = body.get("error", body)
-            key = error.get("code") if isinstance(error, dict) else error
-            if isinstance(key, str):
-                hint = hints.get(key.strip().casefold())
+            for key in error_codes(json.loads(response.read(65536))):
+                if isinstance(key, str):
+                    hint = hints.get(key.strip().casefold())
+                    if hint:
+                        break
         except Exception:
             # A non-JSON, oversized or unreadable body still has an HTTP status.
             pass

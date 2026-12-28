@@ -35,11 +35,27 @@ def poll(read, tries=60, interval=5):
 
 
 CHROME_API = "https://chromewebstore.googleapis.com"
+CHROME_ERRORS = {
+    "no_two_factor_auth": "publisher requires two-step verification",
+    "publisher_condition_not_met": "publisher action required",
+    "invalid_package": "invalid package",
+    "not_updateable": "item cannot be updated",
+    "invalid_privacy_policy_url": "check privacy policy URL",
+    "invalid_homepage_url": "check homepage URL",
+    "failed_precondition": "store precondition not met",
+    "invalid_argument": "check store listing and request fields",
+    "permission_denied": "publisher permission denied",
+    "not_found": "item or publisher not found",
+}
 
 
 def chrome_status(item, headers):
     state = request(
-        "GET", CHROME_API + item + ":fetchStatus", headers=headers, label="Chrome status"
+        "GET",
+        CHROME_API + item + ":fetchStatus",
+        headers=headers,
+        label="Chrome status",
+        error_hints=CHROME_ERRORS,
     )[0]
     require(state["itemId"] == CHROME_ID and not state.get("takenDown"), "Chrome item unavailable")
     return state
@@ -80,15 +96,22 @@ def chrome_access(auth, exchange=exchange_token):
     return headers, item, chrome_status(item, headers)
 
 
+def chrome_revision(state, version):
+    """Only a matching package version is evidence for this release."""
+    for key in ("publishedItemRevisionStatus", "submittedItemRevisionStatus"):
+        revision = state.get(key) or {}
+        if revision.get("state") in ("PUBLISHED", "PENDING_REVIEW") and any(
+            row.get("crxVersion") == version for row in revision.get("distributionChannels", [])
+        ):
+            return revision["state"]
+    return None
+
+
 def chrome(auth, version, archive, source=None):
     headers, item, state = chrome_access(auth)
-    submitted = state.get("submittedItemRevisionStatus", {})
-    published = state.get("publishedItemRevisionStatus", {})
-    for rev in (published, submitted):
-        if rev.get("state") in ("PUBLISHED", "PENDING_REVIEW") and any(
-            row.get("crxVersion") == version for row in rev.get("distributionChannels", [])
-        ):
-            return "already submitted"
+    if chrome_revision(state, version):
+        return "already submitted"
+    submitted = state.get("submittedItemRevisionStatus") or {}
     require(
         submitted.get("state") not in ("PENDING_REVIEW", "STAGED"),
         "another Chrome submission is pending",
@@ -100,6 +123,7 @@ def chrome(auth, version, archive, source=None):
         headers={**headers, "Content-Type": "application/zip"},
         data=archive,
         label="Chrome upload",
+        error_hints=CHROME_ERRORS,
     )[0]
     require(result["itemId"] == CHROME_ID, "unexpected Chrome upload target")
     upload = result.get("uploadState")
@@ -119,6 +143,7 @@ def chrome(auth, version, archive, source=None):
         headers=headers,
         data={"publishType": "DEFAULT_PUBLISH"},
         label="Chrome submit",
+        error_hints=CHROME_ERRORS,
     )[0]
     require(
         published.get("itemId") == CHROME_ID

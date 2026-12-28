@@ -7,7 +7,7 @@ import sys
 from urllib.parse import urlencode
 
 from oauth_check import curl_exchange
-from providers import chrome, chrome_access, edge, firefox
+from providers import chrome, chrome_access, chrome_revision, edge, firefox
 from release import REPO, DeliveryError, github, latest, numbers, require
 
 from packages import firefox_source, package
@@ -79,7 +79,7 @@ def read_credentials(credentials, required):
     return auth
 
 
-def check_credentials(store, auth):
+def check_credentials(store, auth, version):
     # All diagnostics are fixed strings. Never print values, lengths or hashes.
     for key in STORES[store][1]:
         value = auth[key]
@@ -100,8 +100,14 @@ def check_credentials(store, auth):
             not auth["refreshToken"].startswith(("ya29.", "4/", "GOCSPX-", "1%2F")),
             "check Chrome refreshToken",
         )
-        chrome_access(auth, exchange=curl_exchange)
-        return "OAuth exchange and Chrome item access verified"
+        _, _, state = chrome_access(auth, exchange=curl_exchange)
+        revision = chrome_revision(state, version)
+        result = "OAuth exchange and Chrome item access verified"
+        if revision == "PUBLISHED":
+            return result + ", version published"
+        if revision == "PENDING_REVIEW":
+            return result + ", version in review"
+        return result + ", no matching published or reviewing version"
     if store == "edge":
         require(
             re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", auth["productId"], re.I),
@@ -126,7 +132,7 @@ def submit(store, mode, release, token, credentials):
         return "not configured; skipped"
     publish, required = STORES[store]
     if mode == "check":
-        return check_credentials(store, read_credentials(credentials, required))
+        return check_credentials(store, read_credentials(credentials, required), release.version)
     archive, digest = package(release, store)
     source = firefox_source(release, archive) if store == "firefox" else None
     if mode == "verify":
